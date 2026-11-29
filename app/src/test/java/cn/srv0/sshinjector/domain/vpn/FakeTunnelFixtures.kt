@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.domain.vpn.tunnel.TargetEof
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelConfig
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
 import java.net.ServerSocket
@@ -96,7 +97,7 @@ internal class FakeSocksPlugin(
 ) : TunnelPlugin {
     @Volatile var tunCallback: ((ByteArray, Int, Int) -> Unit)? = null
 
-    @Volatile var targetEofCallback: ((Boolean) -> Unit)? = null
+    @Volatile var targetEofCallback: ((TargetEof) -> Unit)? = null
     val removedPorts = CopyOnWriteArrayList<Int>()
 
     override val id = "fake-socks"
@@ -120,7 +121,7 @@ internal class FakeSocksPlugin(
 
     override fun registerTargetEofCallback(
         clientPort: Int,
-        callback: (Boolean) -> Unit,
+        callback: (TargetEof) -> Unit,
     ) {
         targetEofCallback = callback
     }

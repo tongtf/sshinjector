@@ -599,6 +599,56 @@ class TcpWindowGateTest {
         }
     }
 
+    /**
+     * 宽限期内**新连接复用同一张假 IP** 必须撤销待摘除登记。
+     *
+     * 2026-11-29 真机现场: `198.18.0.18` 的映射在一条存活 137s 的连接还在传数据时被 60s 宽限
+     * 扫掉 (关闭日志打印裸 `198.18.0.18:443` 而不是域名), 此后 60s 内该域名的新 CONNECT 会拿
+     * SOCKS 0x03。成因: 映射归零 → 登记摘除 → 宽限期内新连接直接复用表里那张假 IP
+     * (客户端有 DNS 缓存, 期间没有新查询) → 不撤销就到点被删。
+     */
+    @Test
+    fun `acquiring a fake ip during the release grace cancels the pending removal`() {
+        val server = FakeSocksServer()
+        val plugin = FakeSocksPlugin(server.port)
+        val tunPackets = CopyOnWriteArrayList<ByteArray>()
+        val dns = DnsInterceptor()
+        val sm = newStateMachine(plugin, tunPackets, dns)
+        val fakeIp = InetAddress.getByName("198.18.0.6")
+        val ip = requireNotNull(fakeIp.hostAddress)
+        dns.seedFakeIpMappingForTest(ip, "grace.test")
+        try {
+            sendSyn(sm, clientIp, fakeIp)
+            assertTrue(awaitUntil { tunPackets.any(::isSynAck) })
+            assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
+            sm.closeForTest(connSrcPort = srcPort)
+            assertEquals("归零后计数必须为 0", 0, sm.fakeIpActiveConnCount(ip))
+            assertNotNull("宽限期内映射必须仍可解析", dns.lookupDomain(ip))
+
+            // 宽限期内新连接复用同一张假 IP → acquire 必须撤销待摘除
+            sendSyn(sm, InetAddress.getByName("10.0.0.5"), fakeIp, fromPort = 53000)
+            assertTrue("second handshake must reach SYN-ACK", awaitUntil { tunPackets.count(::isSynAck) >= 2 })
+            assertTrue(
+                "second connection must acquire the same fake ip",
+                awaitUntil { sm.fakeIpActiveConnCount(ip) == 1 },
+            )
+
+            dns.sweepPendingFakeIpReleaseForTest(Long.MAX_VALUE)
+            assertNotNull(
+                "mapping reused during the grace must NOT be swept (a live connection still holds it)",
+                dns.lookupDomain(ip),
+            )
+
+            // 复用者关闭后才允许摘除
+            sm.closeForTest(connSrcPort = 53000)
+            assertEquals(0, sm.fakeIpActiveConnCount(ip))
+            dns.sweepPendingFakeIpReleaseForTest(Long.MAX_VALUE)
+            assertNull("mapping must be swept after the last holder closes", dns.lookupDomain(ip))
+        } finally {
+            server.close()
+        }
+    }
+
     private companion object {
         const val SEG = 1000
     }

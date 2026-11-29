@@ -2,6 +2,7 @@ package cn.srv0.sshinjector.domain.vpn
 
 import android.util.Log
 import cn.srv0.sshinjector.domain.usecase.VpnController
+import cn.srv0.sshinjector.domain.vpn.tunnel.TargetEof
 import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -268,13 +269,13 @@ class Socks5ProxyServer
             pendingTunCallbacks.remove(connectionId)
         }
 
-        // 远端结束通知: connectionId → 回调, 形参 = 是否 clean EOF (决定 TcpStateMachine 发
-        // FIN 还是 RST)。与 pendingTunCallbacks 同键 (tunCallbackKey = clientPort)。
-        private val pendingTargetEofCallbacks = ConcurrentHashMap<Int, (Boolean) -> Unit>()
+        // 远端结束通知: connectionId → 回调, 形参 = 关闭归因 (FIN / RST / 会话掉线单独归类)。
+        // 与 pendingTunCallbacks 同键 (tunCallbackKey = clientPort)。
+        private val pendingTargetEofCallbacks = ConcurrentHashMap<Int, (TargetEof) -> Unit>()
 
         fun registerTargetEofCallback(
             connectionId: Int,
-            callback: (Boolean) -> Unit,
+            callback: (TargetEof) -> Unit,
         ) {
             pendingTargetEofCallbacks[connectionId] = callback
         }
@@ -433,7 +434,7 @@ private class Socks5Connection(
     internal var pendingTunCallbacksRef: ConcurrentHashMap<Int, (ByteArray, Int, Int) -> Unit>? = null
 
     /** 远端 clean EOF 回调 (同 tunCallbackKey 键), 由 handleAccept 注入; 见 companion 的注册函数。 */
-    internal var pendingTargetEofCallbacksRef: ConcurrentHashMap<Int, (Boolean) -> Unit>? = null
+    internal var pendingTargetEofCallbacksRef: ConcurrentHashMap<Int, (TargetEof) -> Unit>? = null
 
     // 连接级流量计数: 故障日志里必须能回答"这个 conn 是谁、搬了多少字节" ——
     // 早期只有 conn=NN 无法定位目标与数据量 (排障时反复猜测的唯一原因)。
@@ -1003,11 +1004,20 @@ private class Socks5Connection(
                         // remove-and-invoke: 与 close() 的 remove 竞争时也只触发一次
                         // (CHM.remove 原子, 谁拿到非 null 谁负责上报)。
                         // 必须先于 close(): close() 走 onClosed 会清掉这条回调。
-                        // graceful 取**调用瞬间**的 state: 仍 Relaying = 真·远端 clean EOF → FIN;
-                        // 否则说明 close() 已先置 Closed 并断开管道把我们唤醒 → 必须报 false 才发 RST,
-                        // 报 true 会把"本栈主动断开"伪装成远端正常收尾 (截断下载被当成正常结束)。
-                        val eofCallback = pendingTargetEofCallbacksRef?.remove(tunCallbackKey)
-                        eofCallback?.invoke(state == SocksState.Relaying)
+                        //
+                        // 归因 (不要折叠成布尔值):
+                        // - 已不是 Relaying → close() 先置了 Closed 并断开管道把我们唤醒 → 本栈主动关闭;
+                        // - 会话已断 (`transportAlive=false`) → EOF 是会话掉线造成的, 不是远端收尾;
+                        // - 其余 → 真·远端 clean EOF (只有这一种发 FIN)。
+                        // 误报 REMOTE_CLEAN 会把截断的下载伪装成正常结束, 误报 SESSION_LOST 只是多一个
+                        // RST + 计数 (客户端本来也收不到数据了), 所以判定顺序先取保守侧。
+                        val eof =
+                            when {
+                                state != SocksState.Relaying -> TargetEof.LOCAL_ABORT
+                                !tunnel.transportAlive -> TargetEof.SESSION_LOST
+                                else -> TargetEof.REMOTE_CLEAN
+                            }
+                        pendingTargetEofCallbacksRef?.remove(tunCallbackKey)?.invoke(eof)
                         // 直连 SOCKS 路径的回程是 pendingWrites 异步写: 远端 clean EOF 后
                         // 必须等队列排空再 close(), 否则最后一段会被事件环 cancel 丢掉。
                         // TUN 直通回调路径不经过队列 (队列空), 这里等价于立即关闭。
@@ -1054,9 +1064,11 @@ private class Socks5Connection(
                     throttleKey = "回程读取异常",
                 )
                 // 回程异常 = 隧道已坏, 不关闭则客户端永远等不到 EOF;
-                // 顺带上报 graceful=false: 不报的话 directRelay 主路径下 TcpStateMachine
-                // 完全收不到通知, 纯下行连接会挂到 300s 陈旧清理才被 RST。
-                pendingTargetEofCallbacksRef?.remove(tunCallbackKey)?.invoke(false)
+                // 必须上报 (不报的话 directRelay 主路径下 TcpStateMachine 完全收不到通知,
+                // 纯下行连接会挂到 300s 陈旧清理才被 RST)。会话已断 → 归 SESSION_LOST,
+                // 否则是本通道级异常 (LOCAL_ABORT), 两者都发 RST。
+                val eof = if (tunnel.transportAlive) TargetEof.LOCAL_ABORT else TargetEof.SESSION_LOST
+                pendingTargetEofCallbacksRef?.remove(tunCallbackKey)?.invoke(eof)
                 this@Socks5Connection.close()
             } finally {
                 if (IS_DEBUG) Log.d("Socks5Connection", "[conn=$id] relayFromTarget coroutine exiting")
@@ -1461,6 +1473,9 @@ private class Socks5Connection(
         }
         selectionKey = null
 
+        // 会话是否已断必须在 disconnect()/置 null 之前取样: disconnect 之后 targetTunnel 为 null,
+        // 判定会恒落 LOCAL_ABORT。
+        val transportAlive = targetTunnel?.transportAlive
         try {
             targetTunnel?.disconnect()
         } catch (_: Exception) {
@@ -1471,7 +1486,10 @@ private class Socks5Connection(
         // TcpStateMachine 发 RST 而不是干等它 300s 陈旧清理; 且必须在 onClosed() 的
         // remove **之前** invoke, 否则回调被摘走却没被调用, 纯下行连接就此悬挂。
         // 拿到 null = 对面 (relay EOF / TSM 自己) 已上报过, 幂等靠 CHM.remove 保证。
-        pendingTargetEofCallbacksRef?.remove(tunCallbackKey)?.invoke(false)
+        // 会话已断时归 SESSION_LOST (单独归类), 否则 LOCAL_ABORT —— 两者都发 RST。
+        pendingTargetEofCallbacksRef?.remove(tunCallbackKey)?.invoke(
+            if (transportAlive == false) TargetEof.SESSION_LOST else TargetEof.LOCAL_ABORT,
+        )
 
         // 交给服务端累加会话总量 (多出口快照的每出口 ↑↓)
         onClosed(toTunnelTotal.get(), fromTunnelTotal.get())

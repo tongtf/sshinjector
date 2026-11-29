@@ -28,6 +28,16 @@ interface TunnelChannel {
     val sessionId: String
         get() = ""
 
+    /**
+     * 通道所属的**传输层**是否仍然连着 (SSH 会话级), 用于区分通道 EOF 的成因:
+     * 会话已断 → 这次 EOF 不是远端发的 (`TargetEof.SESSION_LOST`), 不能发 FIN。
+     *
+     * 默认 `true` = 非 SSH 实现/测试假通道无法判断时按"健康"处理 (宁可当远端收尾,
+     * 也不要把正常收尾误报成会话掉线)。
+     */
+    val transportAlive: Boolean
+        get() = true
+
     fun disconnect()
 }
 

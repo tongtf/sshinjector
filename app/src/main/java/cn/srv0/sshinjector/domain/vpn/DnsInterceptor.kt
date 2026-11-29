@@ -504,15 +504,36 @@ class DnsInterceptor
         }
 
         /**
+         * 撤销待摘除登记 (宽限期内**新连接复用了同一张假 IP** 时由 `TcpStateMachine.acquireFakeIp` 调用)。
+         *
+         * 只靠 60s 宽限不够: 归零后登记摘除, 而客户端本地有 DNS 缓存, 期间不会重新查询,
+         * 于是新连接直接复用表里那张假 IP → 不撤销就会在宽限期满时被扫掉, **而连接还活着**。
+         * 现场指纹: 连接关闭日志打印裸 `198.18.0.x:443` 而不是域名 (`lookupDomain` 已 null),
+         * 且此后 60s 内该域名的新 CONNECT 会拿 SOCKS 0x03 (客户端缓存里是已被删掉的假 IP)。
+         */
+        fun cancelFakeIpRelease(ip: String) {
+            pendingFakeIpRelease.remove(ip)
+        }
+
+        /**
          * 宽限期满才真正摘除映射。由 30s cleanupScheduler 调用; 单测直接调用本函数。
          *
-         * 必须先取消登记再删, 且**登记与删除同属本函数**: 若在别处直接 `ipToDomain.remove`,
-         * `pendingFakeIpRelease` 里会留下指向已删条目的悬空项, 下次扫描时 `domain` 取到 null
-         * 仍会 `domainToIp.removeByValue` 清掉反向条目 —— 好在结果一致, 但仍以单点删除为准。
+         * **登记与删除同属本函数** (别在别处直接 `ipToDomain.remove`, 否则 `pendingFakeIpRelease`
+         * 里会留下悬空项)。删除必须用**两参** `remove(ip, deadline)`: 宽限期内新连接复用同一张
+         * 假 IP 会走 [cancelFakeIpRelease] 撤销登记, 此刻本次删除必须失效, 否则摘掉的正是
+         * 一条活连接还在用的映射。
          */
         private fun sweepPendingFakeIpRelease(now: Long) {
-            pendingFakeIpRelease.entries.removeIf { (ip, deadline) ->
-                if (now < deadline) return@removeIf false
+            // 先快照再删: 直接在 entries.removeIf 里改表 (并发取消/重排) 是未定义行为。
+            val expired =
+                pendingFakeIpRelease.entries
+                    .map { it.key to it.value }
+                    .filter { it.second <= now }
+            for ((ip, deadline) in expired) {
+                // **两参 remove**: 只有登记仍是当初那个截止时刻才删。并发路径会撤销登记
+                // (acquire 复用 / reuseFakeIp) 或重排, 取消成功则本次不得删除 —— 否则会把
+                // 仍在使用的映射摘掉 (见 cancelFakeIpRelease 的现场指纹)。
+                if (!pendingFakeIpRelease.remove(ip, deadline)) continue
                 val domain = ipToDomain.remove(ip)
                 if (domain != null) domainToIp.removeByValue(ip)
                 VpnController.appLogThrottled(
@@ -520,7 +541,6 @@ class DnsInterceptor
                     level = LogLevel.INFO,
                     throttleKey = "假 IP 已摘除",
                 )
-                true
             }
         }
 

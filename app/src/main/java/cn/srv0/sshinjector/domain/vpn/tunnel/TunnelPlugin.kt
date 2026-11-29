@@ -78,19 +78,20 @@ interface TunnelPlugin {
     }
 
     /**
-     * 注册远端结束通知: key 同 [registerTunCallback]; 形参 `graceful` = 是否 clean EOF。
+     * 注册远端结束通知: key 同 [registerTunCallback]; 形参 [TargetEof] = 关闭归因。
      *
      * 主回程走直通回调时, 调用方不再跑 startRelayFromSocks, 收不到 read==-1 ——
      * 缺这根线会让远端的 FIN 无处上报, 只能等客户端下次上行失败才发 RST,
      * 对端应用看到 connection reset 而非正常收尾。
      *
-     * `graceful=true` (远端 clean EOF) → 调用方发 FIN+ACK;
-     * `graceful=false` (本栈主动关闭 / 回程异常) → 发 RST 立即 abort,
-     * 且能解掉"纯下行连接无通知挂到 300s 陈旧清理"的死等。
+     * [TargetEof.REMOTE_CLEAN] → 调用方发 FIN+ACK;
+     * [TargetEof.SESSION_LOST] / [TargetEof.LOCAL_ABORT] → 发 RST 立即 abort
+     * (前者还会单独归类计数: 会话掉线不是远端收尾), 且能解掉
+     * "纯下行连接无通知挂到 300s 陈旧清理"的死等。
      */
     fun registerTargetEofCallback(
         clientPort: Int,
-        callback: (Boolean) -> Unit,
+        callback: (TargetEof) -> Unit,
     ) {
         // 默认无操作; 需要直通能力的插件自行实现
     }
@@ -98,4 +99,23 @@ interface TunnelPlugin {
     fun removeTargetEofCallback(clientPort: Int) {
         // 默认无操作
     }
+}
+
+/**
+ * 远端侧结束的归因 —— 决定关闭包 (FIN vs RST) 与关闭原因文案。
+ *
+ * 为什么不是 `graceful: Boolean`: 「通道读到 EOF」有两种完全相反的成因, 折叠成一个布尔值
+ * 会把**会话掉线**伪装成**远端正常收尾**。现场形态是 2026-11-29 真机日志: 一条 SSH 会话
+ * 在 4 秒内让 10 条不同域名的连接一起 close, 全部记成 `远端正常关闭(clean EOF)` 并给客户端
+ * 发 FIN —— 截断的下载被浏览器当正常结束, 排查时也看不出"是会话没了"。
+ */
+enum class TargetEof {
+    /** 远端干净收尾 (通道 EOF 且所属 SSH 会话仍然连着) → FIN+ACK。 */
+    REMOTE_CLEAN,
+
+    /** SSH **会话级**断开: 通道的 EOF 是会话掉线造成的, 不是远端发的 → RST + 单独归类计数。 */
+    SESSION_LOST,
+
+    /** 本栈主动关闭 / 回程异常 → RST。 */
+    LOCAL_ABORT,
 }

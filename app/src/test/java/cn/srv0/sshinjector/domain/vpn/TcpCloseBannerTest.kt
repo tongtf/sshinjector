@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.domain.vpn.tunnel.TargetEof
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelConfig
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
@@ -158,14 +159,14 @@ class TcpCloseBannerTest {
             )
 
             val eof = plugin.targetEofCallback!!
-            eof.invoke(true)
+            eof.invoke(TargetEof.REMOTE_CLEAN)
             assertTrue("clean remote EOF must emit FIN+ACK", awaitUntil { tunPackets.any(::isFinAck) })
             assertTrue("normal close must not emit RST (peer would see ECONNRESET)", tunPackets.none(::isRst))
 
             // 幂等: 关闭可能被多条路径并发触发 (远端 EOF / relay finally / 上行写失败),
             // closeTcpConnection 必须以 state==Closed 占位, 第二次不得再发关闭包、再计一次黑洞。
             val finCount = tunPackets.count(::isFinAck)
-            eof.invoke(true)
+            eof.invoke(TargetEof.REMOTE_CLEAN)
             Thread.sleep(200)
             assertEquals("closeTcpConnection must be idempotent", finCount, tunPackets.count(::isFinAck))
 
@@ -201,7 +202,7 @@ class TcpCloseBannerTest {
                 awaitUntil { plugin.targetEofCallback != null },
             )
 
-            plugin.targetEofCallback!!.invoke(false)
+            plugin.targetEofCallback!!.invoke(TargetEof.LOCAL_ABORT)
             assertTrue("graceful=false must emit RST", awaitUntil { tunPackets.any(::isRst) })
             assertTrue("graceful=false must not emit FIN", tunPackets.none(::isFinAck))
 
@@ -210,6 +211,44 @@ class TcpCloseBannerTest {
             assertTrue(
                 "entry must be removed so a new SYN rebuilds",
                 awaitUntil { tunPackets.any(::isSynAck) },
+            )
+        } finally {
+            server.close()
+        }
+    }
+
+    /**
+     * `TargetEof.SESSION_LOST`: 通道 EOF 但所属 SSH 会话已经断了。
+     *
+     * 2026-11-29 真机现场: 一条 SSH 会话掉线让 10 条不同域名的连接在 4 秒内一起 close,
+     * 旧实现把它们全记成 `远端正常关闭(clean EOF)` 并给客户端发 FIN —— 截断的下载被浏览器
+     * 当正常结束, 日志里也看不出"是会话没了"。这类关闭必须发 RST, 并计入独立的
+     * `会话断开关闭` (快照), 不再伪装成远端收尾。
+     */
+    @Test
+    fun `session lost eof closes with RST and is counted separately`() {
+        val server = FakeSocksServer()
+        val plugin = FakeSocksPlugin(server.port)
+        val tunPackets = CopyOnWriteArrayList<ByteArray>()
+        val sm = newStateMachine(plugin, tunPackets)
+
+        try {
+            sendSyn(sm)
+            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
+            assertTrue(
+                "direct-relay 模式必须注册远端 EOF 钩子",
+                awaitUntil { plugin.targetEofCallback != null },
+            )
+
+            plugin.targetEofCallback!!.invoke(TargetEof.SESSION_LOST)
+            assertTrue("session lost must emit RST", awaitUntil { tunPackets.any(::isRst) })
+            assertTrue(
+                "session lost must NOT emit FIN (peer would treat a truncated transfer as a clean end)",
+                tunPackets.none(::isFinAck),
+            )
+            assertTrue(
+                "session-lost closes must be counted separately from clean EOF, was: ${sm.diagnostics()}",
+                sm.diagnostics().contains("会话断开关闭 1"),
             )
         } finally {
             server.close()
@@ -492,8 +531,8 @@ class TcpCloseBannerTest {
     ) : TunnelPlugin {
         @Volatile var tunCallback: ((ByteArray, Int, Int) -> Unit)? = null
 
-        /** 远端结束钩子 (形参 = graceful), 见 [TunnelPlugin.registerTargetEofCallback]。 */
-        @Volatile var targetEofCallback: ((Boolean) -> Unit)? = null
+        /** 远端结束钩子 (形参 = 关闭归因), 见 [TunnelPlugin.registerTargetEofCallback]。 */
+        @Volatile var targetEofCallback: ((TargetEof) -> Unit)? = null
 
         override val id = "fake-socks"
         override val socksAuth: Pair<String, String> = "user" to "pass"
@@ -516,7 +555,7 @@ class TcpCloseBannerTest {
 
         override fun registerTargetEofCallback(
             clientPort: Int,
-            callback: (Boolean) -> Unit,
+            callback: (TargetEof) -> Unit,
         ) {
             targetEofCallback = callback
         }

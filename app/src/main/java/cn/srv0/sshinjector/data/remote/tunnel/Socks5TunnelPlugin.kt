@@ -5,6 +5,7 @@ import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
 import cn.srv0.sshinjector.domain.vpn.Socks5ProxyServer
 import cn.srv0.sshinjector.domain.vpn.tunnel.SessionTraffic
+import cn.srv0.sshinjector.domain.vpn.tunnel.TargetEof
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelConfig
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
 import kotlinx.coroutines.CancellationException
@@ -184,7 +185,7 @@ class Socks5TunnelPlugin(
 
     override fun registerTargetEofCallback(
         clientPort: Int,
-        callback: (Boolean) -> Unit,
+        callback: (TargetEof) -> Unit,
     ) {
         socksServer?.registerTargetEofCallback(clientPort, callback)
     }

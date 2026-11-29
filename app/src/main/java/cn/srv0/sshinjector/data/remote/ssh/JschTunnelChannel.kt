@@ -31,6 +31,16 @@ class JschTunnelChannel(
     override val isConnected: Boolean
         get() = channel.isConnected
 
+    /**
+     * 会话级存活: 通道 EOF 时用它区分「远端收尾」与「SSH 会话断开」。
+     *
+     * 不能用 `channel.isConnected`: 远端正常 EOF 后在通道关闭过程中它也会变 false,
+     * 两者分不开。会话掉线 (socket 读失败 → JSch 拆会话 → 关通道) 时 `Session.isConnected`
+     * 已是 false, 而远端 FIN 时会话仍然健康。
+     */
+    override val transportAlive: Boolean
+        get() = channel.session?.isConnected ?: true
+
     override fun disconnect() {
         try {
             channel.disconnect()

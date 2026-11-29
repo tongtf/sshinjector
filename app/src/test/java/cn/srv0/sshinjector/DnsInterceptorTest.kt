@@ -185,6 +185,32 @@ class DnsInterceptorTest {
         assertNotNull(dns.lookupDomain(lastRealIp))
     }
 
+    /**
+     * 宽限期内新连接复用同一张假 IP → 必须撤销待摘除, 到点扫描不得删。
+     * (真机现场: 映射在一条存活 137s 的连接还在用时被扫掉, 关闭日志只剩裸 IP。)
+     */
+    @Test
+    fun `cancelFakeIpRelease keeps a mapping that is reused during the grace`() {
+        val dns = DnsInterceptor()
+        dns.seedFakeIpMappingForTest("198.18.0.7", "reuse.test")
+
+        assertTrue(dns.releaseFakeIp("198.18.0.7"))
+        assertNotNull("归零后宽限期内仍可解析", dns.lookupDomain("198.18.0.7"))
+
+        // 新连接复用这张假 IP (TcpStateMachine.acquireFakeIp 的同款调用)
+        dns.cancelFakeIpRelease("198.18.0.7")
+        dns.sweepPendingFakeIpReleaseForTest(Long.MAX_VALUE)
+        assertNotNull(
+            "mapping reused during the grace must survive the sweep",
+            dns.lookupDomain("198.18.0.7"),
+        )
+
+        // 再次归零 → 重新登记 → 到点才删
+        dns.releaseFakeIp("198.18.0.7")
+        dns.sweepPendingFakeIpReleaseForTest(Long.MAX_VALUE)
+        assertNull(dns.lookupDomain("198.18.0.7"))
+    }
+
     @Test
     fun `AAAA query returns empty answer when ipv6 disabled (S5)`() {
         runBlocking {

@@ -6,6 +6,7 @@ import cn.srv0.sshinjector.domain.vpn.exit.ExitHealth
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
 import cn.srv0.sshinjector.domain.vpn.routing.RouteTarget
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshotSource
+import cn.srv0.sshinjector.domain.vpn.tunnel.TargetEof
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
 import cn.srv0.sshinjector.ui.viewmodel.LogLevel
@@ -117,6 +118,12 @@ class TcpStateMachine(
         private const val BLACK_HOLE_LOG_THROTTLE_MS = 10_000L
 
         /**
+         * 会话掉线的关闭原因文案。**同一份字符串**同时用于连接关闭日志与零回程归因排除
+         * ([reportTunnelBlackHole]) —— 两边各写一份, 改文案时必然漏一处。
+         */
+        internal const val SESSION_LOST_REASON = "SSH 会话断开(通道 EOF)"
+
+        /**
          * CONNECT 请求→应答的预算。这一步的耗时**就是** SSH 通道建立时间
          * (`Socks5ProxyServer.connectToTarget` 同步等 SSH), 天然比协商慢一个量级,
          * 远端 SSH 握手慢时能到数秒。给足余量, 否则误杀正常慢连接。
@@ -214,6 +221,13 @@ class TcpStateMachine(
     private val tunnelBlackHoleConns = AtomicLong(0)
     private val tunnelBlackHoleImmediate = AtomicLong(0)
     private val tunnelBlackHoleDelayed = AtomicLong(0)
+
+    /**
+     * SSH **会话掉线**导致关闭的连接数 (单独归类: 这类关闭在旧实现里被折叠成
+     * `远端正常关闭(clean EOF)` 并发 FIN, 截断的下载被浏览器当正常结束)。
+     * 一次会话掉线会同时 +N (N = 该会话上的通道数), 与 `SSH 会话 … 未连接` 日志配对判读。
+     */
+    private val sessionLostCloses = AtomicLong(0)
 
     /**
      * 回程排队溢出累计字节 (pendingReturn 满 → 中继读到的数据无处安放)。
@@ -1267,11 +1281,24 @@ class TcpStateMachine(
                 plugin.registerTunCallback(localPort) { data, offset, length ->
                     writeTcpPayloadToTun(conn, data, offset, length)
                 }
-                // 远端结束 → 发 FIN+ACK; 本栈主动关闭/回程异常 → 发 RST。
+                // 远端结束 → 按归因决定关闭包: 只有"远端 clean EOF"发 FIN+ACK;
+                // 会话掉线 / 本栈主动关闭都发 RST (会话掉线还会单独计数, 不再伪装成远端收尾)。
                 // 两条都必须接到: 主路径 directRelay=true 时不跑 startRelayFromSocks,
                 // 少了这根线远端 EOF 无处上报, 对端正常收尾却收到 RST、或挂到 300s 陈旧清理。
-                plugin.registerTargetEofCallback(localPort) { graceful ->
-                    closeTcpConnection(connKey, conn, graceful = graceful)
+                plugin.registerTargetEofCallback(localPort) { eof ->
+                    when (eof) {
+                        TargetEof.REMOTE_CLEAN -> closeTcpConnection(connKey, conn, graceful = true)
+                        TargetEof.SESSION_LOST -> {
+                            sessionLostCloses.incrementAndGet()
+                            closeTcpConnection(
+                                connKey,
+                                conn,
+                                graceful = false,
+                                reason = SESSION_LOST_REASON,
+                            )
+                        }
+                        TargetEof.LOCAL_ABORT -> closeTcpConnection(connKey, conn, graceful = false)
+                    }
                 }
                 conn.tunnelPlugin = plugin
                 directRelay = true
@@ -1857,6 +1884,7 @@ class TcpStateMachine(
             "畸形 TCP ${droppedMalformedTcp.get()} · " +
             "零回程 ${tunnelBlackHoleConns.get()}" +
             "(秒断 ${tunnelBlackHoleImmediate.get()}/迟断 ${tunnelBlackHoleDelayed.get()}) · " +
+            "会话断开关闭 ${sessionLostCloses.get()} · " +
             "地址惰性失效 ${IpPacketParser.staleAddressReads()}"
 
     /**
@@ -2540,6 +2568,10 @@ class TcpStateMachine(
      */
     private fun acquireFakeIp(ip: String) {
         fakeIpActiveConns.merge(ip, 1) { a, b -> a + b }
+        // 宽限期内复用同一张假 IP (客户端有 DNS 缓存, 期间不会有新查询) → 撤销待摘除。
+        // 没有这一步, 60s 到点扫描会把仍在用的映射删掉 → 该域名的新 CONNECT 拿 SOCKS 0x03,
+        // 关闭日志也只剩裸 IP (现场指纹见 DnsInterceptor.cancelFakeIpRelease)。
+        dnsInterceptor?.cancelFakeIpRelease(ip)
     }
 
     /**
@@ -2605,6 +2637,9 @@ class TcpStateMachine(
         why: String,
     ) {
         if (conn.forwardedBytes <= 0 || conn.downstreamBytes > 0) return
+        // SSH 会话掉线是**已归因**的关闭原因, 不能再算"零回程黑洞": 一次掉线会让整条会话上的
+        // 通道一起关, 全部计入黑洞会把真正的"远端不应答"淹没 (与 `SSH 会话 … 未连接` 日志重复)。
+        if (why.contains(SESSION_LOST_REASON)) return
         val lifetimeMs = System.currentTimeMillis() - conn.createdAt
         tunnelBlackHoleConns.incrementAndGet()
         val immediate = lifetimeMs < BLACK_HOLE_IMMEDIATE_MS
@@ -2656,6 +2691,10 @@ class TcpStateMachine(
         // 于是不删仍在使用的映射。
         if (fakeIpActiveConns.remove(ip, 0)) {
             dnsInterceptor?.releaseFakeIp(ip)
+            // 登记与并发 acquire 的交错复查: 若在 releaseFakeIp 写登记之前已有新连接复用
+            // 同一张假 IP, 它的 cancel 可能早于登记 → 以计数为准再撤一次, 否则宽限期满删的
+            // 是一条活连接的映射。
+            if ((fakeIpActiveConns[ip] ?: 0) > 0) dnsInterceptor?.cancelFakeIpRelease(ip)
         }
     }
 
@@ -2702,6 +2741,7 @@ class TcpStateMachine(
         tunnelBlackHoleConns.set(0)
         tunnelBlackHoleImmediate.set(0)
         tunnelBlackHoleDelayed.set(0)
+        sessionLostCloses.set(0)
         handshakeCount.set(0)
         slowHandshakeCount.set(0)
         appRuleWaits.set(0)
