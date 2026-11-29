@@ -1,5 +1,7 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.domain.model.AppCategory
+import cn.srv0.sshinjector.domain.model.ResourceTier
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelConfig
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
@@ -9,6 +11,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 import java.net.InetAddress
@@ -649,6 +652,54 @@ class TcpWindowGateTest {
         }
     }
 
+    /**
+     * 分类许可与连接生命周期**严格配对** (P1): 建立时占一个分类名额, 关闭时归还。
+     *
+     * 这条锁的是"permit 泄漏"形态: 若 acquire 放在 `markEstablished` 之外, close 先跑完、
+     * acquire 后到 → 该连接永远不会 release → 分类名额只增不减, 最终所有新连接被拒。
+     */
+    @Test
+    fun `category permit is acquired on establish and released on close`() {
+        val server = FakeSocksServer()
+        val plugin = FakeSocksPlugin(server.port)
+        val tunPackets = CopyOnWriteArrayList<ByteArray>()
+        val limits =
+            ResourceLimits().also {
+                it.apply(
+                    tier = ResourceTier.CUSTOM,
+                    limits = ResourceTier.DAY.preset().copy(maxConnections = 8),
+                    quotas = ResourceTier.DAY.defaultQuotas(),
+                )
+            }
+        val arbiter = ResourceArbiter(limits)
+        val classifier = mock<AppCategoryClassifier>()
+        whenever(classifier.classify(any())).thenReturn(AppCategory.BROWSER)
+        val resource =
+            ResourceContext(
+                limits = limits,
+                arbiter = arbiter,
+                usage = mock(),
+                classifier = classifier,
+                uidRegistry = AppUidRegistry(),
+            )
+        val sm = newStateMachineWithResources(plugin, tunPackets, resource, uid = 10_001)
+        try {
+            sendSyn(sm, clientIp, serverIp)
+            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
+            assertTrue(
+                "establish must acquire one category permit",
+                awaitUntil { arbiter.activeOf(AppCategory.BROWSER) == 1 },
+            )
+            sm.closeForTest(connSrcPort = srcPort)
+            assertTrue(
+                "closing must release the category permit (permit leak = 名额只增不减)",
+                awaitUntil { arbiter.activeTotal() == 0 },
+            )
+        } finally {
+            server.close()
+        }
+    }
+
     private companion object {
         const val SEG = 1000
     }
@@ -667,6 +718,36 @@ class TcpWindowGateTest {
             PacketStats(),
             SshIoDispatcher(),
         ).also { if (dnsInterceptor != null) it.setDnsInterceptor(dnsInterceptor) }
+    }
+
+    /** 带资源协作者的状态机 (P1 分类配额用例)。 */
+    private fun newStateMachineWithResources(
+        plugin: TunnelPlugin,
+        tunPackets: CopyOnWriteArrayList<ByteArray>,
+        resource: ResourceContext,
+        uid: Int,
+    ): TcpStateMachine {
+        val tunnelManager = mock<TunnelManager>()
+        whenever(tunnelManager.getActiveOrFallback()).thenReturn(plugin)
+        val resolver =
+            object : AppUidResolver {
+                override fun enqueue(
+                    srcIp: ByteArray,
+                    srcPort: Int,
+                    dstIp: ByteArray,
+                    dstPort: Int,
+                ): UidRequest = UidRequest.completed(uid)
+
+                override fun diagnostics(): String = ""
+            }
+        return TcpStateMachine(
+            tunnelManager = tunnelManager,
+            tunWriterProvider = { tunSinkOf { p: ByteArray -> tunPackets.add(p) } },
+            stats = PacketStats(),
+            sshIoDispatcher = SshIoDispatcher(),
+            appUidResolver = resolver,
+            resource = resource,
+        )
     }
 
     /** 在 daemon 线程里注入回程 payload (闸门可能阻塞, 绝不能跑在测试主线程)。 */

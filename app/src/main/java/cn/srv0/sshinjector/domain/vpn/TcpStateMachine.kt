@@ -894,15 +894,11 @@ class TcpStateMachine(
             // 上行 forwardToSocks 依赖非阻塞 write 的 write()==0 背压语义, 保持非阻塞。
             // 置 Established 走唯一入口 (内含与 closeTcpConnection 同锁的 Closed 复查):
             // 握手期间客户端 RST 时这里直接返回, 不会出现"已移除的连接继续跑 relay"或假 IP 计数泄漏。
-            if (!acquireCategoryPermit(conn)) {
-                try {
-                    sc.close()
-                } catch (_: IOException) {
-                }
+            if (!markEstablished(conn, sc)) {
+                // false = 已关闭 (含分类拒绝): 幂等关闭保证条目/配额都被回收
                 closeTcpConnection(connKey, conn)
                 return
             }
-            if (!markEstablished(conn, sc)) return
             val synAckPacket = buildSynAckPacket(conn)
             if (synAckPacket != null) writeSynAck(conn, synAckPacket)
             startRelayFromSocks(conn, connKey)
@@ -1432,11 +1428,6 @@ class TcpStateMachine(
         // 置 Established + acquire 假 IP 走唯一入口 [markEstablished] (内含与 closeTcpConnection
         // 同锁的 Closed 复查 + 就地关通道): 握手期间客户端 RST 时这里直接返回, 不会出现
         // "已移除的连接继续跑 relay"或"计数只增不减 → 假 IP 池打满 → 后续 CONNECT 全 0x03"。
-        if (!acquireCategoryPermit(conn)) {
-            sock.close()
-            closeTcpConnection(connKey, conn)
-            return ForwardOutcome.FAILED
-        }
         if (!markEstablished(conn, sock)) return ForwardOutcome.FAILED
         // 握手耗时告警: SYN-ACK 是等到这里才发的, 客户端全程在 SYN_SENT 里干等。
         // 分页一次开 6-10 条连接时, 建连耗时直接叠加成"点安装无反应"。
@@ -2608,13 +2599,14 @@ class TcpStateMachine(
     /**
      * 分类配额 (P1) 的**唯一占用入口**。
      *
-     * 时机: 放在 `markEstablished` **之前** (此时 uid 反查通常已完成; 通道已建但 SYN-ACK 未发)。
+     * 时机: 在 `markEstablished` 的 `synchronized(conn)` **内部**调用 (与 Closed 复查同一临界区;
+     * 此时 uid 反查通常已完成, 通道已建但 SYN-ACK 未发)。拒绝时由调用方走 closeTcpConnection。
      * uid 未知 ([AppUidResolver.NO_UID]) 时**直接放行** —— 反查失败成片时若按 OTHER 5% 配额去拒,
      * 会把整个隧道打成"什么都连不上"; 未知连接只受全局预算 (ConnectionBudget) 约束。
      *
      * 返回 false = 分类已满, 调用方必须关闭通道并按失败路径走 (closeTcpConnection 会发 RST)。
      */
-    private fun acquireCategoryPermit(conn: TcpConnection): Boolean {
+    private fun acquireCategoryPermitLocked(conn: TcpConnection): Boolean {
         val ctx = resource ?: return true
         val uid = conn.appUid
         if (uid < 0) return true
@@ -2678,6 +2670,15 @@ class TcpStateMachine(
         synchronized(conn) {
             if (conn.state == TcpConnection.TcpState.Closed) {
                 // 关闭流程已经跑完: 这条通道没有任何人会再管它, 就地关掉 (否则会话级 fd 泄漏)
+                try {
+                    channel.close()
+                } catch (_: Exception) {
+                }
+                return false
+            }
+            // 分类配额必须在**同一临界区**内占用: 先 acquire、再进锁复查 Closed 的写法,
+            // 在"close 先跑完、acquire 后到"时会让 permit 永久泄漏 (与假 IP 计数同一个坑)。
+            if (!acquireCategoryPermitLocked(conn)) {
                 try {
                     channel.close()
                 } catch (_: Exception) {
