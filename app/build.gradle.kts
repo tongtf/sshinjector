@@ -30,7 +30,10 @@ android {
 
     defaultConfig {
         applicationId = "cn.srv0.sshinjector"
-        minSdk = 34
+        // 33 = Android 13: ZUI 15 / 联想等仍在 13 上的机器可装 (34 会在解析阶段
+        // 直接 INSTALL_FAILED_OLDER_SDK, 国产安装器统一显示成"解析失败")。
+        // 34+ 依赖点已按版本收敛: 前台服务类型走 startForegroundCompat (SPECIAL_USE 仅 34+)
+        minSdk = 33
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName

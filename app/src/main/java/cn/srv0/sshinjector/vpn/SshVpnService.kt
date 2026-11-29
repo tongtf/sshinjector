@@ -9,13 +9,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import androidx.core.app.ServiceCompat
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.ConnectStage
@@ -363,8 +366,7 @@ class SshVpnService : VpnService() {
                         ),
                         connectingLabel(),
                     )
-                // 不传递 foregroundServiceType，让系统使用 manifest 中声明的类型
-                startForeground(NOTIFICATION_ID, notification)
+                startForegroundCompat(notification)
 
                 val serverId = intent.getLongExtra(EXTRA_SERVER_ID, -1)
                 scope.launch { connect(serverId) }
@@ -810,8 +812,27 @@ class SshVpnService : VpnService() {
 
     private fun startForegroundWithNotification(config: ServerConfig) {
         val notification = buildNotification(config, connectingLabel())
-        // 不传递 foregroundServiceType，让系统使用 manifest 中声明的类型
-        startForeground(NOTIFICATION_ID, notification)
+        startForegroundCompat(notification)
+    }
+
+    /**
+     * 前台服务类型按版本收敛 (minSdk 33 起必须):
+     * - API 34+ (`UPSIDE_DOWN_CAKE`): `specialUse` 是**显式**类型, 与 manifest 的
+     *   `android:foregroundServiceType="specialUse"` + `FOREGROUND_SERVICE_SPECIAL_USE` 权限配套;
+     * - API 29..33: 没有 `specialUse` 这个取值。不显式给 type 时系统会去解析 manifest 里的
+     *   未知位 (0x40000000), 在 13 上属于未定义行为; 显式传 0 (`TYPE_NONE`) 是旧平台上的
+     *   "无类型前台服务", 完全合法, 也避开 "type 不在 manifest 声明集合内" 的校验。
+     *
+     * 走 [ServiceCompat] 而不是直接 `startForeground`, 由 androidx 处理 34 的分支差异。
+     */
+    private fun startForegroundCompat(notification: Notification) {
+        val type =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
     /**

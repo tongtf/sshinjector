@@ -21,7 +21,7 @@
 
 ### 要求
 
-- Android 14 (API 34) 或更高
+- Android 13 (API 33) 或更高
 - 一台 Linux 服务器或 OpenWrt 设备，运行 OpenSSH 或 dropbear；App 内一键配置需要 root 或 sudo 权限
 - OpenSSH 需允许 TCP 转发（`AllowTcpForwarding yes`，默认开启）
 

@@ -11,7 +11,7 @@
 </p>
 
 <div align="center">
-  <img src="https://img.shields.io/badge/Android-14%2B-green.svg?style=flat-square&logo=android" alt="Android 14+">
+  <img src="https://img.shields.io/badge/Android-13%2B-green.svg?style=flat-square&logo=android" alt="Android 13+">
   <img src="https://img.shields.io/badge/Kotlin-2.4.20-blue.svg?style=flat-square&logo=kotlin" alt="Kotlin 2.4.20">
   <img src="https://img.shields.io/badge/Compose-Material3-orange.svg?style=flat-square&logo=jetpackcompose" alt="Jetpack Compose">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="MIT License">
@@ -19,7 +19,7 @@
 </div>
 
 <div align="center">
-  <h3>🔐 Android 14+ SSH SOCKS5 代理应用</h3>
+  <h3>🔐 Android 13+ SSH SOCKS5 代理应用</h3>
   <p>利用 VpnService 捕获流量，应用内 SOCKS5 服务端经 SSH 直连隧道 (<code>direct-tcpip</code>) 转发，仅让选定应用流量走代理</p>
 </div>
 
@@ -50,7 +50,7 @@
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
-│                           Android 14+                             │
+│                           Android 13+                             │
 ├────────────────────────────────────────────────────────────────────┤
 │  UI Layer (Compose)                                               │
 │  ├── DashboardScreen    ← 实时状态/连接控制/服务器快捷操作         │
@@ -113,7 +113,7 @@
 
 ### 前置要求
 
-- Android 14 (API 34) 或更高
+- Android 13 (API 33) 或更高（ZUI 15 / MIUI / One UI 5 等仍停留在 Android 13 的厂商 ROM 可正常安装）
 - 一台服务器：主流 Linux 或 **OpenWrt**，运行 OpenSSH 或 dropbear；一键配置需要 **root 或 sudo** 权限（免密 sudo 或密码 sudo 均可）
 - OpenSSH 需 `AllowTcpForwarding yes`（默认开启；dropbear 默认允许 TCP 转发）
 
@@ -160,7 +160,7 @@ export JAVA_HOME=/path/to/jdk-17
 # 编译 Release APK
 ./gradlew assembleRelease
 #   app/build/outputs/apk/release/sshinjector-<版本>-<abi>.apk
-#   ABI: arm64-v8a / armeabi-v7a（Android 14+ 真机无 x86/x86_64）
+#   ABI: arm64-v8a / armeabi-v7a（Android 13+ 真机无 x86/x86_64）
 
 # 编译 Release AAB
 ./gradlew bundleRelease
@@ -369,5 +369,5 @@ SOFTWARE.
 ---
 
 <div align="center">
-  <sub>Built with ❤️ for Android 14+ | <a href="https://github.com/tongtf/sshinjector">GitHub</a> | <a href="https://github.com/tongtf/sshinjector/issues">Issues</a></sub>
+  <sub>Built with ❤️ for Android 13+ | <a href="https://github.com/tongtf/sshinjector">GitHub</a> | <a href="https://github.com/tongtf/sshinjector/issues">Issues</a></sub>
 </div>
