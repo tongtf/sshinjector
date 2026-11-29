@@ -44,6 +44,13 @@ class SettingsDataStore
             private val KEY_DOMAIN_LIST_LAST_UPDATE = longPreferencesKey("domain_list_last_update")
             private val KEY_LANGUAGE = stringPreferencesKey("language")
 
+            // 资源档位 (P0-P3): 档位 + 分类配额百分比 + 自定义项。
+            // 分类百分比用 "40,20,15,10,10,5" 定点存储 (AppCategory 顺序), 与 JSON 相比更省迁移成本。
+            private val KEY_RESOURCE_TIER = stringPreferencesKey("resource_tier")
+            private val KEY_CATEGORY_PERCENTS = stringPreferencesKey("category_percents")
+            private val KEY_CUSTOM_MAX_CONNS = intPreferencesKey("custom_max_conns")
+            private val KEY_CUSTOM_BACKGROUND_RATE = intPreferencesKey("custom_background_rate")
+
             // 以下三键是"统计生成"的名单 (P1), 与用户手写规则**分键存放**:
             // 这样"移出"永远是精确删行/删元素, 绝不会误删用户手写规则 (设计 §8.0 纪律 ①)。
             private val KEY_ADBLOCK_RULES_FROM_STATS = stringPreferencesKey("ad_block_rules_from_stats")
@@ -187,6 +194,22 @@ class SettingsDataStore
             context.dataStore.data
                 .map { it[KEY_MULTI_EXIT_RULES].orEmpty() }
 
+        /** 资源档位名 (LITE/DAY/BULK/CUSTOM); 无键 = DAY。 */
+        val resourceTier: Flow<String> =
+            context.dataStore.data.map { it[KEY_RESOURCE_TIER] ?: "DAY" }
+
+        /** 分类配额百分比 CSV (AppCategory 顺序); 空 = 用档位默认。 */
+        val categoryPercents: Flow<String> =
+            context.dataStore.data.map { it[KEY_CATEGORY_PERCENTS].orEmpty() }
+
+        /** 自定义档的连接上限; null = 跟 DAY。 */
+        val customMaxConnections: Flow<Int?> =
+            context.dataStore.data.map { it[KEY_CUSTOM_MAX_CONNS] }
+
+        /** 自定义档的后台带宽百分比; null = 跟 DAY。 */
+        val customBackgroundRate: Flow<Int?> =
+            context.dataStore.data.map { it[KEY_CUSTOM_BACKGROUND_RATE] }
+
         /** 附加出口降级时是否回退 default (无键 = true)。 */
         val multiExitFailoverEnabled: Flow<Boolean> =
             context.dataStore.data
@@ -235,6 +258,26 @@ class SettingsDataStore
 
         suspend fun setEnableIPv6(enabled: Boolean) {
             context.dataStore.edit { it[KEY_ENABLE_IPV6] = enabled }
+        }
+
+        suspend fun setResourceTier(tier: String) {
+            context.dataStore.edit { it[KEY_RESOURCE_TIER] = tier }
+        }
+
+        suspend fun setCategoryPercents(csv: String) {
+            context.dataStore.edit { it[KEY_CATEGORY_PERCENTS] = csv }
+        }
+
+        suspend fun setCustomMaxConnections(value: Int?) {
+            context.dataStore.edit {
+                if (value == null) it.remove(KEY_CUSTOM_MAX_CONNS) else it[KEY_CUSTOM_MAX_CONNS] = value
+            }
+        }
+
+        suspend fun setCustomBackgroundRate(value: Int?) {
+            context.dataStore.edit {
+                if (value == null) it.remove(KEY_CUSTOM_BACKGROUND_RATE) else it[KEY_CUSTOM_BACKGROUND_RATE] = value
+            }
         }
 
         suspend fun setDnsMode(mode: Int) {

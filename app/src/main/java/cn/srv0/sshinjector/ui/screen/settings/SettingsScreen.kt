@@ -72,6 +72,7 @@ fun SettingsScreen(
     onNavigateToLogs: () -> Unit = {},
     onNavigateToDomainStats: () -> Unit = {},
     onNavigateToMultiExit: () -> Unit = {},
+    onNavigateToResourceProfile: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel(),
 ) {
     val biometricUnlock by viewModel.biometricUnlock.collectAsState()
@@ -338,6 +339,19 @@ fun SettingsScreen(
                         }
                     },
                     onClick = onNavigateToDomainStats,
+                )
+
+                SettingsRow(
+                    title = stringResource(R.string.settings_resource_profile),
+                    subtitle = stringResource(R.string.settings_resource_profile_desc),
+                    trailing = {
+                        Icon(
+                            Icons.Default.Settings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    },
+                    onClick = onNavigateToResourceProfile,
                 )
 
                 SettingsRow(

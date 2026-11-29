@@ -61,7 +61,10 @@ open class SshIoDispatcher
                     KEEP_ALIVE_SECONDS,
                     TimeUnit.SECONDS,
                     SynchronousQueue(),
-                    { r -> Thread(r, "ssh-io").also { it.isDaemon = true } },
+                    { r ->
+                        // 256KB 栈: JSch 调用栈很浅, 默认 1MB × 176 条是纯虚拟内存浪费 (P0)
+                        Thread(null as ThreadGroup?, r, "ssh-io", SSH_THREAD_STACK_BYTES).apply { isDaemon = true }
+                    },
                     // 语义与 CallerRunsPolicy 完全一致, 只多一次计数: 池满时把任务跑在调用线程上
                     // (不丢弃任务 —— SSH 读协程被丢 = 该连接永久无回程)。
                     RejectedExecutionHandler { r, pool ->
@@ -76,7 +79,11 @@ open class SshIoDispatcher
 
         companion object {
             private const val CORE_THREADS = 16
-            private const val MAX_THREADS = 128
+
+            // Bulk 档连接上限 144 + 24 条建连/回程余量; 线程懒创建 + 空闲 60s 回收
+            private const val MAX_THREADS = 176
+
+            private const val SSH_THREAD_STACK_BYTES = 256L * 1024L
             private const val KEEP_ALIVE_SECONDS = 60L
         }
     }

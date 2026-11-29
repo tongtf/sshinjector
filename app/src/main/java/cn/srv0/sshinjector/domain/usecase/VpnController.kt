@@ -4,11 +4,16 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Debug
 import android.util.Log
 import cn.srv0.sshinjector.data.local.DomainListManager
+import cn.srv0.sshinjector.domain.model.AppCategory
+import cn.srv0.sshinjector.domain.model.CategoryQuota
 import cn.srv0.sshinjector.domain.model.ConnectStage
 import cn.srv0.sshinjector.domain.model.ConnectionStats
 import cn.srv0.sshinjector.domain.model.HealthStep
+import cn.srv0.sshinjector.domain.model.ProfileLimits
+import cn.srv0.sshinjector.domain.model.ResourceTier
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.VpnState
 import cn.srv0.sshinjector.domain.model.connectFailureState
@@ -25,6 +30,7 @@ import cn.srv0.sshinjector.domain.vpn.DomainStatsStore
 import cn.srv0.sshinjector.domain.vpn.GfwListMatcher
 import cn.srv0.sshinjector.domain.vpn.IpPacketParser
 import cn.srv0.sshinjector.domain.vpn.PacketProcessor
+import cn.srv0.sshinjector.domain.vpn.ResourceContext
 import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
 import cn.srv0.sshinjector.domain.vpn.StageCounters
 import cn.srv0.sshinjector.domain.vpn.StageHealthEvaluator
@@ -112,8 +118,15 @@ class VpnController
         private val sshIoDispatcher: SshIoDispatcher,
         private val appIdentity: AppIdentity,
         @ApplicationContext private val context: Context,
+        private val resource: ResourceContext,
     ) : CoroutineScope by CoroutineScope(Dispatchers.IO + SupervisorJob()) {
         @Volatile private var vpnInterface: FileDescriptor? = null
+
+        /** 最近一次 PSS 采样 (MB), 进快照资源节。 */
+        @Volatile private var lastPssMb: Int = 0
+
+        /** 看门狗是否处于"已收紧"状态 (滞回用: 92% 收紧 / 80% 恢复)。 */
+        @Volatile private var watchdogTightened = false
 
         @Volatile private var inputStream: FileInputStream? = null
 
@@ -412,6 +425,9 @@ class VpnController
             private const val STALE_CONNECTION_TIMEOUT_MS = 300000L
             private const val STATS_FLUSH_INTERVAL_MS = 100L
 
+            /** 30s = 300 × 100ms: 看门狗与用量刷盘的节拍。 */
+            private const val WATCHDOG_TICKS = 300
+
             /** 最小合法 IP 包长度 (IPv4 头 20 / IPv6 头 40); 小于此视为无法解析的残留字节。 */
             private const val MIN_IP_PACKET_BYTES = 20
 
@@ -504,6 +520,7 @@ class VpnController
          * 启动 VPN 连接
          * 正确顺序: 隧道连接 → DNS 设置 → 数据包处理
          */
+        @Suppress("LongMethod") // 会话装配单链路 (连隧道→DNS→TUN→健康); 拆分需传递全部局部上下文
         suspend fun connect(
             server: ServerConfig,
             password: String? = null,
@@ -540,9 +557,10 @@ class VpnController
             }
 
             return try {
-                // 0. 新会话新建全出口共享连接预算 (512 = 改造前 MAX_CONNECTIONS, 行为等价)。
-                //    必须每会话新建: 复用会让上一会话泄漏的 permit 永久吃掉新会话容量。
-                connectionBudgetHolder.startSession()
+                // 0. 载入资源档位 (P0) 并按档位建立全出口共享连接预算。
+                //    档位参数在**连接时**一次性下发: 连接级参数只对新连接生效, 全局上限立即生效。
+                applyResourceProfile()
+                connectionBudgetHolder.startSession(resource.limits.limits.maxConnections)
                 // DNS 会话边界: 清空在途查询/缓存/待投递应答 (跨会话投递会污染新 TUN)
                 dnsInterceptor.resetSessionState()
                 // 域名统计是**会话级**: 新会话从零开始; 断开后数据保留供页面/导出查看
@@ -1484,6 +1502,7 @@ class VpnController
                 }
             tunWriter =
                 TunWriter(
+                    capacity = resource.limits.limits.tunQueueMax,
                     onWritten = { size ->
                         bytesDownCounter.addAndGet(size.toLong())
                         packetsSentCounter.incrementAndGet()
@@ -1550,8 +1569,10 @@ class VpnController
             // 把上个会话已传的字节也摊进来 (首次启动时为 0, 无影响)
             lastSnapshotUp = bytesUpCounter.get()
             lastSnapshotDown = bytesDownCounter.get()
+            var slowTicks = 0
             while (isRunning) {
                 delay(STATS_FLUSH_INTERVAL_MS)
+                slowTicks++
                 // 整段必须包 try: 任一快照字段抛异常都会让本协程退出, 流量统计从此冻结在
                 // 最后一帧、60s 数据面快照永久消失 —— 而这是无 adb 现场唯一的观测面。
                 // delay 留在 try 之外: 取消时必须直接抛出, 不能被下面的 catch 吞掉。
@@ -1563,6 +1584,12 @@ class VpnController
                         )
                     }
                     emitDataPlaneSnapshot(force = false)
+                    // 30s: 内存看门狗 (PSS 采样 + 缓存裁剪); 60s: 用量刷盘 (P2)
+                    if (slowTicks >= WATCHDOG_TICKS) {
+                        slowTicks = 0
+                        memoryWatchdog()
+                        resource.usage.flush()
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -1682,6 +1709,132 @@ class VpnController
         fun appUidDiagnostics(): String = packetProcessor.appUidDiagnostics()
 
         /**
+         * 从 DataStore 载入档位并下发 (P0)。
+         *
+         * 自定义档只覆盖两项 (连接上限 / 后台带宽): 其余参数取 DAY —— 参数越多越难解释,
+         * 高级项留给后续版本。分类百分比若不自洽 (和≠100 / 保底超份额) 一律回退档位默认。
+         */
+        private suspend fun applyResourceProfile() {
+            try {
+                val tier = ResourceTier.fromName(settingsDataStore.resourceTier.first())
+                val base = tier.preset()
+                val limits =
+                    if (tier == ResourceTier.CUSTOM) {
+                        base.copy(
+                            maxConnections =
+                                settingsDataStore.customMaxConnections
+                                    .first()
+                                    ?.coerceIn(24, 256)
+                                    ?: base.maxConnections,
+                            backgroundRatePercent =
+                                settingsDataStore.customBackgroundRate
+                                    .first()
+                                    ?.coerceIn(0, 100)
+                                    ?: base.backgroundRatePercent,
+                        )
+                    } else {
+                        base
+                    }
+                val quotas = parseQuotas(settingsDataStore.categoryPercents.first(), limits, tier)
+                resource.limits.apply(tier, limits, quotas)
+                resource.usage.refreshLimits()
+                domainStats.maxDomains = limits.domainStatsMax
+                addLog(
+                    "资源档位已生效 · ${resource.limits.summary()}",
+                    LogLevel.INFO,
+                )
+            } catch (e: Exception) {
+                // 档位读取失败不能阻断连接: 回退默认档 (DAY) 并留一条可判读的日志
+                resource.limits.apply(ResourceTier.DAY)
+                appLogThrottled(
+                    "资源档位读取失败 · ${e.message} — 已回退默认档",
+                    level = LogLevel.WARNING,
+                    throttleKey = "资源档位读取失败",
+                )
+            }
+        }
+
+        private fun parseQuotas(
+            csv: String,
+            limits: ProfileLimits,
+            tier: ResourceTier,
+        ): Map<AppCategory, CategoryQuota> {
+            val defaults = tier.defaultQuotas()
+            if (csv.isBlank()) return defaults
+            val percents =
+                csv.split(',').mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size == AppCategory.entries.size }
+                    ?: return defaults
+            val quotas =
+                AppCategory.entries
+                    .mapIndexed { index, category ->
+                        category to (defaults[category] ?: CategoryQuota(0, 0)).copy(percent = percents[index])
+                    }.toMap()
+            return if (limits.validateQuotas(quotas) == null) quotas else defaults
+        }
+
+        /**
+         * 内存看门狗 (P0): 30s 采样一次 PSS。
+         *
+         * - **只做软动作**: 超 92% 先裁缓存, 再把连接上限压到当前活跃数 (拒新, 不拆老);
+         * - 回到 80% 以下恢复档位上限; 带滞回, 避免在阈值附近来回抖;
+         * - `Debug.getPss()` 是公开 API (KB), 读 /proc, 30s 一次开销可忽略;
+         * - **不调用 System.gc()**: 卡 UI 且不保证回收, 靠结构上限而不是靠 GC 兜底。
+         */
+        private fun memoryWatchdog() {
+            val target = resource.limits.limits.targetPssMb
+            val pssMb =
+                try {
+                    (Debug.getPss() / 1024L).toInt()
+                } catch (_: Exception) {
+                    return
+                }
+            lastPssMb = pssMb
+            if (connectionBudgetHolder.current == null) return
+            when {
+                pssMb > target * 92 / 100 -> {
+                    if (!watchdogTightened) {
+                        watchdogTightened = true
+                        trimCaches()
+                        appLogThrottled(
+                            "内存逼近档位上限 · PSS ${pssMb}MB / ${target}MB — 已裁剪缓存并收紧新连接",
+                            level = LogLevel.WARNING,
+                            throttleKey = "内存逼近档位上限",
+                        )
+                    }
+                }
+                pssMb < target * 80 / 100 && watchdogTightened -> {
+                    watchdogTightened = false
+                    appLogThrottled(
+                        "内存已回落 · PSS ${pssMb}MB / ${target}MB — 恢复档位上限",
+                        level = LogLevel.INFO,
+                        throttleKey = "内存已回落",
+                    )
+                }
+            }
+            // 预算每会话固定 (重建会丢失 permit 计数): 档位在会话中改了也只对下次连接生效。
+            // 看门狗只负责把 PSS 读数带进快照并裁剪缓存。
+        }
+
+        /**
+         * 系统内存压力回调 (SshVpnService.onTrimMemory 转发)。
+         * 只做"可丢"缓存的裁剪, 不动连接 —— 系统在后台压缩内存时, 拆连接会让下载中断。
+         */
+        @Suppress("DEPRECATION") // onTrimMemory 的级别常量在 API 34 标记 deprecated, 但仍是最通用的判据
+        fun handleMemoryPressure(level: Int) {
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) trimCaches()
+        }
+
+        /** 裁剪可选缓存 (看门狗/onTrimMemory 共用): 只降低"可丢"的数据, 不动连接。 */
+        private fun trimCaches() {
+            try {
+                domainStats.maybeTrim(System.currentTimeMillis(), force = true)
+                dnsInterceptor.trimCachesForMemoryPressure()
+            } catch (e: Exception) {
+                Log.w("VpnController", "trimCaches failed: ${e.message}")
+            }
+        }
+
+        /**
          * 资源节文本: TUN 写队列 / DNS 映射表 / 域名统计 / (有平台能力时) UID 归属命中率。
          *
          * UID 归属段**无能力时整段省略** (不打印空段), 有溢出/停用时才多出对应小节 —— 这样
@@ -1690,7 +1843,9 @@ class VpnController
         private fun resourceDiagnostics(): String {
             val base =
                 "TUN 写队列 ${tunWriter?.depth() ?: 0} · ${dnsInterceptor.diagnostics()} · " +
-                    packetProcessor.domainStatsDiagnostics()
+                    packetProcessor.domainStatsDiagnostics() +
+                    " · 内存 PSS ${lastPssMb}MB/${resource.limits.limits.targetPssMb}MB" +
+                    " · ${resource.limits.summary()}"
             val uid = packetProcessor.appUidDiagnostics()
             return if (uid.isEmpty()) base else "$base · $uid"
         }

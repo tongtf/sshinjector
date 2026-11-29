@@ -468,4 +468,35 @@
     <string name="multi_exit_state_stopped">Stopped</string>
     <string name="multi_exit_runtime_conns">%1$d conns</string>
     <string name="multi_exit_runtime_fails">%1$d fails</string>
+
+    <!-- Resource profile / usage (P0-P3) -->
+    <string name="settings_resource_profile">Resources &amp; usage</string>
+    <string name="settings_resource_profile_desc">Profiles, category quotas, app usage and suggestions</string>
+    <string name="resource_tier_lite">Saver</string>
+    <string name="resource_tier_day">Daily</string>
+    <string name="resource_tier_bulk">Bulk</string>
+    <string name="resource_tier_custom">Custom</string>
+    <string name="resource_summary">PSS target %1$d MB · connections %2$d · background bandwidth %3$d%%</string>
+    <string name="resource_estimate">Worst case %1$d MB PSS (Java %2$d MB)</string>
+    <string name="resource_next_connect_hint">Connection-level settings apply on next connect; quotas and caches apply immediately</string>
+    <string name="resource_conn_limit">Connection limit</string>
+    <string name="resource_bg_rate">Background bandwidth share (%)</string>
+    <string name="resource_category_section">Category quotas (share is borrowable, floors are reserved)</string>
+    <string name="resource_category_browser">Browsers</string>
+    <string name="resource_category_video">Video / live</string>
+    <string name="resource_category_download">Downloads / updates</string>
+    <string name="resource_category_social">Messaging</string>
+    <string name="resource_category_system">System services</string>
+    <string name="resource_category_other">Other / unknown</string>
+    <string name="resource_usage_section">App usage (last 7 days)</string>
+    <string name="resource_usage_empty">No usage data yet (starts after connecting)</string>
+    <string name="resource_usage_row">↓%1$s · %2$d connections · peak %3$d</string>
+    <string name="resource_usage_current_cap">Current cap %1$d</string>
+    <string name="resource_usage_no_cap">No per-app cap</string>
+    <string name="resource_rec_initial">Peak %1$d → suggested cap %2$d (%3$d days)</string>
+    <string name="resource_rec_raise">Peak %1$d reached the cap %2$d → suggest %3$d</string>
+    <string name="resource_rec_apply">Apply</string>
+    <string name="resource_rec_clear">Clear cap</string>
+    <string name="resource_usage_clear_all">Clear all usage data</string>
+    <string name="resource_usage_cleared">Usage data cleared</string>
 </resources>

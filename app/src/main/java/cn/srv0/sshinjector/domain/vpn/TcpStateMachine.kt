@@ -1,6 +1,7 @@
 package cn.srv0.sshinjector.domain.vpn
 
 import android.util.Log
+import cn.srv0.sshinjector.domain.model.AppCategory
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.exit.ExitHealth
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
@@ -50,6 +51,9 @@ class TcpStateMachine(
     private val routingSnapshotSource: RoutingSnapshotSource? = null,
     // uid → 包名 (规则按包名写, uid 只是设备事实)。默认 null = 应用规则不参与匹配。
     private val appIdentity: AppIdentity? = null,
+    // 资源档位协作者 (P0-P3): 档位上限 / 分类仲裁 / 用量统计 / 分类器 / 端口→uid。
+    // 默认 null = 未接线的测试环境, 行为与改造前逐字节一致 (所有上限回退到原常量)。
+    private val resource: ResourceContext? = null,
 ) {
     /** 多出口按应用分流的可观测计数 (只增不减; `reset()` 归零)。 */
     private val appRuleWaits = AtomicLong(0)
@@ -327,6 +331,11 @@ class TcpStateMachine(
          * 定位靠 equals, 可变构造参数会让定位返回 -1 —— 同类历史坑见 `PooledSession.lastOpenStallAtMs`)。
          */
         @Volatile var appUid: Int = AppUidResolver.NO_UID
+
+        /** 分类配额 (P1): 建立时按 uid 分类并占用一个分类名额; [categoryHeld] = 是否真的占到了。 */
+        @Volatile var appCategory: AppCategory? = null
+
+        @Volatile var categoryHeld: Boolean = false
 
         /**
          * SYN 到达时发起的归属反查句柄 (设计 §8.5.1)。
@@ -885,6 +894,14 @@ class TcpStateMachine(
             // 上行 forwardToSocks 依赖非阻塞 write 的 write()==0 背压语义, 保持非阻塞。
             // 置 Established 走唯一入口 (内含与 closeTcpConnection 同锁的 Closed 复查):
             // 握手期间客户端 RST 时这里直接返回, 不会出现"已移除的连接继续跑 relay"或假 IP 计数泄漏。
+            if (!acquireCategoryPermit(conn)) {
+                try {
+                    sc.close()
+                } catch (_: IOException) {
+                }
+                closeTcpConnection(connKey, conn)
+                return
+            }
             if (!markEstablished(conn, sc)) return
             val synAckPacket = buildSynAckPacket(conn)
             if (synAckPacket != null) writeSynAck(conn, synAckPacket)
@@ -1275,6 +1292,8 @@ class TcpStateMachine(
         // relay 协程, 因此此时注册可保证协程查询 callback 时必然命中。
         val localPort = (sock.socket().localSocketAddress as? InetSocketAddress)?.port ?: 0
         conn.socksLocalPort = localPort
+        // 端口 → uid 注册 (P1): 分类仲裁与统计共用; uid 未就绪时先登记 NO_UID, 回调里补写
+        resource?.uidRegistry?.register(localPort, conn.appUid)
         var directRelay = false
         if (localPort > 0) {
             try {
@@ -1413,6 +1432,11 @@ class TcpStateMachine(
         // 置 Established + acquire 假 IP 走唯一入口 [markEstablished] (内含与 closeTcpConnection
         // 同锁的 Closed 复查 + 就地关通道): 握手期间客户端 RST 时这里直接返回, 不会出现
         // "已移除的连接继续跑 relay"或"计数只增不减 → 假 IP 池打满 → 后续 CONNECT 全 0x03"。
+        if (!acquireCategoryPermit(conn)) {
+            sock.close()
+            closeTcpConnection(connKey, conn)
+            return ForwardOutcome.FAILED
+        }
         if (!markEstablished(conn, sock)) return ForwardOutcome.FAILED
         // 握手耗时告警: SYN-ACK 是等到这里才发的, 客户端全程在 SYN_SENT 里干等。
         // 分页一次开 6-10 条连接时, 建连耗时直接叠加成"点安装无反应"。
@@ -1560,7 +1584,7 @@ class TcpStateMachine(
             } else {
                 synchronized(conn.pendingReturnLock) {
                     if (!conn.synAckWritten || conn.pendingReturnBytes > 0 || conn.pendingReturnFlushing) {
-                        if (conn.pendingReturnBytes < MAX_PENDING_RETURN_BYTES) {
+                        if (conn.pendingReturnBytes < maxPendingReturnBytes()) {
                             conn.pendingReturn.addLast(payload.copyOfRange(offset, end))
                             conn.pendingReturnBytes += length.toLong()
                         } else {
@@ -1679,7 +1703,7 @@ class TcpStateMachine(
         Log.w(TAG, "pendingReturn overflow conn=${conn.id} dropped=${dropped}B")
         VpnController.appLogThrottled(
             "回程缓存溢出丢弃 · ${target(conn)} — ${dropped}B " +
-                "(pendingReturn 已满 ${MAX_PENDING_RETURN_BYTES}B, 累计丢弃 " +
+                "(pendingReturn 已满 ${maxPendingReturnBytes()}B, 累计丢弃 " +
                 "${droppedReturnQueueBytes.get()}B; 客户端会重传该段, 隧道吞吐受损)",
             level = LogLevel.WARNING,
             throttleKey = "回程缓存溢出丢弃",
@@ -1709,7 +1733,7 @@ class TcpStateMachine(
         payloadLength: Int,
     ): Boolean =
         synchronized(conn.pendingUpstreamLock) {
-            if (conn.pendingUpstreamBytes >= MAX_PENDING_UPSTREAM_BYTES) return false
+            if (conn.pendingUpstreamBytes >= maxPendingUpstreamBytes()) return false
             conn.pendingUpstream.addLast(buffer.array().copyOfRange(payloadStart, payloadStart + payloadLength))
             conn.pendingUpstreamBytes += payloadLength.toLong()
             true
@@ -1911,7 +1935,7 @@ class TcpStateMachine(
         val socksChannel = conn.socksChannel ?: return
 
         scope.launch(sshIoDispatcher.dispatcher) {
-            val buffer = ByteBuffer.allocateDirect(RELAY_BUFFER_SIZE)
+            val buffer = ByteBuffer.allocateDirect(relayBufferSize())
             var cleanEof = false
             // socksChannel 是非阻塞的: read 返回 0 = 暂无数据, 必须退避。否则空闲连接忙轮询
             // 烧满一核并占死一条 ssh-io 线程 (池饱和后新连接全被 0x05 拒)。
@@ -2130,7 +2154,7 @@ class TcpStateMachine(
                 packet.put(0x01) // NOP (对齐惯例)
                 packet.put(0x03)
                 packet.put(0x03)
-                packet.put(ADVERTISED_WSCALE_SHIFT.toByte()) // 本端通告窗口的缩放因子 (上行 64KB 封顶的解法)
+                packet.put(windowShift().toByte()) // 本端通告窗口的缩放因子 (上行 64KB 封顶的解法)
             }
 
             if (!isIPv6) {
@@ -2418,6 +2442,7 @@ class TcpStateMachine(
             // 句柄一定会完成 (未命中给 NO_UID): 这里必须挡掉 -1, 绝不能写进统计条目
             if (uid < 0) return@onComplete
             conn.appUid = uid
+            if (conn.socksLocalPort > 0) resource?.uidRegistry?.register(conn.socksLocalPort, uid)
             if (conn.state == TcpConnection.TcpState.Closed) {
                 domainStats.attachAppUid(statsKey(conn), uid)
             }
@@ -2510,6 +2535,14 @@ class TcpStateMachine(
         // 拿不到就当没有, 不影响任何隧道行为。晚到的回调由 enqueueAppUidLookup 里的补写路径兜住。
         val uid = conn.appUid
         if (uid >= 0) domainStats.attachAppUid(domainKey, uid)
+        // 应用用量统计 (P2): 只做内存累加, 60s 批量落盘 (见 AppUsageStore.flush)。
+        resource?.usage?.recordClose(
+            uid = uid,
+            upBytes = conn.forwardedBytes,
+            downBytes = conn.downstreamBytes,
+            lifetimeMs = System.currentTimeMillis() - conn.createdAt,
+        )
+        if (conn.socksLocalPort > 0) resource?.uidRegistry?.remove(conn.socksLocalPort)
         // F6: 通知浏览器使其立即 abort 而非挂死; 移除条目后同五元组新 SYN 自动重建。
         // graceful=true (远端正常 EOF) 发 FIN+ACK 而非 RST: 对端是正常收尾的应用,
         // RST 会让它看到 connection reset; 出错/拒绝/陈旧/断线清理仍走 RST 立即 abort。
@@ -2537,6 +2570,10 @@ class TcpStateMachine(
         // 否则"close 先跑 release、establish 再 acquire"会让计数永久泄漏 (见 acquire 处注释)。
         synchronized(conn) {
             releaseUnusedFakeIps(conn)
+            if (conn.categoryHeld) {
+                conn.categoryHeld = false
+                resource?.arbiter?.release(conn.appCategory ?: AppCategory.OTHER, conn.appUid)
+            }
         }
         // 唤醒窗口闸门上的回程线程 (先置 volatile state 再 notify; 锁纪律见 awaitFlowCapacity)
         synchronized(conn.flowLock) { conn.flowLock.notifyAll() }
@@ -2555,6 +2592,45 @@ class TcpStateMachine(
             conn.socksChannel?.close()
         } catch (_: Exception) {
         }
+    }
+
+    // —— 资源档位读点 (P0): 全部在**连接建立时**读一次, 新参数只对新连接生效 --------
+
+    private fun maxPendingReturnBytes(): Int = resource?.limits?.limits?.pendingReturnBytes ?: MAX_PENDING_RETURN_BYTES
+
+    private fun maxPendingUpstreamBytes(): Long =
+        (resource?.limits?.limits?.pendingUpstreamBytes ?: MAX_PENDING_UPSTREAM_BYTES.toInt()).toLong()
+
+    private fun windowShift(): Int = resource?.limits?.limits?.windowScale ?: ADVERTISED_WSCALE_SHIFT
+
+    private fun relayBufferSize(): Int = resource?.limits?.limits?.relayBufferBytes ?: RELAY_BUFFER_SIZE
+
+    /**
+     * 分类配额 (P1) 的**唯一占用入口**。
+     *
+     * 时机: 放在 `markEstablished` **之前** (此时 uid 反查通常已完成; 通道已建但 SYN-ACK 未发)。
+     * uid 未知 ([AppUidResolver.NO_UID]) 时**直接放行** —— 反查失败成片时若按 OTHER 5% 配额去拒,
+     * 会把整个隧道打成"什么都连不上"; 未知连接只受全局预算 (ConnectionBudget) 约束。
+     *
+     * 返回 false = 分类已满, 调用方必须关闭通道并按失败路径走 (closeTcpConnection 会发 RST)。
+     */
+    private fun acquireCategoryPermit(conn: TcpConnection): Boolean {
+        val ctx = resource ?: return true
+        val uid = conn.appUid
+        if (uid < 0) return true
+        val category = ctx.classifier.classify(uid)
+        conn.appCategory = category
+        if (!ctx.arbiter.tryAcquire(category, uid)) {
+            VpnController.appLogThrottled(
+                "分类配额已满 · ${target(conn)} — ${category.name.lowercase()} (${ctx.arbiter.diagnostics()})",
+                level = LogLevel.WARNING,
+                throttleKey = "分类配额已满",
+            )
+            return false
+        }
+        conn.categoryHeld = true
+        ctx.usage.recordActive(uid, ctx.arbiter.activeOfUid(uid))
+        return true
     }
 
     /**

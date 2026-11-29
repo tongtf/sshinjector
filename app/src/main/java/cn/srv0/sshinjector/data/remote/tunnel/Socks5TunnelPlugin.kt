@@ -21,6 +21,7 @@ class Socks5TunnelPlugin(
     private val dnsInterceptor: DnsInterceptor,
     private val sshIoDispatcher: cn.srv0.sshinjector.domain.vpn.SshIoDispatcher,
     private val budgetHolder: cn.srv0.sshinjector.domain.vpn.ConnectionBudgetHolder,
+    private val resourceLimits: cn.srv0.sshinjector.domain.vpn.ResourceLimits,
     override val exitId: String,
     private val label: String,
 ) : TunnelPlugin {
@@ -111,6 +112,7 @@ class Socks5TunnelPlugin(
                     sshIoDispatcher,
                     // 全出口共享预算: 取**当前会话**的那一个 (holder 为空 = 不限额, 与改造前一致)
                     budget = budgetHolder.current,
+                    resourceLimits = resourceLimits,
                 )
             // 每次连接生成新凭据 (RFC 1929); 必须在 start() 前设置, 否则先到的连接会 fail-closed 被拒
             val auth = generateSocksAuth()

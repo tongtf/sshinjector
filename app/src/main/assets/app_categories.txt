@@ -1,0 +1,89 @@
+# 应用分类表 (P1) —— 每行 "分类 包名", # 之后是注释。
+# 分类: BROWSER / VIDEO / DOWNLOAD / SOCIAL / SYSTEM
+# 未列出的应用: 系统应用归 SYSTEM, 其余按 ApplicationInfo.category, 最后兜底 OTHER。
+# 维护原则: 只收"真实流量大头"的包名, 不追求穷举; 用户可在设置页单独改分类。
+
+# ---- 浏览器 ----
+BROWSER com.android.chrome
+BROWSER com.chrome.beta
+BROWSER com.chrome.dev
+BROWSER com.kiwibrowser.browser
+BROWSER org.mozilla.firefox
+BROWSER org.mozilla.firefox_beta
+BROWSER com.microsoft.emmx
+BROWSER com.brave.browser
+BROWSER com.android.browser
+BROWSER com.tencent.mtt
+BROWSER com.UCMobile
+BROWSER com.quark.browser
+BROWSER com.baidu.searchbox
+BROWSER com.sec.android.app.sbrowser
+BROWSER com.opera.browser
+BROWSER com.opera.mini.native
+BROWSER com.duckduckgo.mobile.android
+BROWSER org.chromium.webview_shell
+
+# ---- 视频 / 直播 / 音乐 ----
+VIDEO com.google.android.youtube
+VIDEO com.google.android.apps.youtube.music
+VIDEO tv.danmaku.bili
+VIDEO com.ss.android.ugc.aweme
+VIDEO com.ss.android.ugc.aweme.lite
+VIDEO com.tencent.qqlive
+VIDEO com.qiyi.video
+VIDEO com.youku.phone
+VIDEO com.netflix.mediaclient
+VIDEO com.amazon.avod.thirdpartyclient
+VIDEO com.disney.disneyplus
+VIDEO com.spotify.music
+VIDEO com.netease.cloudmusic
+VIDEO com.kugou.android
+VIDEO com.tencent.karaoke
+VIDEO com.douban.frodo
+
+# ---- 下载 / 网盘 / 应用商店 ----
+DOWNLOAD com.android.providers.downloads
+DOWNLOAD com.google.android.apps.nbu.files
+DOWNLOAD com.xunlei.downloadprovider
+DOWNLOAD com.baidu.netdisk
+DOWNLOAD com.alicloud.databox
+DOWNLOAD com.quark.cloud.drive
+DOWNLOAD com.tencent.android.qqdownloader
+DOWNLOAD com.xiaomi.market
+DOWNLOAD com.huawei.appmarket
+DOWNLOAD com.oppo.market
+DOWNLOAD com.heytap.market
+DOWNLOAD com.bbk.appstore
+DOWNLOAD org.fdroid.fdroid
+DOWNLOAD com.aurora.store
+
+# ---- 社交通讯 / 推送 ----
+SOCIAL com.tencent.mm
+SOCIAL com.tencent.mobileqq
+SOCIAL com.tencent.tim
+SOCIAL org.telegram.messenger
+SOCIAL org.telegram.messenger.web
+SOCIAL com.whatsapp
+SOCIAL com.facebook.orca
+SOCIAL com.facebook.katana
+SOCIAL com.instagram.android
+SOCIAL com.twitter.android
+SOCIAL com.sina.weibo
+SOCIAL com.alibaba.android.rimet
+SOCIAL com.ss.android.lark
+SOCIAL com.tencent.wework
+SOCIAL com.google.android.apps.messaging
+SOCIAL com.discord
+
+# ---- 系统 / 推送服务 (默认不参与单应用配额) ----
+SYSTEM com.google.android.gms
+SYSTEM com.google.android.gsf
+SYSTEM com.android.vending
+SYSTEM com.google.android.gsf.login
+SYSTEM com.google.android.backuptransport
+SYSTEM com.android.providers.media
+SYSTEM com.android.providers.contacts
+SYSTEM com.android.settings
+SYSTEM com.android.systemui
+SYSTEM com.android.phone
+SYSTEM com.android.shell

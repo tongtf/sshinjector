@@ -46,6 +46,7 @@ class Socks5TunnelPluginFactory
         private val dnsInterceptor: DnsInterceptor,
         private val sshIoDispatcher: SshIoDispatcher,
         private val budgetHolder: ConnectionBudgetHolder,
+        private val resourceLimits: cn.srv0.sshinjector.domain.vpn.ResourceLimits,
     ) : TunnelPluginFactory {
         override val protocolId = "socks5"
 
@@ -59,13 +60,14 @@ class Socks5TunnelPluginFactory
                 } else {
                     // 附加出口必须有自己的池 (3 条会话), 否则出口之间没有任何隔离。
                     // `exitLabel` 让它的池失败日志降 WARNING 并指明出口 (C-5)。
-                    JschSshClient(keyManager, knownHosts, serverDao).also { it.exitLabel = exitId }
+                    JschSshClient(keyManager, knownHosts, serverDao, resourceLimits).also { it.exitLabel = exitId }
                 }
             return Socks5TunnelPlugin(
                 client = client,
                 dnsInterceptor = dnsInterceptor,
                 sshIoDispatcher = sshIoDispatcher,
                 budgetHolder = budgetHolder,
+                resourceLimits = resourceLimits,
                 exitId = exitId,
                 label = label,
             )

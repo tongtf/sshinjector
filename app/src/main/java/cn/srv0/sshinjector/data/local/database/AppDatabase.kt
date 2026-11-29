@@ -8,9 +8,12 @@ import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import cn.srv0.sshinjector.data.local.converter.Converters
+import cn.srv0.sshinjector.data.local.dao.AppUsageDao
 import cn.srv0.sshinjector.data.local.dao.ProxyExitDao
 import cn.srv0.sshinjector.data.local.dao.ServerDao
 import cn.srv0.sshinjector.data.local.dao.WhitelistDao
+import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
+import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
 import cn.srv0.sshinjector.data.local.entity.ProxyExitEntity
 import cn.srv0.sshinjector.data.local.entity.ServerEntity
 import cn.srv0.sshinjector.data.local.entity.WhitelistAppEntity
@@ -20,8 +23,10 @@ import cn.srv0.sshinjector.data.local.entity.WhitelistAppEntity
         ServerEntity::class,
         WhitelistAppEntity::class,
         ProxyExitEntity::class,
+        AppUsageEntity::class,
+        AppLimitEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 @TypeConverters(
@@ -33,6 +38,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun whitelistDao(): WhitelistDao
 
     abstract fun proxyExitDao(): ProxyExitDao
+
+    abstract fun appUsageDao(): AppUsageDao
 
     companion object {
         @Volatile private var instance: AppDatabase? = null
@@ -63,6 +70,40 @@ abstract class AppDatabase : RoomDatabase() {
                 }
             }
 
+        private val MIGRATION_5_6 =
+            object : Migration(5, 6) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `app_usage_daily` (
+                            `uid` INTEGER NOT NULL,
+                            `day` INTEGER NOT NULL,
+                            `upBytes` INTEGER NOT NULL,
+                            `downBytes` INTEGER NOT NULL,
+                            `conns` INTEGER NOT NULL,
+                            `peakConns` INTEGER NOT NULL,
+                            `activeMs` INTEGER NOT NULL,
+                            `pkg` TEXT,
+                            `lastSeen` INTEGER NOT NULL,
+                            PRIMARY KEY(`uid`, `day`)
+                        )
+                        """,
+                    )
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_app_usage_daily_day` ON `app_usage_daily` (`day`)")
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `app_limits` (
+                            `uid` INTEGER NOT NULL,
+                            `category` TEXT,
+                            `maxConns` INTEGER NOT NULL,
+                            `updatedAt` INTEGER NOT NULL,
+                            PRIMARY KEY(`uid`)
+                        )
+                        """,
+                    )
+                }
+            }
+
         fun getInstance(context: Context): AppDatabase =
             instance ?: synchronized(this) {
                 val created =
@@ -74,6 +115,7 @@ abstract class AppDatabase : RoomDatabase() {
                         ).addMigrations(MIGRATION_2_3)
                         .addMigrations(MIGRATION_3_4)
                         .addMigrations(MIGRATION_4_5)
+                        .addMigrations(MIGRATION_5_6)
                         .build()
                 instance = created
                 created

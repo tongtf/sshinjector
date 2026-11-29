@@ -32,6 +32,8 @@ class PacketProcessor
         private val routingTableStore: RoutingTableStore? = null,
         // uid → 包名; null = 应用规则不参与匹配 (测试)。
         private val appIdentity: AppIdentity? = null,
+        // 资源档位协作者 (P0-P3)。null = 测试/未接线, 所有上限回退到原常量。
+        private val resource: ResourceContext? = null,
     ) {
         companion object {
             const val DEFAULT_CONNECTION_CLEANUP_TIMEOUT_MS = 300000L // 5 分钟默认值
@@ -55,6 +57,7 @@ class PacketProcessor
                 appUidResolver,
                 routingTableStore,
                 appIdentity,
+                resource,
             )
         private val udpRelay = UdpRelay(stats)
         private val icmpv6Responder = Icmpv6Responder({ tunSink })

@@ -7,6 +7,7 @@ import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.RemoteDomainResolver
 import cn.srv0.sshinjector.domain.vpn.RemoteResolveOutcome
+import cn.srv0.sshinjector.domain.vpn.ResourceLimits
 import cn.srv0.sshinjector.domain.vpn.SshChannelFactory
 import cn.srv0.sshinjector.domain.vpn.TunnelChannel
 import cn.srv0.sshinjector.ui.viewmodel.LogLevel
@@ -562,6 +563,7 @@ class JschSshClient
         private val keyManager: SshKeyManager,
         private val knownHostsManager: KnownHostsManager,
         private val serverDao: ServerDao,
+        private val resourceLimits: ResourceLimits = ResourceLimits(),
     ) : SshChannelFactory,
         RemoteCommandExecutor,
         RemoteDomainResolver {
@@ -573,6 +575,12 @@ class JschSshClient
          * 必须放 body 属性: 本类由 Hilt `@Inject` 构造, 加 `String` 构造参数会打断 Dagger 绑定。
          */
         @Volatile var exitLabel: String = ""
+
+        /**
+         * 通道输入管道上限 (P0): 档位值来自 [resourceLimits]。
+         * **必须在 `getInputStream()` 之前设置** —— JSch 建流时读取该配置。
+         */
+        private fun pipedBufferSize(): String = resourceLimits.limits.sshPipeBytes.toString()
 
         companion object {
             private const val TAG = "JschSshClient"
@@ -644,7 +652,6 @@ class JschSshClient
              * 浏览正常但下载卡"等待中"。放大到 1MB 让管道可增长, 单个慢消费者
              * (TUN 写被阻塞的 `TunSink.writeBlocking` 卡住) 不再 32KB 就冻住整条会话。
              */
-            private const val MAX_INPUT_BUFFER_SIZE = "1048576"
             private const val CHANNEL_SEND_MAX_PACKET_SIZE = 64 * 1024
             private const val CHANNEL_CONNECT_TIMEOUT_MS = 10000
 
@@ -912,7 +919,7 @@ class JschSshClient
                 s.setConfig("StrictHostKeyChecking", "yes")
                 s.setConfig("TCPNoDelay", "yes") // 禁用 Nagle, 降低 SSH 小包 (ACK/交互) 的 RTT
                 // 必须在任何 getInputStream() 之前: 该配置在建流时读取 (见常量注释)
-                s.setConfig("max_input_buffer_size", MAX_INPUT_BUFFER_SIZE)
+                s.setConfig("max_input_buffer_size", pipedBufferSize())
                 s.setConfig("PreferredAuthentications", "publickey,password")
                 s.setConfig("PubkeyAuthentication", "yes")
                 s.setConfig("PasswordAuthentication", "yes")
@@ -1892,7 +1899,7 @@ class JschSshClient
                     s.setConfig("PreferredAuthentications", "publickey,password")
                     s.setConfig("PubkeyAuthentication", "yes")
                     s.setConfig("PasswordAuthentication", "yes")
-                    s.setConfig("max_input_buffer_size", MAX_INPUT_BUFFER_SIZE)
+                    s.setConfig("max_input_buffer_size", pipedBufferSize())
                     applyAlgorithmWhitelist(s)
                     s.setTimeout(config.connectTimeout)
 

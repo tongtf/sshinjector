@@ -468,4 +468,35 @@
     <string name="multi_exit_state_stopped">已停止</string>
     <string name="multi_exit_runtime_conns">%1$d 连</string>
     <string name="multi_exit_runtime_fails">失败 %1$d</string>
+
+    <!-- 资源档位 / 用量 (P0-P3) -->
+    <string name="settings_resource_profile">资源与用量</string>
+    <string name="settings_resource_profile_desc">档位、分类配额、应用用量与推荐</string>
+    <string name="resource_tier_lite">省电</string>
+    <string name="resource_tier_day">日常</string>
+    <string name="resource_tier_bulk">大流量</string>
+    <string name="resource_tier_custom">自定义</string>
+    <string name="resource_summary">目标 PSS %1$d MB · 并发 %2$d · 后台带宽 %3$d%%</string>
+    <string name="resource_estimate">最坏估算 PSS %1$d MB（Java %2$d MB）</string>
+    <string name="resource_next_connect_hint">连接级参数（缓冲/窗口/线程）下次连接生效；配额与缓存立即生效</string>
+    <string name="resource_conn_limit">连接上限</string>
+    <string name="resource_bg_rate">后台带宽占比（%）</string>
+    <string name="resource_category_section">分类配额（份额可借用，保底不可借）</string>
+    <string name="resource_category_browser">浏览器</string>
+    <string name="resource_category_video">视频/直播</string>
+    <string name="resource_category_download">下载/更新</string>
+    <string name="resource_category_social">社交通讯</string>
+    <string name="resource_category_system">系统服务</string>
+    <string name="resource_category_other">其它/未知</string>
+    <string name="resource_usage_section">应用用量（最近 7 天）</string>
+    <string name="resource_usage_empty">暂无用量数据（连接后开始记录）</string>
+    <string name="resource_usage_row">↓%1$s · %2$d 次连接 · 峰值 %3$d</string>
+    <string name="resource_usage_current_cap">当前上限 %1$d 条</string>
+    <string name="resource_usage_no_cap">未设置单独上限</string>
+    <string name="resource_rec_initial">历史峰值 %1$d 条 → 建议上限 %2$d（%3$d 天样本）</string>
+    <string name="resource_rec_raise">峰值 %1$d 已顶到上限 %2$d → 建议上调到 %3$d</string>
+    <string name="resource_rec_apply">应用</string>
+    <string name="resource_rec_clear">清除上限</string>
+    <string name="resource_usage_clear_all">清除全部用量统计</string>
+    <string name="resource_usage_cleared">用量统计已清除</string>
 </resources>

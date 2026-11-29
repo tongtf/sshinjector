@@ -74,6 +74,8 @@ class Socks5ProxyServer
          * 不跨会话复用 (复用会让泄漏的 permit 永久吃掉新会话容量)。
          */
         private val budget: ConnectionBudget? = null,
+        /** 资源档位 (P0): 发送队列/回程读缓冲按档位取; null = 测试/未接线, 回退原常量。 */
+        private val resourceLimits: ResourceLimits? = null,
     ) {
         private var serverChannel: ServerSocketChannel? = null
         private var selector: Selector? = null
@@ -340,6 +342,9 @@ class Socks5ProxyServer
                     },
                     ipToDomainLookup = { dnsInterceptor.lookupDomain(it) },
                     expectedAuth = expectedAuth,
+                    bufferBytes = resourceLimits?.limits?.relayBufferBytes ?: 32_768,
+                    sendQueueCapacity = resourceLimits?.limits?.sshSendQueue ?: SSH_SEND_QUEUE_CAPACITY,
+                    readBufferBytes = resourceLimits?.limits?.relayBufferBytes ?: 65_535,
                 )
 
             // 延迟查找回调: relayFromTarget 首次使用前从 pendingTunCallbacks 获取
@@ -406,8 +411,12 @@ private class Socks5Connection(
     private val onClosed: (upBytes: Long, downBytes: Long) -> Unit,
     private val ipToDomainLookup: ((String) -> String?)? = null,
     private val expectedAuth: Pair<String, String>? = null,
+    // 资源档位 (P0) 的连接级取值: 构造时定死, 会话中改档位只影响新连接
+    private val bufferBytes: Int = 32_768,
+    private val sendQueueCapacity: Int = SSH_SEND_QUEUE_CAPACITY,
+    private val readBufferBytes: Int = 65_535,
 ) {
-    private val buffer = ByteBuffer.allocateDirect(32768)
+    private val buffer = ByteBuffer.allocateDirect(bufferBytes)
 
     @Volatile private var state = SocksState.Handshake
     private var targetTunnel: TunnelChannel? = null
@@ -479,7 +488,7 @@ private class Socks5Connection(
     // 满时挂连接级单槽(不丢)并经回调暂停 OP_READ, 写协程腾出空间后回填。
     private val outgoingGate =
         BackpressureGate(
-            capacity = SSH_SEND_QUEUE_CAPACITY,
+            capacity = sendQueueCapacity,
             lock = backpressureLock,
             onBlocked = {
                 // 必须计数: diagnostics() 的「背压触发 N 次」是上行重传风暴的唯一可见证据,
@@ -981,7 +990,7 @@ private class Socks5Connection(
         val input = tunnel.inputStream ?: return
 
         scope.launch(sshIoDispatcher.dispatcher) {
-            val readBuffer = ByteBuffer.allocate(65535) // 增加到 64KB
+            val readBuffer = ByteBuffer.allocate(readBufferBytes)
             // 延迟查找回调: pendingTunCallbacks 由 TcpStateMachine.registerTunCallback 预先登记,
             // 连接对象先于回调创建 (SYN 处理阶段), 因此不能在构造时解析
             val callback = pendingTunCallbacksRef?.get(tunCallbackKey)

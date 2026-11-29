@@ -342,6 +342,18 @@ class SshVpnService : VpnService() {
         }
     }
 
+    /**
+     * 系统内存压力: 只裁缓存 (DNS 应答缓存/映射表 LRU/域名统计), 不拆连接。
+     * 后台下载时被拆连接 = 用户可见中断, 而缓存本就可以重建。
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        try {
+            vpnController.handleMemoryPressure(level)
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onStartCommand(
         intent: Intent?,
         flags: Int,

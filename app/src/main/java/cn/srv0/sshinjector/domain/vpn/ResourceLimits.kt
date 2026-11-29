@@ -1,0 +1,69 @@
+package cn.srv0.sshinjector.domain.vpn
+
+import cn.srv0.sshinjector.domain.model.AppCategory
+import cn.srv0.sshinjector.domain.model.CategoryQuota
+import cn.srv0.sshinjector.domain.model.ProfileLimits
+import cn.srv0.sshinjector.domain.model.ResourceTier
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * 运行时资源上限 (P0)。
+ *
+ * 单一真相源: 连接时由 `VpnController.connect` 从 `SettingsDataStore` 载入档位并 [apply]。
+ * 各消费方**读字段**而不是缓存常量:
+ * - 每连接参数 (管道/窗口/pending/缓冲/队列) 在**建立连接时**读一次 → 新连接生效;
+ * - 全局参数 (连接上限/缓存/日志/看门狗) 立即生效。
+ *
+ * 为什么不用构造注入: 这些值在 DI 构造时还不存在 (要等 DataStore 读盘), 且必须能热更新。
+ */
+@Singleton
+class ResourceLimits
+    @Inject
+    constructor() {
+        @Volatile
+        private var state: State = State(ResourceTier.DAY, ResourceTier.DAY.preset(), ResourceTier.DAY.defaultQuotas())
+
+        val tier: ResourceTier get() = state.tier
+
+        val limits: ProfileLimits get() = state.limits
+
+        val quotas: Map<AppCategory, CategoryQuota> get() = state.quotas
+
+        /**
+         * 单应用连接上限覆盖 (uid → cap), 由 `AppUsageStore.refreshLimits()` 从 DB 载入。
+         * 空 = 全部跟随分类。仲裁器读它, 所以改完立刻对新连接生效。
+         */
+        @Volatile
+        var appCaps: Map<Int, Int> = emptyMap()
+            private set
+
+        fun setAppCaps(caps: Map<Int, Int>) {
+            appCaps = caps
+        }
+
+        /** 应用一档配置; [quotas] 为空时用档位默认。 */
+        fun apply(
+            tier: ResourceTier,
+            limits: ProfileLimits = tier.preset(),
+            quotas: Map<AppCategory, CategoryQuota> = tier.defaultQuotas(),
+        ) {
+            state = State(tier, limits, quotas)
+        }
+
+        /** 只改分类配额 (设置页实时调整), 保留当前档位与容量参数。 */
+        fun applyQuotas(quotas: Map<AppCategory, CategoryQuota>) {
+            state = state.copy(quotas = quotas)
+        }
+
+        /** 当前配置的一句话摘要 (快照/设置页共用)。 */
+        fun summary(): String =
+            "档位 ${state.tier.name.lowercase()} · 并发 ${state.limits.maxConnections} · " +
+                "目标 PSS ${state.limits.targetPssMb}MB · 后台带宽 ${state.limits.backgroundRatePercent}%"
+
+        private data class State(
+            val tier: ResourceTier,
+            val limits: ProfileLimits,
+            val quotas: Map<AppCategory, CategoryQuota>,
+        )
+    }

@@ -71,6 +71,10 @@ class DomainStatsStore
             const val NO_UID: Int = -1
         }
 
+        /** 运行时上限 (P0 档位): 默认等于 [MAX_DOMAINS], 连接时由 VpnController 下发。 */
+        @Volatile
+        var maxDomains: Int = MAX_DOMAINS
+
         /** 单个域名的可变聚合条目。普通 class (非 data class): 覆盖 11 个字段的 equals/toString 没有意义。 */
         private class Entry(
             val domain: String,
@@ -153,7 +157,7 @@ class DomainStatsStore
             if (winner != null) {
                 // 并发下别的线程先插入了: 累加到它身上, fresh 丢弃。
                 synchronized(winner) { winner.accumulate(dstPort, upBytes, downBytes, startedAtMs, kind, nowMs) }
-            } else if (map.size > MAX_DOMAINS) {
+            } else if (map.size > maxDomains) {
                 trimPending = true
             }
         }
@@ -253,9 +257,12 @@ class DomainStatsStore
         }
 
         /** 低频: 只在 PacketProcessor 的 100ms 巡检里调, 内部按 [TRIM_INTERVAL_MS] 门控。返回本次淘汰数。 */
-        fun maybeTrim(nowMs: Long): Int {
+        fun maybeTrim(
+            nowMs: Long,
+            force: Boolean = false,
+        ): Int {
             synchronized(gate) {
-                if (nowMs < nextTrimAllowedAtMs) return 0
+                if (!force && nowMs < nextTrimAllowedAtMs) return 0
                 nextTrimAllowedAtMs = nowMs + TRIM_INTERVAL_MS
             }
             return sweepAndTrim(nowMs)
@@ -268,7 +275,7 @@ class DomainStatsStore
          * 时候才追加一节 —— 那是"3 槽不够"的唯一可见信号。O(1)。
          */
         fun diagnostics(): String {
-            val base = "域名统计 ${map.size}/$MAX_DOMAINS(淘汰 ${trimmedTotalCount.get()})"
+            val base = "域名统计 ${map.size}/$maxDomains(淘汰 ${trimmedTotalCount.get()})"
             val overflow = appUidOverflowCount.get()
             return if (overflow > 0L) "$base · 归属溢出 $overflow" else base
         }
@@ -288,8 +295,8 @@ class DomainStatsStore
                 val lastSeen = synchronized(entry) { entry.lastSeenAt }
                 if (lastSeen < expiredBefore && map.remove(entry.domain, entry)) removed++
             }
-            if (trimPending || map.size > MAX_DOMAINS) {
-                val target = MAX_DOMAINS * 9 / 10
+            if (trimPending || map.size > maxDomains) {
+                val target = maxDomains * 9 / 10
                 val overflow = map.size - target
                 if (overflow > 0) {
                     val victims = map.values.sortedBy { synchronized(it) { it.lastSeenAt } }.take(overflow)

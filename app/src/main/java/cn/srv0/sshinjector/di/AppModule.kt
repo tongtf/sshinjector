@@ -39,6 +39,9 @@ object AppModule {
     fun provideProxyExitDao(db: AppDatabase): cn.srv0.sshinjector.data.local.dao.ProxyExitDao = db.proxyExitDao()
 
     @Provides
+    fun provideAppUsageDao(db: AppDatabase): cn.srv0.sshinjector.data.local.dao.AppUsageDao = db.appUsageDao()
+
+    @Provides
     @Singleton
     fun provideAppIdentity(
         @ApplicationContext context: Context,

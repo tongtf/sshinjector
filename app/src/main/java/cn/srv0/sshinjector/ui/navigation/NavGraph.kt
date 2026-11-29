@@ -17,6 +17,7 @@ import cn.srv0.sshinjector.ui.screen.settings.AdBlockSettingsScreen
 import cn.srv0.sshinjector.ui.screen.settings.DomainListSettingsScreen
 import cn.srv0.sshinjector.ui.screen.settings.DomainStatsScreen
 import cn.srv0.sshinjector.ui.screen.settings.LogScreen
+import cn.srv0.sshinjector.ui.screen.settings.ResourceProfileScreen
 import cn.srv0.sshinjector.ui.screen.settings.SettingsScreen
 import cn.srv0.sshinjector.ui.screen.settings.SuggestionReviewScreen
 import cn.srv0.sshinjector.ui.screen.whitelist.WhitelistScreen
@@ -74,7 +75,11 @@ fun AppNavGraph(
                 onNavigateToLogs = { navController.navigate("logs") },
                 onNavigateToDomainStats = { navController.navigate("domain_stats") },
                 onNavigateToMultiExit = { navController.navigate("multi_exit") },
+                onNavigateToResourceProfile = { navController.navigate("resource_profile") },
             )
+        }
+        composable("resource_profile") {
+            ResourceProfileScreen(onNavigateBack = { navController.popBackStack() })
         }
         composable("multi_exit") {
             MultiExitScreen(

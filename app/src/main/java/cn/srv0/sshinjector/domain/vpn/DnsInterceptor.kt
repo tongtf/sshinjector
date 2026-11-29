@@ -1400,6 +1400,19 @@ class DnsInterceptor
         }
 
         /**
+         * 内存压力下裁剪**可丢**的缓存 (P0 看门狗 / onTrimMemory 共用)。
+         *
+         * 只清 DNS 应答缓存 (未命中就重查, 语义安全), 映射表只做 LRU trim ——
+         * 直接清映射会让活动连接的假 IP 反查失败 (SOCKS 0x03), 那是故障不是优化。
+         */
+        fun trimCachesForMemoryPressure() {
+            dnsCache.entries.clear()
+            ipToDomain.trim()
+            realIpToDomain.trim()
+            domainToIp.trim()
+        }
+
+        /**
          * 会话边界 (connect 与 disconnect 都调用): 在途查询、DNS 缓存、待投递应答全部作废。
          * 上次会话的应答留在缓存里会让网络切换后继续返回旧网络的真实 IP (最长 TTL)。
          */
