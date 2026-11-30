@@ -113,18 +113,23 @@ class AppUsageStore
 
         private suspend fun flushLocked() {
             val day = todayKey()
-            // 保留/有界清理**不能**被"本窗口没有新用量"跳过: 否则连续几天没连接时表会长期超限
+            // 保留/有界清理**不能**被"本窗口没有新用量"跳过: 否则连续几天没连接时表会长期超限。
+            // 清理失败 (busy/磁盘满) 只记日志继续写用量 —— 它绝不能中断调用方 (disconnect 的清理链)。
             if (day != lastRetentionDay) {
-                val cutoff = dayKey(LocalDate.now().minusDays(RETENTION_DAYS.toLong() - 1))
-                dao.deleteBefore(cutoff)
-                var rows = dao.countAll()
-                var guard = 0
-                while (rows > MAX_ROWS && guard < MAX_TRIM_DAYS_PER_CYCLE) {
-                    if (dao.deleteOldestDay() <= 0) break
-                    rows = dao.countAll()
-                    guard++
+                try {
+                    val cutoff = dayKey(LocalDate.now().minusDays(RETENTION_DAYS.toLong() - 1))
+                    dao.deleteBefore(cutoff)
+                    var rows = dao.countAll()
+                    var guard = 0
+                    while (rows > MAX_ROWS && guard < MAX_TRIM_DAYS_PER_CYCLE) {
+                        if (dao.deleteOldestDay() <= 0) break
+                        rows = dao.countAll()
+                        guard++
+                    }
+                    lastRetentionDay = day // 清理成功后才置位, 失败下次重试
+                } catch (_: Exception) {
+                    // 下次巡检再试
                 }
-                lastRetentionDay = day // 清理成功后才置位, 失败下次重试
             }
             val (rows, peaks, now) = drain()
             if (rows.isEmpty() && peaks.isEmpty()) return

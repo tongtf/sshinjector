@@ -931,8 +931,13 @@ class VpnController
             } catch (e: Exception) {
                 Log.w("VpnController", "resetTcpState failed: ${e.message}")
             }
-            // 与 disconnect 对齐: resetTcpState 把连接用量记进内存, 这里必须落盘 (forceReset 会绕过整条链)
-            withContext(NonCancellable) { resource.usage.flush() }
+            // 与 disconnect 对齐: resetTcpState 把连接用量记进内存, 这里必须落盘 (forceReset 会绕过整条链)。
+            // 同样包 try: 统计写入失败不得让强制清理卡在中途。
+            try {
+                withContext(NonCancellable) { resource.usage.flush() }
+            } catch (e: Exception) {
+                Log.w("VpnController", "usage flush on forceReset failed: ${e.message}")
+            }
 
             // 断开 SSH 连接
             // 停止所有隧道插件
@@ -965,8 +970,11 @@ class VpnController
 
             // 用量统计: resetTcpState 已把本会话连接逐条 recordClose 进内存, 这里必须刷一次
             // (否则 <30s 的会话一条都不落库); NonCancellable 防止 cancelChildren 之后的清理被取消。
-            withContext(NonCancellable) {
-                resource.usage.flush()
+            // **包 try**: 一次 SQLite busy/磁盘满不能中断断开链 (否则 stopAll/关流/置 Disconnected 全跳过)。
+            try {
+                withContext(NonCancellable) { resource.usage.flush() }
+            } catch (e: Exception) {
+                Log.w("VpnController", "usage flush on disconnect failed: ${e.message}")
             }
             sessionMultiExitEnabled = false
             // 清理状态
