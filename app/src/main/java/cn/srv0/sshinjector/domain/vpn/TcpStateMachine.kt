@@ -86,7 +86,7 @@ class TcpStateMachine(
          * 在 2.5G 带宽下会成为单核瓶颈; 批量把交接次数除以 64, 同时把跨连接排队控制在
          * 百 KB 量级 —— 不想让一条慢连接在写队列里攥着几 MB。
          */
-        private const val RETURN_BATCH_PACKETS = 64
+        internal const val RETURN_BATCH_PACKETS = 64
         private const val UINT32_MASK = 0xFFFFFFFFL
         private const val TUN_CONNECT_TIMEOUT_MS = 5000
 

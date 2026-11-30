@@ -213,21 +213,21 @@ P5   发布纪律 + 1.3.5 发版说明                                      [持
 | P1-1 appCaps 未执行 | `ResourceArbiterTest.per-app cap rejects only that uid` | ✅ 已有 |
 | P1-2 清不掉旧值 | `AppUsageStoreTest.clearing cap keeps the category and vice versa` | ✅ 已有 |
 | P1-3 手动行降级 AUTO | `AppUsageStoreTest.auto tuning never downgrades a manual row` | ✅ 已有 |
-| P1-4 管道/队列低于安全值 | `ResourceProfileTest` 新增：`sshPipeBytes ≥ 1MB`、`sshSendQueue ≥ 128`、`worstBytes ≥ RETURN_BATCH` | 新增（Phase 1.4） |
-| P1-5 回程循环掉线退出无回调 | 新 `Socks5RelayExitTest`：假通道 `transportAlive=false` 且 `isConnected` 翻假 → 回调恰好一次 + RST | 新增（Phase 1.5） |
-| P1-6 闸门在去重之前 | 新 `NetworkReconnectPolicyTest`（把 gate→dedupe→delay 提成纯类） | 新增（Phase 1.5） |
-| P1-7 切换服务器排队 | 新 `SwitchQueueTest`（抽纯队列）或 手工 S49 覆盖 | 新增/手工 |
-| P1-8 多出口开启翻转 DNS 提升 | 新 `ExitPromotionGateTest`（`sessionMultiExitEnabled` 纯函数） | 新增（Phase 1.5） |
-| P2-1 自动优化覆盖手改配额 | 新 `AutoTunePlannerTest`（手动标志 + 顺序快照） | 新增（Phase 1.3） |
+| P1-4 管道/队列低于安全值 | `ResourceProfileTest`：pipe ≥1MB / queue ≥128 / window/pending 配套 / 预算 ≥ 一批 | ✅ 已完成 |
+| P1-5 回程循环掉线退出无回调 | `Socks5RelayExitTest`：会话在两次迭代间掉线 → `SESSION_LOST` 恰好一次 | ✅ 已完成 |
+| P1-6 闸门在去重之前 | `NetworkReconnectPolicyTest`（10 条，含"被闸掉不消费去重"） | ✅ 已完成 |
+| P1-7 切换服务器排队 | 手工 S49（纯槽语义，单测价值低于设备验证） | 接受（手工） |
+| P1-8 多出口开启翻转 DNS 提升 | `ExitPromotionSessionGateTest`（3 条） | ✅ 已完成 |
+| P2-1 自动优化覆盖手改配额 | `AutoTunerTest`（手动值不碰）+ 手工 S48（配额手动标志） | ✅ 部分/手工 |
 | P2-2 自动优化挡在建连路径 | 代码评审 + 手工 S48（异步无单测价值） | 接受（手工） |
 | P2-3 配额负数 | `CategoryQuotaMathTest`（0..100 全枚举） | ✅ 已有 |
 | P2-4 flush 丢数据 | `AppUsageStoreTest.flush requeues rows when the write fails` | ✅ 已有 |
-| P2-5 保留策略被跳过 | `AppUsageStoreTest` 新增 2 条：无新用量仍执行保留 / `lastRetentionDay` 成功后才置位 | 新增（Phase 3.2） |
-| P2-6 clearLimits 绕过锁 | `AppUsageStoreTest` 并发用例（线程安全 fake） | 新增（Phase 3.2） |
+| P2-5 保留策略被跳过 | `AppUsageStoreTest`：无用量仍清理 / 失败重试 / 超 20000 行整天淘汰 | ✅ 已完成 |
+| P2-6 clearLimits 绕过锁 | `AppUsageStoreTest.concurrent recordClose and limit writes lose no updates` | ✅ 已完成 |
 | P2-7 统计标签主线程 IPC | StrictMode 覆盖不到 → 代码评审规则 + 手工 S52 | 接受（仅评审） |
 | P2-8 推荐覆盖分类 | `AppUsageStoreTest.category-only and cap-only writes merge` + `clearAppCap` | ✅ 已有 |
-| P2-9 改名删除绕过写入口 | 新 `RoutingRuleEditorTest`（`editText` 锁语义 + 文本变换） | 新增（Phase 3.2） |
-| P2-10 changed=false 谎报 | 抽 `RoutingApplyDecision` 纯函数 + 3 个消费点用例 | 新增（Phase 3.2） |
+| P2-9 改名删除绕过写入口 | 已收敛到 `RoutingRuleEditor.editText`（唯一写入口）；锁语义仅代码评审 | 接受（评审） |
+| P2-10 changed=false 谎报 | `RoutingApplyFeedbackTest`（3 条）+ 统计页/日志页统一走 `RoutingApplyDecision` | ✅ 已完成 |
 | P2-11 导入导出主线程 IO | 代码已修；StrictMode 磁盘项可证 | 手工 S52 |
 | P2-12 未保存返回无确认 | Compose UI 需设备 → 手工 S53 | 接受（手工） |
 | P2-13 统计清空无确认 | 同上 → 手工 S54 | 接受（手工） |
@@ -277,3 +277,20 @@ P5    发布纪律 + 1.3.5 发版说明                                     [持
 | 3 | 关闭包 `writeBlocking` 在 packetLoop | 接受（F6 语义优先） | `TUN 写队列`、关闭包失败计数 |
 | 4 | `downstreamBytes` 双锁撕裂 | 接受（仅归因） | 零回程日志抽样 |
 | 5 | 强制断开抢锁超时交错 | 接受 | `forceReset` 前后状态日志（无结构化计数 → 人工） |
+
+### 7.7 执行记录 (2026-11-30)
+
+| 项 | 产物 | 用例 |
+|---|---|---|
+| B1/B2/B5 迁移 | `data/local/database/MigrationSql.kt`（生产与测试共用 DDL）；`MigrationSqlTest`（sqlite-jdbc 真跑 5→6→7 + PRAGMA + 方言守卫）；`AppDatabaseVersionTest`（源码解析 version/迁移链） | 4 + 3 |
+| B3 StrictMode | `domain/obs/StrictModeReporter.kt`（计数 + 首帧, 不逐条写）；`SshInjectorApplication.attachBaseContext` 最先安装；`VpnController` connect/disconnect drain 一行 DEBUG | 3 |
+| B4 androidTest | `room-testing` + `androidTest.assets.srcDir(schemas)`；`DatabaseMigrationTest`（MigrationTestHelper 5→7）；CI `assembleDebugAndroidTest` | 编译门禁 |
+| G1 回程退出 | `Socks5RelayExitTest`（会话在两次迭代间掉线 → SESSION_LOST 恰好一次） | 1 |
+| G2 网络闸门 | `NetworkReconnectPolicy`（纯类）+ 10 条用例（被闸掉不消费去重 / Failed 恢复 / 500 vs 2000） | 10 |
+| G3 多出口门禁 | `DomainExitPromotion.shouldPromoteInSession` + `ExitPromotionSessionGateTest` | 3 |
+| G5 档位约束 | `ResourceProfileTest` 增 4 条（pipe ≥1MB / queue ≥128 / window 配套 / 预算 ≥ 一批） | 4 |
+| G6 统计 | `AppUsageStoreTest` 增 4 条（保留不被跳过 / 失败重试 / 超 20000 行淘汰 / 并发不丢更新）；生产侧 `drain/recordClose` 改 `compute` 原子摘除 | 4 |
+| G7 路由写入口 | `RoutingRuleEditor.editText` 成为改名/删除的唯一写入口；锁语义按代码评审 | 评审 |
+| G8 changed=false | `RoutingApplyDecision` + `RoutingApplyFeedbackTest`（统计页/日志页共用） | 3 |
+| CI | `assembleDebugAndroidTest` + 单测 XML 断言（`tests>0 && failures==0`） | 门禁 |
+| 未做（明确） | `SwitchQueue` 单测（手工 S49）、`AutoTunePlanner` 抽取（AutoTuner 纯测 + 手工 S48）、`RoutingRuleEditor` 锁并发用例（评审）、UI S52–S54（手工） | — |

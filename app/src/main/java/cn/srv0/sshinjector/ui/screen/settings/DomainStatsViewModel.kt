@@ -24,6 +24,8 @@ import cn.srv0.sshinjector.domain.vpn.SuggestionDirection
 import cn.srv0.sshinjector.domain.vpn.SuggestionNote
 import cn.srv0.sshinjector.domain.vpn.SuggestionTarget
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
+import cn.srv0.sshinjector.domain.vpn.routing.RoutingApplyDecision
+import cn.srv0.sshinjector.domain.vpn.routing.RoutingApplyOutcome
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingRuleEditor
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshot
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSuggestion
@@ -285,17 +287,16 @@ class DomainStatsViewModel
             viewModelScope.launch {
                 try {
                     val result = routingRuleEditor.upsertDomain(key, exitId)
-                    if (!result.changed) {
-                        // 文本没变 = 规则已指向同一出口, 不能弹"已保存 (可撤销)" (撤销会是空操作)
-                        _state.update { it.copy(routingCanUndo = false, routingMessage = MSG_ROUTING_UNCHANGED) }
-                        return@launch
-                    }
-                    routingUndoText = result.previousText
-                    val applied = if (result.enabled) MSG_ROUTING_APPLIED else MSG_ROUTING_APPLIED_DISABLED
-                    _state.update {
-                        it.copy(routingCanUndo = true, routingMessage = applied)
-                    }
-                    refresh()
+                    val feedback = RoutingApplyDecision.from(result.changed, result.enabled)
+                    if (feedback.canUndo) routingUndoText = result.previousText
+                    val code =
+                        when (feedback.outcome) {
+                            RoutingApplyOutcome.APPLIED -> MSG_ROUTING_APPLIED
+                            RoutingApplyOutcome.APPLIED_DISABLED -> MSG_ROUTING_APPLIED_DISABLED
+                            RoutingApplyOutcome.UNCHANGED -> MSG_ROUTING_UNCHANGED
+                        }
+                    _state.update { it.copy(routingCanUndo = feedback.canUndo, routingMessage = code) }
+                    if (feedback.canUndo) refresh()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {

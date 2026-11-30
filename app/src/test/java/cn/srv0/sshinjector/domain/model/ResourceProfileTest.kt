@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.model
 
+import cn.srv0.sshinjector.domain.vpn.TcpStateMachine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -58,11 +59,84 @@ class ResourceProfileTest {
     fun `pendingReturn must cover the advertised window`() {
         for (tier in tiers) {
             val limits = tier.preset()
-            val window = 65535 shl limits.windowScale
+            val window = 65535L shl limits.windowScale
             assertTrue(
                 "$tier pendingReturn (${limits.pendingReturnBytes}) 必须 ≥ 通告窗口 ($window): " +
                     "否则窗口灌满时回程无处安放 (本栈无重传 = 永久洞)",
-                limits.pendingReturnBytes >= window,
+                limits.pendingReturnBytes.toLong() >= window,
+            )
+        }
+    }
+
+    @Test
+    fun `windowScale stays inside the tcp option range and pairs with pendingReturn`() {
+        // 0..14 是 TCP 窗口缩放因子的合法/实用区间: RFC 7323 允许 0..14 (shift 15 被保留)。
+        // 0 会把通告窗口压回 64KB (上行被 ACK-RTT 限死), 15 对端按非法值处理 —— 两端都会翻车,
+        // 所以这是**双边**硬边界, 不是随手一个范围。另要求 pendingReturn 严格覆盖该 scale 下
+        // 的通告窗口 (`65535 << windowScale`), 两条必须配套改: 单独下调 pendingReturn = 窗口灌满
+        // 时回程数据无处安放, 本栈无重传 = 永久洞。
+        for (tier in tiers) {
+            val limits = tier.preset()
+            assertTrue(
+                "$tier windowScale (${limits.windowScale}) 必须落在 0..14: " +
+                    "0 = 通告窗口只剩 64KB (上行被 ACK-RTT 限死), 15 = RFC 7323 保留值, 对端会拒绝",
+                limits.windowScale in 0..14,
+            )
+            val window = 65535L shl limits.windowScale
+            assertTrue(
+                "$tier pendingReturn (${limits.pendingReturnBytes}) 必须 ≥ (65535 shl windowScale) ($window): " +
+                    "回程缓存是通告窗口的落地空间, 小于窗口 = 溢出即丢段且无重传",
+                limits.pendingReturnBytes.toLong() >= window,
+            )
+        }
+    }
+
+    @Test
+    fun `ssh pipe is never smaller than 1MB`() {
+        // 下限理由: JSch 一条 Session 只有一个读线程, 通道数据经读写线程进 `PipedOutputStream`;
+        // 管道小于 1MB 时, 一个慢消费者 (TUN writeBlocking 最长等 10s) 就能把**整条会话**的读线程
+        // 堵死在管道写上 —— 表现为所有通道一起零回程 (会话级冻结), 而非单连接慢。
+        // 1MB 是该缺陷的实测安全值, 低档省下的 0.9MB/连接不值得换一次会话冻结。
+        val minPipeBytes = 1 shl 20
+        for (tier in tiers) {
+            val limits = tier.preset()
+            assertTrue(
+                "$tier sshPipeBytes (${limits.sshPipeBytes}) 必须 ≥ $minPipeBytes (1MB): " +
+                    "低于 1MB 时慢消费者会堵死 JSch 会话的唯一读线程 = 整条会话所有通道一起冻结",
+                limits.sshPipeBytes >= minPipeBytes,
+            )
+        }
+    }
+
+    @Test
+    fun `ssh send queue keeps at least 128 slots`() {
+        // 下限理由: 64 段实测会出现上行重传风暴 (下行一堵时上行只能靠客户端 RTO 重传,
+        // 1 分钟可达 ~16MB 上行 / 0.4MB 下行)。128 槽是"下行背压不拖垮上行"的实测下限,
+        // 三档都必须守住 —— 这不是内存优化项, 是连通性项。
+        val minQueueSlots = 128
+        for (tier in tiers) {
+            val limits = tier.preset()
+            assertTrue(
+                "$tier sshSendQueue (${limits.sshSendQueue}) 必须 ≥ $minQueueSlots: " +
+                    "64 段实测出上行重传风暴 (下行背压期间上行只能靠客户端 RTO 恢复)",
+                limits.sshSendQueue >= minQueueSlots,
+            )
+        }
+    }
+
+    @Test
+    fun `per connection budget covers one full return batch`() {
+        // 下限理由: 回程按 RETURN_BATCH_PACKETS 段一批交给 TunWriter, 组包时 serverSeq 已整体推进,
+        // 本栈无重传 —— 单连接预算装不下一整批 (64 × 1460 ≈ 93KB) 就意味着稳态下回程缓冲反复溢出。
+        // 用 `>=` 而不是 `==`: 预算含 2KB 冗余且档位间本就有差异, 这里只锁"不得低于一批"。
+        val minBatchBytes = TcpStateMachine.RETURN_BATCH_PACKETS.toLong() * 1460L
+        for (tier in tiers) {
+            val limits = tier.preset()
+            assertTrue(
+                "$tier worstBytesPerConnection() (${limits.worstBytesPerConnection()}) 必须 ≥ " +
+                    "RETURN_BATCH_PACKETS × 1460 ($minBatchBytes): " +
+                    "一批回程组包后序号已推进, 预算装不下一批时缓冲会反复溢出且无重传可救",
+                limits.worstBytesPerConnection() >= minBatchBytes,
             )
         }
     }

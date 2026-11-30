@@ -14,6 +14,8 @@ import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
 import cn.srv0.sshinjector.domain.vpn.routing.LogDomainParser
+import cn.srv0.sshinjector.domain.vpn.routing.RoutingApplyDecision
+import cn.srv0.sshinjector.domain.vpn.routing.RoutingApplyOutcome
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingRuleEditor
 import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -157,17 +159,16 @@ class LogViewModel
                 try {
                     val result = routingRuleEditor.upsertDomain(target, exit)
                     _routingEnabled.value = result.enabled
-                    if (!result.changed) {
-                        previousRulesText = null
-                        _routingCanUndo.value = false
-                        emitRoutingMessage(LogRoutingOutcome.UNCHANGED, target)
-                        return@launch
-                    }
-                    previousRulesText = result.previousText
-                    lastAppliedDomain = target
-                    _routingCanUndo.value = true
+                    val feedback = RoutingApplyDecision.from(result.changed, result.enabled)
+                    previousRulesText = if (feedback.canUndo) result.previousText else null
+                    _routingCanUndo.value = feedback.canUndo
+                    if (feedback.canUndo) lastAppliedDomain = target
                     emitRoutingMessage(
-                        if (result.enabled) LogRoutingOutcome.APPLIED else LogRoutingOutcome.APPLIED_DISABLED,
+                        when (feedback.outcome) {
+                            RoutingApplyOutcome.APPLIED -> LogRoutingOutcome.APPLIED
+                            RoutingApplyOutcome.APPLIED_DISABLED -> LogRoutingOutcome.APPLIED_DISABLED
+                            RoutingApplyOutcome.UNCHANGED -> LogRoutingOutcome.UNCHANGED
+                        },
                         target,
                     )
                 } catch (e: CancellationException) {

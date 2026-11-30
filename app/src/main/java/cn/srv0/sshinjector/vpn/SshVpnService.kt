@@ -33,7 +33,7 @@ import cn.srv0.sshinjector.domain.vpn.DNS_MODE_REMOTE
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_SYSTEM
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.domain.vpn.HealthTracker
-import cn.srv0.sshinjector.domain.vpn.NetworkSwitchDecider
+import cn.srv0.sshinjector.domain.vpn.NetworkReconnectPolicy
 import cn.srv0.sshinjector.domain.vpn.VpnNetwork
 import cn.srv0.sshinjector.domain.vpn.connectIntent
 import cn.srv0.sshinjector.domain.vpn.effectiveWhitelist
@@ -105,10 +105,11 @@ class SshVpnService : VpnService() {
     // 观察者据此跳过 disconnect — 否则两个协程竞态, disconnect 拆掉刚重建的会话
     @Volatile private var poolFailReconnectPending = false
 
-    // 物理网络切换判定 (纯逻辑, 可单测): 只做 (网络 id, 事件类型) 去重。
+    // 物理网络切换判定 (纯逻辑, 可单测): 顺序语义 = 闸门 → 去重 → 延迟,
+    // **闸门必须在去重之前**, 被闸掉的事件不消费去重状态 (审计 P1-6 / Failed 恢复)。
     // **不要**再用 activeNetwork 过滤 —— VPN 起来后它就是本 VPN 的 TUN, 会把
     // "打开 Wi-Fi (新增默认, 蜂窝仍在)" 这类只有新增的切换全部丢掉 (真机回归)。
-    private val networkSwitch = NetworkSwitchDecider()
+    private val networkReconnect = NetworkReconnectPolicy()
 
     @Volatile private var lastPoolFailReconnectAt = 0L
 
@@ -1233,7 +1234,7 @@ class SshVpnService : VpnService() {
             // 打开 Wi-Fi 时蜂窝仍在, 旧实现只按 activeNetwork 过滤会把这条事件整条丢掉。
             connectivityManager?.registerNetworkCallback(request, networkCallback)
             // 注册瞬间会对当前网络回调一次 onAvailable — 预置去重键抑制自触发
-            networkSwitch.reset(currentPhysicalNetworkId())
+            networkReconnect.reset(currentPhysicalNetworkId())
         } catch (e: Exception) {
             Log.e("SshVpnService", "Failed to register network callback: ${e.message}")
             VpnController.appLogThrottled(
@@ -1315,9 +1316,16 @@ class SshVpnService : VpnService() {
         if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
 
         // **闸门在去重之前**: 被闸掉的事件不消费去重状态, 否则"这次切换"被记成已处理,
-        // 之后同一网络不再上报 → 卡在 Failed 时等不到恢复 (审计 P1)。
-        if (!canReconnectOnNetworkChange(allowFailed = true)) return
-        if (!networkSwitch.shouldTrigger(id, isLost)) return
+        // 之后同一网络不再上报 → 卡在 Failed 时等不到恢复 (审计 P1-6)。
+        // 顺序语义全部收敛在 NetworkReconnectPolicy (纯类, 单测 NetworkReconnectPolicyTest)。
+        val decision =
+            networkReconnect.onEvent(
+                canReconnect = canReconnectOnNetworkChange(allowFailed = true),
+                isLost = isLost,
+                hasOtherValidated = validatedNetworks.isNotEmpty(),
+                id = id,
+            )
+        if (decision !is NetworkReconnectPolicy.Decision.Schedule) return
 
         Log.d(
             "SshVpnService",
@@ -1332,15 +1340,7 @@ class SshVpnService : VpnService() {
 
         // 切换窗口内降噪: 旧会话必然死, "SSH 会话未连接" 不应当成故障计入归因
         VpnController.noteNetworkSwitch()
-        // 丢失: 若已有其它 VALIDATED 物理网络 (典型: Wi-Fi 掉、蜂窝在) → 500ms 快速重连;
-        // 否则等 2s 让新网络落定 (500ms 常常赶在新默认网络之前, 会白失败一次)。
-        val delayMs =
-            if (isLost && validatedNetworks.isNotEmpty()) {
-                NETWORK_LOST_RECONNECT_DELAY_MS
-            } else {
-                NETWORK_RECONNECT_DEBOUNCE_MS
-            }
-        scheduleReconnect(delayMs)
+        scheduleReconnect(decision.delayMs)
     }
 
     /**
@@ -1486,10 +1486,6 @@ class SshVpnService : VpnService() {
         const val EXTRA_SERVER_ID = "server_id"
         private const val CHANNEL_ID = "vpn_service_channel"
         private const val NOTIFICATION_ID = 1
-        private const val NETWORK_RECONNECT_DEBOUNCE_MS = 2000L
-
-        /** 网络丢失后的快速重连延迟: 给系统切到新默认网络留 500ms。 */
-        private const val NETWORK_LOST_RECONNECT_DELAY_MS = 500L
         private const val POOL_FAIL_RECONNECT_BACKOFF_MS = 10_000L
         private const val HEALTH_PROBE_INTERVAL_MS = 15_000L
         private const val MAX_EXIT_IP_FETCH_ATTEMPTS = 2

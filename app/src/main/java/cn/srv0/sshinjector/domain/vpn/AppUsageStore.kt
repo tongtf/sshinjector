@@ -66,12 +66,17 @@ class AppUsageStore
             lifetimeMs: Long,
         ) {
             if (uid < 0) return
-            val acc = pending.computeIfAbsent(uid) { Acc() }
-            synchronized(acc) {
-                acc.up += upBytes.coerceAtLeast(0)
-                acc.down += downBytes.coerceAtLeast(0)
-                acc.conns += 1
-                acc.activeMs += lifetimeMs.coerceAtLeast(0)
+            // 用 compute（按 key 原子）而不是 computeIfAbsent + 外部锁:
+            // 否则 drain 可能在"取快照"与"从 map 摘除"之间让本次写入落进已摘除的对象 → 丢更新。
+            pending.compute(uid) { _, cur ->
+                val acc = cur ?: Acc()
+                synchronized(acc) {
+                    acc.up += upBytes.coerceAtLeast(0)
+                    acc.down += downBytes.coerceAtLeast(0)
+                    acc.conns += 1
+                    acc.activeMs += lifetimeMs.coerceAtLeast(0)
+                }
+                acc
             }
         }
 
@@ -89,11 +94,16 @@ class AppUsageStore
             val now = System.currentTimeMillis()
             val rows = HashMap<Int, Acc>(pending.size)
             pending.keys.toList().forEach { uid ->
-                // 与 recordClose 的 synchronized(acc) 对齐: 先取快照再 identity remove,
-                // 避免"取走后迟到的 += 落在已取走的对象上"导致这条连接用量永久丢失
-                val acc = pending[uid] ?: return@forEach
-                val snapshot = synchronized(acc) { Acc(acc.up, acc.down, acc.conns, acc.activeMs) }
-                if (pending.remove(uid, acc)) rows[uid] = snapshot
+                // compute 返回 null = 原子摘除; 快照与摘除在同一 key 的临界区内完成,
+                // 并发 recordClose 要么被计入快照, 要么在摘除后新建条目 (不会写进"已摘走"的对象)
+                var snapshot: Acc? = null
+                pending.compute(uid) { _, cur ->
+                    if (cur != null) {
+                        snapshot = synchronized(cur) { Acc(cur.up, cur.down, cur.conns, cur.activeMs) }
+                    }
+                    null
+                }
+                snapshot?.let { rows[uid] = it }
             }
             val peaks = HashMap<Int, Int>(peakByUid.size)
             peakByUid.keys.toList().forEach { uid ->
@@ -275,12 +285,15 @@ class AppUsageStore
             peak: Int,
         ) {
             if (acc != null) {
-                val target = pending.computeIfAbsent(uid) { Acc() }
-                synchronized(target) {
-                    target.up += acc.up
-                    target.down += acc.down
-                    target.conns += acc.conns
-                    target.activeMs += acc.activeMs
+                pending.compute(uid) { _, cur ->
+                    val target = cur ?: Acc()
+                    synchronized(target) {
+                        target.up += acc.up
+                        target.down += acc.down
+                        target.conns += acc.conns
+                        target.activeMs += acc.activeMs
+                    }
+                    target
                 }
             }
             if (peak > 0) peakByUid.merge(uid, peak) { a, b -> if (a >= b) a else b }

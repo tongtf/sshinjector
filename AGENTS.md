@@ -88,6 +88,13 @@ Unit tests in `app/src/test/java/cn/srv0/sshinjector/`. Concurrency-critical one
 - `app/build.gradle.kts` enables `testLogging` (started/passed/failed/skipped), so a future CI hang is attributable to the exact test case
 - **androidTest never runs in CI** (only `testDebugUnitTest` does); it only compiles when you run `connectedDebugAndroidTest` on a device — stale androidTest (e.g. `DatabaseIntegrationTest` once referenced removed DAO methods) can rot unnoticed
 
+## 质量加固 (2026-11-30, 规划 `docs/specs/2026-11-30-quality-hardening-plan.md` §7)
+
+- **StrictMode 只 debug 且必须可被导出日志验证**: `SshInjectorApplication.attachBaseContext` 最先安装 (`attachBaseContext` 自身的 SharedPreferences 读也要被看到); 违规**不逐条写日志** —— `StrictModeReporter` 只累加计数 + 首个栈帧, 由 `VpnController` 在 connect/disconnect 边界 drain 成一行 DEBUG (`StrictMode 违规 · 磁盘读 N / 磁盘写 N / 网络 N · 首个: …`)。逐条写会冲掉 replay=500 里的数据面快照; 验收时必须点开 LogScreen 的 DEBUG chip 再导出。
+- **迁移 SQL 与门禁**: 所有 DDL 在 `data/local/database/MigrationSql.kt` (生产与测试共用同一份, 不许测试手抄)。JVM 门禁 `MigrationSqlTest` 用 sqlite-jdbc 真跑 5→6→7 + PRAGMA 校验列/索引/`app_limits.source` 默认值, 并禁止 3.35+ 方言 (`DROP COLUMN/STRICT/RETURNING`) —— **宿主 SQLite ≠ Android 13 的 3.32**, 它只证明列集合, 不证明方言安全; `MigrationTestHelper` (androidTest) 只作发版前手动补充。`AppDatabaseVersionTest` 解析源码断言 version == schemas 最大编号, 且每个 i→i+1 都有迁移声明与注册 (v1 显式声明不可达)。
+- **CI 兜底**: `lint-and-test` 追加 `assembleDebugAndroidTest` (androidTest 从不运行但必须能编译, 否则静默腐烂) 与单测 XML 断言 (`tests>0 && failures==0`); 见 `.github/workflows/ci.yml`。
+- **新测试卫生**: `ResourceLimits`/`DnsInterceptor` 都是实例状态, 直接 new; 真正要 reset 的是 `object AppMetrics`/`StageCounters` (照抄 `AppMetricsTest` 的 @Before/@After)。
+
 ## Key Gotchas
 
 - **JDK 17 required** (no system JDK on this machine; use `JAVA_HOME=/opt/homebrew/opt/openjdk@17`) — see Build & Verify

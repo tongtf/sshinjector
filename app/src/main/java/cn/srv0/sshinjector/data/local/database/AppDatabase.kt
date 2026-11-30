@@ -44,72 +44,27 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         @Volatile private var instance: AppDatabase? = null
 
-        private val MIGRATION_2_3 =
-            object : Migration(2, 3) {
+        /** SQL 原文在 `MigrationSql`, 这里只做"按顺序执行"的壳 (可被 JVM 单测覆盖)。 */
+        private fun migration(
+            from: Int,
+            to: Int,
+            statements: List<String>,
+        ): Migration =
+            object : Migration(from, to) {
                 override fun migrate(db: SupportSQLiteDatabase) {
-                    db.execSQL("ALTER TABLE servers ADD COLUMN tunnelType TEXT NOT NULL DEFAULT 'socks5'")
-                    db.execSQL("ALTER TABLE servers ADD COLUMN tunnelConfigJson TEXT DEFAULT NULL")
+                    statements.forEach { db.execSQL(it) }
                 }
             }
 
-        private val MIGRATION_3_4 =
-            object : Migration(3, 4) {
-                override fun migrate(db: SupportSQLiteDatabase) {
-                    db.execSQL("ALTER TABLE servers DROP COLUMN tunnelType")
-                    db.execSQL("ALTER TABLE servers DROP COLUMN tunnelConfigJson")
-                    db.execSQL("ALTER TABLE servers ADD COLUMN socksPort INTEGER NOT NULL DEFAULT 1080")
-                }
-            }
+        private val MIGRATION_2_3 = migration(2, 3, MigrationSql.M2_3)
 
-        private val MIGRATION_4_5 =
-            object : Migration(4, 5) {
-                override fun migrate(db: SupportSQLiteDatabase) {
-                    db.execSQL(ProxyExitSchema.CREATE_TABLE)
-                    db.execSQL(ProxyExitSchema.INDEX_NAME)
-                    db.execSQL(ProxyExitSchema.INDEX_SERVER_ID)
-                }
-            }
+        private val MIGRATION_3_4 = migration(3, 4, MigrationSql.M3_4)
 
-        private val MIGRATION_5_6 =
-            object : Migration(5, 6) {
-                override fun migrate(db: SupportSQLiteDatabase) {
-                    db.execSQL(
-                        """
-                        CREATE TABLE IF NOT EXISTS `app_usage_daily` (
-                            `uid` INTEGER NOT NULL,
-                            `day` INTEGER NOT NULL,
-                            `upBytes` INTEGER NOT NULL,
-                            `downBytes` INTEGER NOT NULL,
-                            `conns` INTEGER NOT NULL,
-                            `peakConns` INTEGER NOT NULL,
-                            `activeMs` INTEGER NOT NULL,
-                            `pkg` TEXT,
-                            `lastSeen` INTEGER NOT NULL,
-                            PRIMARY KEY(`uid`, `day`)
-                        )
-                        """,
-                    )
-                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_app_usage_daily_day` ON `app_usage_daily` (`day`)")
-                    db.execSQL(
-                        """
-                        CREATE TABLE IF NOT EXISTS `app_limits` (
-                            `uid` INTEGER NOT NULL,
-                            `category` TEXT,
-                            `maxConns` INTEGER NOT NULL,
-                            `updatedAt` INTEGER NOT NULL,
-                            PRIMARY KEY(`uid`)
-                        )
-                        """,
-                    )
-                }
-            }
+        private val MIGRATION_4_5 = migration(4, 5, MigrationSql.M4_5)
 
-        private val MIGRATION_6_7 =
-            object : Migration(6, 7) {
-                override fun migrate(db: SupportSQLiteDatabase) {
-                    db.execSQL("ALTER TABLE `app_limits` ADD COLUMN `source` TEXT NOT NULL DEFAULT 'MANUAL'")
-                }
-            }
+        private val MIGRATION_5_6 = migration(5, 6, MigrationSql.M5_6)
+
+        private val MIGRATION_6_7 = migration(6, 7, MigrationSql.M6_7)
 
         fun getInstance(context: Context): AppDatabase =
             instance ?: synchronized(this) {

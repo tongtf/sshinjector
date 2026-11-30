@@ -2,6 +2,7 @@ package cn.srv0.sshinjector
 
 import android.app.Application
 import android.util.Log
+import cn.srv0.sshinjector.domain.obs.StrictModeReporter
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import cn.srv0.sshinjector.ui.locale.LocaleManager
 import dagger.hilt.android.HiltAndroidApp
@@ -18,6 +19,9 @@ class SshInjectorApplication : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun attachBaseContext(base: android.content.Context) {
+        // 必须早于下面这次 SharedPreferences 读取: 它本身就是一处主线程磁盘读,
+        // 装在 onCreate 会永远看不到它 (复核 P2)。
+        if (BuildConfig.DEBUG) StrictModeReporter.install()
         val prefs = base.getSharedPreferences("app_prefs", MODE_PRIVATE)
         val lang = prefs.getString("language", LocaleManager.LANGUAGE_SYSTEM) ?: LocaleManager.LANGUAGE_SYSTEM
         super.attachBaseContext(LocaleManager.applyLanguageBase(base, lang))

@@ -19,4 +19,16 @@ object DomainExitPromotion {
         snapshot: RoutingSnapshot,
         domain: String,
     ): Boolean = snapshot.enabled && snapshot.table.hasDomainRule(domain)
+
+    /**
+     * 会话级门禁 (2026-11-30 审计 P1-8): 多出口**本次会话开始时**是否启用。
+     *
+     * 中途打开多出口时附加出口要下次连接才启动; 若这里立刻按新规则提升成假 IP, 域名会进 TUN
+     * 却找不到出口 —— failover=off 时直接 RST。所以本会话内保持"开始时的开关"。
+     */
+    fun shouldPromoteInSession(
+        sessionMultiExitEnabled: Boolean,
+        snapshot: RoutingSnapshot,
+        domain: String,
+    ): Boolean = sessionMultiExitEnabled && shouldPromote(snapshot, domain)
 }

@@ -20,6 +20,7 @@ import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.VpnState
 import cn.srv0.sshinjector.domain.model.connectFailureState
 import cn.srv0.sshinjector.domain.obs.AppMetrics
+import cn.srv0.sshinjector.domain.obs.StrictModeReporter
 import cn.srv0.sshinjector.domain.vpn.AdBlocker
 import cn.srv0.sshinjector.domain.vpn.AppIdentity
 import cn.srv0.sshinjector.domain.vpn.AutoTuner
@@ -638,7 +639,11 @@ class VpnController
                 // 否则规则命中的域名被拉进 TUN 却找不到出口 → failover=off 时直接 RST)
                 sessionMultiExitEnabled = routing.enabled
                 val promotesDomain: (String) -> Boolean = { domain ->
-                    sessionMultiExitEnabled && DomainExitPromotion.shouldPromote(routingTableStore.current(), domain)
+                    DomainExitPromotion.shouldPromoteInSession(
+                        sessionMultiExitEnabled = sessionMultiExitEnabled,
+                        snapshot = routingTableStore.current(),
+                        domain = domain,
+                    )
                 }
                 dnsInterceptor.setExitDomainRulePredicate(promotesDomain)
                 if (routing.enabled) startAdditionalExits(routing)
@@ -751,6 +756,8 @@ class VpnController
                 // 6.2 启动统计节流发布协程
                 launch { statsFlushLoop() }
                 addLog("统计发布协程已启动", LogLevel.DEBUG)
+                // 冷启动阶段 (Application/首个 Activity) 的违规在这里落一行
+                logStrictModeViolations("connect")
 
                 updateState {
                     it.copy(
@@ -976,6 +983,7 @@ class VpnController
             } catch (e: Exception) {
                 Log.w("VpnController", "usage flush on disconnect failed: ${e.message}")
             }
+            logStrictModeViolations("disconnect")
             sessionMultiExitEnabled = false
             // 清理状态
             vpnInterface = null
@@ -2043,6 +2051,15 @@ class VpnController
             } catch (e: Exception) {
                 Log.w("VpnController", "trimCaches failed: ${e.message}")
             }
+        }
+
+        /**
+         * 把 StrictMode 累计违规 drain 成**一行** DEBUG 日志 (仅 debug 有计数)。
+         * 固定 throttleKey + 会话边界调用: 不逐条写, 不挤掉 replay=500 里的数据面快照。
+         */
+        private fun logStrictModeViolations(stage: String) {
+            val text = StrictModeReporter.drain() ?: return
+            appLog("StrictMode 违规 · $text ($stage)", LogLevel.DEBUG)
         }
 
         /**

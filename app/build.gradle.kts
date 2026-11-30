@@ -28,6 +28,11 @@ android {
         }
     }
 
+    sourceSets {
+        // MigrationTestHelper 需要能读到导出的 schema JSON
+        getByName("androidTest").assets.srcDir("$projectDir/schemas")
+    }
+
     defaultConfig {
         applicationId = "cn.srv0.sshinjector"
         // 33 = Android 13: ZUI 15 / 联想等仍在 13 上的机器可装 (34 会在解析阶段
@@ -189,6 +194,9 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.1")
     testImplementation("org.mockito.kotlin:mockito-kotlin:5.4.0")
+    // 迁移门禁: 在 JVM 上真实执行 DDL (宿主 SQLite, 只验列/索引/方言, 不等价于设备 SQLite)
+    testImplementation("org.xerial:sqlite-jdbc:3.47.1.0")
+    androidTestImplementation("androidx.room:room-testing:$roomVersion")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
     androidTestImplementation(platform("androidx.compose:compose-bom:2026.08.00"))
