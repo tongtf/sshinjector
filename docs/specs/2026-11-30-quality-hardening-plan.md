@@ -186,3 +186,94 @@ P5   发布纪律 + 1.3.5 发版说明                                      [持
 验收: ① §7 矩阵 100% + 0 skipped；② 四门禁 + `assembleRelease` 全绿；
 ③ 导出日志 StrictMode 只剩已归类项；④ 迁移 JVM 测试过 + 真机覆盖安装保留数据；
 ⑤ 残余风险表每项有结论。
+
+## 7. 复核结论与 R2 定稿（2026-11-30，三路独立复核后）
+
+> §6 的 R1 已被本节取代。复核确认：原规划只把 22 项审计里的 **11 项**变成了可验证防线，
+> 漏 9 项；且 R1 有三处验证手段本身不可执行（StrictMode 覆盖不到 binder IPC、
+> schema JSON 没有默认值、androidTest 从不编译）。以下是修正后的定稿。
+
+### 7.1 复核推翻/修正的假设
+
+| R1 假设 | 复核结论 | 修正 |
+|---|---|---|
+| StrictMode 能验证"标签主线程化" | ❌ 不含 binder IPC | 拆成"StrictMode 可证（磁盘/网络）"与"仅 code review 可证（PackageManager/ConnectivityManager）" |
+| StrictMode 逐条写应用内日志 | ❌ `appLogSink` 在 `VpnController.init` 才注册（且非 @Volatile），冷启动丢失；逐条会冲掉 replay=500 | Application 内静态聚合（AtomicLong + 环形缓冲），注册 sink 后 flush 一条汇总；`throttleKey = "StrictMode 违规"` 固定；验收须点 DEBUG chip 再导出 |
+| JVM 迁移测试可直接跑 `MIGRATION_*` | ❌ 全是 `private`，且无 JDBC→`SupportSQLiteDatabase` 桥 | **Phase 2.0**：抽 `internal object MigrationSql`（`ProxyExitSchema` 范式），生产与测试共用同一份 DDL |
+| 迁移门禁能验 `source` 默认值 | ❌ 7.json 无 `defaultValue`（Kotlin 默认参数不导出） | 2.2 只验列/类型/非空/PK/索引；默认值只在 PRAGMA 层硬编码断言 `'MANUAL'` 并注明"迁移侧契约" |
+| `DB version == schemas 最大编号` 用反射 | ❌ `@Database` 是 CLASS retention | 解析 `AppDatabase.kt` 源码；并改为"每个 i∈[1,version) 都有 i→i+1 迁移或显式声明不支持" |
+| 新测试依赖静态单例 | ✅ 实际不成立（`ResourceLimits` 是实例、`DnsInterceptor` 状态全在实例） | 真正需 reset 的是 `AppMetrics`/`StageCounters`（照抄 `AppMetricsTest` 的 @Before/@After） |
+
+### 7.2 §7 追溯矩阵（22 项 = 8 P1 + 14 P2）
+
+> 验收口径：每行必须是 **已有用例** / **本计划新增用例** / **明确接受并给出手工步骤** 三者之一。
+
+| 审计项 | 用例 / 处置 | 状态 |
+|---|---|---|
+| P1-1 appCaps 未执行 | `ResourceArbiterTest.per-app cap rejects only that uid` | ✅ 已有 |
+| P1-2 清不掉旧值 | `AppUsageStoreTest.clearing cap keeps the category and vice versa` | ✅ 已有 |
+| P1-3 手动行降级 AUTO | `AppUsageStoreTest.auto tuning never downgrades a manual row` | ✅ 已有 |
+| P1-4 管道/队列低于安全值 | `ResourceProfileTest` 新增：`sshPipeBytes ≥ 1MB`、`sshSendQueue ≥ 128`、`worstBytes ≥ RETURN_BATCH` | 新增（Phase 1.4） |
+| P1-5 回程循环掉线退出无回调 | 新 `Socks5RelayExitTest`：假通道 `transportAlive=false` 且 `isConnected` 翻假 → 回调恰好一次 + RST | 新增（Phase 1.5） |
+| P1-6 闸门在去重之前 | 新 `NetworkReconnectPolicyTest`（把 gate→dedupe→delay 提成纯类） | 新增（Phase 1.5） |
+| P1-7 切换服务器排队 | 新 `SwitchQueueTest`（抽纯队列）或 手工 S49 覆盖 | 新增/手工 |
+| P1-8 多出口开启翻转 DNS 提升 | 新 `ExitPromotionGateTest`（`sessionMultiExitEnabled` 纯函数） | 新增（Phase 1.5） |
+| P2-1 自动优化覆盖手改配额 | 新 `AutoTunePlannerTest`（手动标志 + 顺序快照） | 新增（Phase 1.3） |
+| P2-2 自动优化挡在建连路径 | 代码评审 + 手工 S48（异步无单测价值） | 接受（手工） |
+| P2-3 配额负数 | `CategoryQuotaMathTest`（0..100 全枚举） | ✅ 已有 |
+| P2-4 flush 丢数据 | `AppUsageStoreTest.flush requeues rows when the write fails` | ✅ 已有 |
+| P2-5 保留策略被跳过 | `AppUsageStoreTest` 新增 2 条：无新用量仍执行保留 / `lastRetentionDay` 成功后才置位 | 新增（Phase 3.2） |
+| P2-6 clearLimits 绕过锁 | `AppUsageStoreTest` 并发用例（线程安全 fake） | 新增（Phase 3.2） |
+| P2-7 统计标签主线程 IPC | StrictMode 覆盖不到 → 代码评审规则 + 手工 S52 | 接受（仅评审） |
+| P2-8 推荐覆盖分类 | `AppUsageStoreTest.category-only and cap-only writes merge` + `clearAppCap` | ✅ 已有 |
+| P2-9 改名删除绕过写入口 | 新 `RoutingRuleEditorTest`（`editText` 锁语义 + 文本变换） | 新增（Phase 3.2） |
+| P2-10 changed=false 谎报 | 抽 `RoutingApplyDecision` 纯函数 + 3 个消费点用例 | 新增（Phase 3.2） |
+| P2-11 导入导出主线程 IO | 代码已修；StrictMode 磁盘项可证 | 手工 S52 |
+| P2-12 未保存返回无确认 | Compose UI 需设备 → 手工 S53 | 接受（手工） |
+| P2-13 统计清空无确认 | 同上 → 手工 S54 | 接受（手工） |
+| P2-14 未接线配置/死代码 | 已删 3 个字段 + 死代码；消费点断言（非阻断） | ✅ 已有/非阻断 |
+
+### 7.3 执行前必须解决的阻塞项
+
+1. **抽 `MigrationSql`**（Phase 2.0）：`MIGRATION_*` 改为调用同一份语句列表，否则 JVM 测试只能测手抄副本；
+2. **迁移方言防线**：断言 `sqlite_version()` 并禁止 `DROP COLUMN`/`STRICT`/`RETURNING`（Android 13 = 3.32）；或改写 `MIGRATION_3_4`；
+3. **StrictMode 观测点**：Application 内静态聚合，注册 sink 后 flush；`throttleKey` 固定；
+4. **androidTest 编译门禁**：CI 加 `./gradlew assembleDebugAndroidTest` + `room-testing` 依赖 + `androidTest.assets.srcDir(schemas)`；
+5. **门禁实现**：DB version 用源码解析；`RETURN_BATCH_PACKETS` 提 `internal` 或测试硬编码。
+
+### 7.4 最终阶段表（替代 §5/§6）
+
+```
+P0    基线 + 评审清单 + 审计模板                                   [0.5d]
+P0.5  §7 矩阵落表 + 9 个"无覆盖"项转成用例/手工步骤（本文件）        [0.2d]
+P1    抽取：ReconnectScheduler(deadline 所有权保留在服务) →
+      NetworkReconnectPolicy → DisconnectStateMapping →
+      (可选, cut line) AutoTunePlanner；每步输出等价，改断言>2 条即停 [1.5~2d]
+P1.5  9 项缺口用例：Socks5RelayExit / NetworkReconnectPolicy /
+      ExitPromotionGate / SwitchQueue / ResourceProfile 约束         [1d]
+P2.0  抽 MigrationSql（生产小改，与测试共用 DDL）                    [0.3d]
+P2.1  JVM sqlite-jdbc 真跑 5→6→7 + 方言断言；MigrationTestHelper 手动 [0.5d]
+P3.1  StrictMode（Application 聚合 + 固定 key）+ 可证项清零          [0.7d]
+P3.2  store 并发/保留/RoutingRuleEditor/ApplyDecision 用例           [0.8d]
+P4    S46–S54 + 阈值速查表 + 日志模板                              [0.5d]
+P5    发布纪律 + 1.3.5 发版说明                                     [持续]
+```
+
+### 7.5 最终验收标准（替代 §5）
+
+1. §7 矩阵 22 行全部为 ✅/新增完成/明确手工步骤，无空白；
+2. 四门禁 + `assembleRelease` + `assembleDebugAndroidTest` 全绿；
+3. 单测 `tests > 0 && skipped == 0` 且 XML 为本次运行生成；
+4. 导出日志（DEBUG chip 打开）StrictMode 只剩已归类项；
+5. 迁移：JVM DDL 测试通过 + 真机 1.2.7/1.3.x → 1.3.5 覆盖安装保留数据；
+6. 残余风险表每项有"接受/修复"结论与监控点。
+
+### 7.6 残余风险（修订顺序）
+
+| # | 项 | 处置 | 监控 |
+|---|---|---|---|
+| 1 | 断开链 flush 失败（**已修** `84a65af`） | 修复 | `usage flush … failed` WARNING |
+| 2 | 假 IP acquire/sweep 微秒竞态 | 接受 | `假 IP 已摘除` 与裸 IP 关闭日志 |
+| 3 | 关闭包 `writeBlocking` 在 packetLoop | 接受（F6 语义优先） | `TUN 写队列`、关闭包失败计数 |
+| 4 | `downstreamBytes` 双锁撕裂 | 接受（仅归因） | 零回程日志抽样 |
+| 5 | 强制断开抢锁超时交错 | 接受 | `forceReset` 前后状态日志（无结构化计数 → 人工） |
