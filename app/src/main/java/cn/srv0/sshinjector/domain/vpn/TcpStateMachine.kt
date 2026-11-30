@@ -2610,7 +2610,8 @@ class TcpStateMachine(
         val ctx = resource ?: return true
         val uid = conn.appUid
         if (uid < 0) return true
-        val category = ctx.classifier.classify(uid)
+        // 用户手动指定的分类优先于自动分类 (应用单独限制)
+        val category = ctx.limits.appCategories[uid] ?: ctx.classifier.classify(uid)
         conn.appCategory = category
         if (!ctx.arbiter.tryAcquire(category, uid)) {
             VpnController.appLogThrottled(

@@ -3,6 +3,7 @@ package cn.srv0.sshinjector.domain.vpn
 import cn.srv0.sshinjector.data.local.dao.AppUsageDao
 import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
 import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
+import cn.srv0.sshinjector.domain.model.AppCategory
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
@@ -155,6 +156,40 @@ class AppUsageStore
             limits.setAppCaps(
                 rows.filter { it.maxConns > 0 }.associate { it.uid to it.maxConns },
             )
+            limits.setAppCategories(
+                rows
+                    .mapNotNull { row -> row.category?.let { row.uid to AppCategory.fromName(it) } }
+                    .toMap(),
+            )
+        }
+
+        /**
+         * 手动设置单应用限制 (P3 的手动入口)。
+         *
+         * @param category null = 跟随自动分类
+         * @param maxConns <= 0 = 跟随分类配额
+         */
+        suspend fun setAppLimit(
+            uid: Int,
+            category: AppCategory?,
+            maxConns: Int,
+        ) {
+            if (uid < 0) return
+            if (category == null && maxConns <= 0) {
+                dao.deleteLimits(listOf(uid))
+            } else {
+                dao.upsertLimits(
+                    listOf(
+                        AppLimitEntity(
+                            uid = uid,
+                            category = category?.name,
+                            maxConns = maxConns.coerceAtLeast(-1),
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    ),
+                )
+            }
+            refreshLimits()
         }
 
         suspend fun setLimit(

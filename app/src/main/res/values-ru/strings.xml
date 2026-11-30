@@ -499,4 +499,17 @@
     <string name="resource_rec_clear">Clear cap</string>
     <string name="resource_usage_clear_all">Clear all usage data</string>
     <string name="resource_usage_cleared">Usage data cleared</string>
+
+    <string name="resource_app_limits_section">Per-app limits</string>
+    <string name="resource_app_limits_empty">No per-app limits yet</string>
+    <string name="resource_app_add">Add app</string>
+    <string name="resource_app_picker_title">Pick an app</string>
+    <string name="resource_app_search">Search apps</string>
+    <string name="resource_app_category_auto">Auto category</string>
+    <string name="resource_app_category_current">Category: %1$s</string>
+    <string name="resource_app_auto_hint">Detected as: %1$s</string>
+    <string name="resource_app_max_conns">Connection cap (empty = category quota)</string>
+    <string name="resource_app_save">Save</string>
+    <string name="resource_app_delete">Delete limit</string>
+    <string name="resource_app_follow_quota">Follows category quota</string>
 </resources>

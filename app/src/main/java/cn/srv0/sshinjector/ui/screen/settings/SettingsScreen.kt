@@ -179,6 +179,19 @@ fun SettingsScreen(
                     onClick = onNavigateToWhitelist,
                 )
                 SettingsRow(
+                    title = stringResource(R.string.settings_resource_profile),
+                    subtitle = stringResource(R.string.settings_resource_profile_desc),
+                    trailing = {
+                        Icon(
+                            Icons.Default.Settings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    },
+                    onClick = onNavigateToResourceProfile,
+                )
+
+                SettingsRow(
                     title = stringResource(R.string.settings_logs),
                     subtitle = stringResource(R.string.settings_logs_desc),
                     trailing = {
@@ -339,19 +352,6 @@ fun SettingsScreen(
                         }
                     },
                     onClick = onNavigateToDomainStats,
-                )
-
-                SettingsRow(
-                    title = stringResource(R.string.settings_resource_profile),
-                    subtitle = stringResource(R.string.settings_resource_profile_desc),
-                    trailing = {
-                        Icon(
-                            Icons.Default.Settings,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToResourceProfile,
                 )
 
                 SettingsRow(

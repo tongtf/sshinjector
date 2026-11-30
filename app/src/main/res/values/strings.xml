@@ -520,4 +520,17 @@ SOFTWARE.</string>
     <string name="resource_rec_clear">清除上限</string>
     <string name="resource_usage_clear_all">清除全部用量统计</string>
     <string name="resource_usage_cleared">用量统计已清除</string>
+
+    <string name="resource_app_limits_section">应用单独限制</string>
+    <string name="resource_app_limits_empty">还没有单独限制的应用</string>
+    <string name="resource_app_add">添加应用</string>
+    <string name="resource_app_picker_title">选择应用</string>
+    <string name="resource_app_search">搜索应用</string>
+    <string name="resource_app_category_auto">跟随自动分类</string>
+    <string name="resource_app_category_current">分类：%1$s</string>
+    <string name="resource_app_auto_hint">自动识别为：%1$s</string>
+    <string name="resource_app_max_conns">连接上限（留空 = 跟随分类）</string>
+    <string name="resource_app_save">保存</string>
+    <string name="resource_app_delete">删除限制</string>
+    <string name="resource_app_follow_quota">跟随分类配额</string>
 </resources>

@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.ui.viewmodel
 
+import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
@@ -13,6 +14,7 @@ import cn.srv0.sshinjector.domain.vpn.ResourceLimits
 import cn.srv0.sshinjector.domain.vpn.UsageRecommendation
 import cn.srv0.sshinjector.ui.screen.settings.AppUidLabels
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +23,22 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
+
+/** 已设置单独限制的应用 (UI 行)。 */
+data class AppLimitUi(
+    val uid: Int,
+    val label: String,
+    val category: AppCategory?,
+    val autoCategory: AppCategory,
+    val maxConns: Int,
+)
+
+/** 应用选择器的一行。 */
+data class InstalledAppUi(
+    val uid: Int,
+    val label: String,
+    val packageName: String,
+)
 
 /** 资源与用量页的 UI 状态。 */
 data class ResourceUiState(
@@ -32,6 +50,8 @@ data class ResourceUiState(
     val usage: List<AppUsageSummary> = emptyList(),
     val appCaps: Map<Int, Int> = emptyMap(),
     val recommendations: List<cn.srv0.sshinjector.domain.vpn.AppRecommendation> = emptyList(),
+    val appLimits: List<AppLimitUi> = emptyList(),
+    val installedApps: List<InstalledAppUi> = emptyList(),
     val busy: Boolean = false,
     val message: String? = null,
 )
@@ -50,6 +70,8 @@ class ResourceProfileViewModel
         private val limits: ResourceLimits,
         private val usageStore: AppUsageStore,
         private val labels: AppUidLabels,
+        private val classifier: cn.srv0.sshinjector.domain.vpn.AppCategoryClassifier,
+        @ApplicationContext private val context: android.content.Context,
     ) : ViewModel() {
         private val _state = MutableStateFlow(ResourceUiState())
 
@@ -60,6 +82,8 @@ class ResourceProfileViewModel
         }
 
         fun labelOf(uid: Int): String = labels.label(uid)
+
+        fun autoCategoryOf(uid: Int): AppCategory = classifier.classify(uid)
 
         fun dismissMessage() {
             _state.value = _state.value.copy(message = null)
@@ -155,6 +179,50 @@ class ResourceProfileViewModel
             }
         }
 
+        /** 手动保存单应用限制; [category] = null 表示跟随自动分类, [maxConns] <= 0 表示跟随分类配额。 */
+        fun setAppLimit(
+            uid: Int,
+            category: AppCategory?,
+            maxConns: Int,
+        ) {
+            viewModelScope.launch {
+                usageStore.setAppLimit(uid, category, maxConns)
+                refresh()
+            }
+        }
+
+        fun deleteAppLimit(uid: Int) {
+            viewModelScope.launch {
+                usageStore.clearLimits(listOf(uid))
+                refresh()
+            }
+        }
+
+        /** 懒加载已安装应用 (仅 LAUNCHER 可见的), 供"添加应用"选择。 */
+        fun loadInstalledApps() {
+            if (_state.value.installedApps.isNotEmpty()) return
+            viewModelScope.launch(Dispatchers.IO) {
+                val pm = context.packageManager
+                val intent =
+                    Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
+                val apps =
+                    runCatching { pm.queryIntentActivities(intent, 0) }
+                        .getOrDefault(emptyList())
+                        .mapNotNull { info ->
+                            val appInfo = info.activityInfo?.applicationInfo ?: return@mapNotNull null
+                            InstalledAppUi(
+                                uid = appInfo.uid,
+                                label =
+                                    runCatching { appInfo.loadLabel(pm).toString() }
+                                        .getOrDefault(appInfo.packageName),
+                                packageName = appInfo.packageName,
+                            )
+                        }.distinctBy { it.uid }
+                        .sortedBy { it.label.lowercase() }
+                _state.value = _state.value.copy(installedApps = apps)
+            }
+        }
+
         fun clearUsage() {
             viewModelScope.launch {
                 usageStore.clearAll()
@@ -182,6 +250,16 @@ class ResourceProfileViewModel
             val usage = withContext(Dispatchers.Default) { usageStore.summaries(USAGE_DAYS) }
             val caps = limits.appCaps
             val recs = UsageRecommendation.recommend(usage, caps)
+            val appLimits =
+                usageStore.loadLimits().map { row ->
+                    AppLimitUi(
+                        uid = row.uid,
+                        label = labels.label(row.uid),
+                        category = row.category?.let { AppCategory.fromName(it) },
+                        autoCategory = classifier.classify(row.uid),
+                        maxConns = row.maxConns,
+                    )
+                }
             _state.value =
                 ResourceUiState(
                     tier = tier,
@@ -192,6 +270,7 @@ class ResourceProfileViewModel
                     usage = usage,
                     appCaps = caps,
                     recommendations = recs,
+                    appLimits = appLimits,
                     busy = false,
                     message = _state.value.message,
                 )

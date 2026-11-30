@@ -42,6 +42,18 @@ class ResourceLimits
             appCaps = caps
         }
 
+        /**
+         * 单应用**分类覆盖** (uid → 分类), 同样由 `AppUsageStore.refreshLimits()` 载入。
+         * 用户在"应用单独限制"里指定分类后, 仲裁器按它而不是自动分类结果。
+         */
+        @Volatile
+        var appCategories: Map<Int, AppCategory> = emptyMap()
+            private set
+
+        fun setAppCategories(categories: Map<Int, AppCategory>) {
+            appCategories = categories
+        }
+
         /** 应用一档配置; [quotas] 为空时用档位默认。 */
         fun apply(
             tier: ResourceTier,

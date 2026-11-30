@@ -1,16 +1,21 @@
 package cn.srv0.sshinjector.ui.screen.settings
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -18,6 +23,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
@@ -30,7 +36,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -42,6 +51,8 @@ import cn.srv0.sshinjector.domain.model.ResourceTier
 import cn.srv0.sshinjector.domain.vpn.AppRecommendation
 import cn.srv0.sshinjector.domain.vpn.AppUsageSummary
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.viewmodel.AppLimitUi
+import cn.srv0.sshinjector.ui.viewmodel.InstalledAppUi
 import cn.srv0.sshinjector.ui.viewmodel.ResourceProfileViewModel
 import java.util.Locale
 
@@ -58,6 +69,8 @@ fun ResourceProfileScreen(
 ) {
     val state by viewModel.state.collectAsState()
     val snackbar = remember { SnackbarHostState() }
+    var editing by remember { mutableStateOf<AppLimitUi?>(null) }
+    var picking by remember { mutableStateOf(false) }
     val cleared = stringResource(R.string.resource_usage_cleared)
 
     LaunchedEffect(state.message) {
@@ -115,6 +128,39 @@ fun ResourceProfileScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+            }
+
+            item {
+                Text(
+                    stringResource(R.string.resource_app_limits_section),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+            }
+            if (state.appLimits.isEmpty()) {
+                item {
+                    Text(
+                        stringResource(R.string.resource_app_limits_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            items(state.appLimits) { limit ->
+                AppLimitRow(
+                    limit = limit,
+                    onClick = { editing = limit },
+                )
+            }
+            item {
+                TextButton(
+                    onClick = {
+                        viewModel.loadInstalledApps()
+                        picking = true
+                    },
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null)
+                    Text(stringResource(R.string.resource_app_add))
                 }
             }
 
@@ -189,6 +235,192 @@ fun ResourceProfileScreen(
             }
         }
     }
+
+    editing?.let { limit ->
+        AppLimitDialog(
+            limit = limit,
+            onDismiss = { editing = null },
+            onSave = { category, maxConns ->
+                viewModel.setAppLimit(limit.uid, category, maxConns)
+                editing = null
+            },
+            onDelete = {
+                viewModel.deleteAppLimit(limit.uid)
+                editing = null
+            },
+        )
+    }
+
+    if (picking) {
+        AppPickerDialog(
+            apps = state.installedApps,
+            onDismiss = { picking = false },
+            onPick = { app ->
+                picking = false
+                editing =
+                    AppLimitUi(
+                        uid = app.uid,
+                        label = app.label,
+                        category = null,
+                        autoCategory = viewModel.autoCategoryOf(app.uid),
+                        maxConns = -1,
+                    )
+            },
+        )
+    }
+}
+
+@Composable
+private fun AppLimitRow(
+    limit: AppLimitUi,
+    onClick: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth().clickable { onClick() }) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column {
+                Text(limit.label, fontWeight = FontWeight.Medium)
+                Text(
+                    stringResource(
+                        R.string.resource_app_category_current,
+                        stringResource(categoryLabel(limit.category ?: limit.autoCategory)),
+                    ) + if (limit.category == null) " · " + stringResource(R.string.resource_app_category_auto) else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                if (limit.maxConns > 0) {
+                    stringResource(R.string.resource_usage_current_cap, limit.maxConns)
+                } else {
+                    stringResource(R.string.resource_app_follow_quota)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppLimitDialog(
+    limit: AppLimitUi,
+    onDismiss: () -> Unit,
+    onSave: (AppCategory?, Int) -> Unit,
+    onDelete: () -> Unit,
+) {
+    var category by remember { mutableStateOf(limit.category) }
+    var conns by remember { mutableStateOf(if (limit.maxConns > 0) limit.maxConns.toString() else "") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(limit.label) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    stringResource(R.string.resource_app_auto_hint, stringResource(categoryLabel(limit.autoCategory))),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = category == null,
+                        onClick = { category = null },
+                        label = { Text(stringResource(R.string.resource_app_category_auto)) },
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AppCategory.entries.take(3).forEach { cat ->
+                        FilterChip(
+                            selected = category == cat,
+                            onClick = { category = cat },
+                            label = { Text(stringResource(categoryLabel(cat))) },
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AppCategory.entries.drop(3).forEach { cat ->
+                        FilterChip(
+                            selected = category == cat,
+                            onClick = { category = cat },
+                            label = { Text(stringResource(categoryLabel(cat))) },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = conns,
+                    onValueChange = { conns = it.filter { ch -> ch.isDigit() }.take(3) },
+                    label = { Text(stringResource(R.string.resource_app_max_conns)) },
+                    singleLine = true,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(category, conns.toIntOrNull() ?: -1) }) {
+                Text(stringResource(R.string.resource_app_save))
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onDelete) {
+                    Text(stringResource(R.string.resource_app_delete))
+                }
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AppPickerDialog(
+    apps: List<InstalledAppUi>,
+    onDismiss: () -> Unit,
+    onPick: (InstalledAppUi) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = apps.filter { it.label.contains(query, ignoreCase = true) || it.packageName.contains(query) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.resource_app_picker_title)) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text(stringResource(R.string.resource_app_search)) },
+                    singleLine = true,
+                )
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 320.dp),
+                    state = rememberLazyListState(),
+                ) {
+                    items(filtered.take(200)) { app ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { onPick(app) }
+                                .padding(vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(app.label, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "uid ${app.uid}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
