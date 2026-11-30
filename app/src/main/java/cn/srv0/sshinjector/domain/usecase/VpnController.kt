@@ -1745,6 +1745,7 @@ class VpnController
                 resource.limits.apply(tier, limits, quotas)
                 resource.usage.refreshLimits()
                 domainStats.maxDomains = limits.domainStatsMax
+                dnsInterceptor.applyMapLimits(limits.fakeIpMapMax, limits.realIpMapMax, limits.dnsCacheMax)
                 addLog(
                     "资源档位已生效 · ${resource.limits.summary()}",
                     LogLevel.INFO,
@@ -1941,7 +1942,7 @@ class VpnController
                 "TUN 写队列 ${tunWriter?.depth() ?: 0} · ${dnsInterceptor.diagnostics()} · " +
                     packetProcessor.domainStatsDiagnostics() +
                     " · 内存 PSS ${lastPssMb}MB/${resource.limits.limits.targetPssMb}MB" +
-                    " · ${resource.limits.summary()}"
+                    " · ${resource.limits.snapshotText()}"
             val uid = packetProcessor.appUidDiagnostics()
             return if (uid.isEmpty()) base else "$base · $uid"
         }

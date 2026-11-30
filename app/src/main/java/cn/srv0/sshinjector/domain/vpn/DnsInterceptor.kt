@@ -212,6 +212,9 @@ class DnsInterceptor
         private val sessionGeneration = AtomicLong(0)
         private val dnsCache = ConcurrentHashMap<String, CacheEntry>()
 
+        /** 运行时容量 (P0 档位): 由 `applyMapLimits` 在连接时下发; 默认值与旧常量一致。 */
+        @Volatile private var dnsCacheCapacity = MAX_DNS_CACHE_SIZE
+
         // F12-d: DNS 缓存/假 IP 映射键的唯一构造 — Name.toString(true) 无尾点 + "." + 类型;
         // 读 (查询命中) 与写 (真实响应/假 IP 两处) 必须一致, 否则缓存永远 miss
         private fun dnsCacheKey(
@@ -250,12 +253,12 @@ class DnsInterceptor
             entry: CacheEntry,
         ) {
             dnsCache[key] = entry
-            if (dnsCache.size > MAX_DNS_CACHE_SIZE) {
+            if (dnsCache.size > dnsCacheCapacity) {
                 dnsCache.entries.removeIf { it.value.expireAt < System.currentTimeMillis() }
-                if (dnsCache.size > MAX_DNS_CACHE_SIZE) {
+                if (dnsCache.size > dnsCacheCapacity) {
                     val iter = dnsCache.entries.iterator()
                     var removed = 0
-                    val toRemove = dnsCache.size - MAX_DNS_CACHE_SIZE
+                    val toRemove = dnsCache.size - dnsCacheCapacity
                     while (iter.hasNext() && removed < toRemove) {
                         iter.next()
                         iter.remove()
@@ -412,10 +415,16 @@ class DnsInterceptor
         // IP → 域名映射: DNS 解析时建立，PacketProcessor 用于 SOCKS5 CONNECT 域名模式
         // 池耗尽全量重建时用新实例整体替换 (LruStringMap 无 clear() —— 改动约束不动该类),
         // @Volatile 让无锁读取 (lookupDomain) 尽快看到新表, 不会继续命中已被丢弃的旧映射。
+        @Volatile private var fakeMapCapacity = MAX_IP_DOMAIN_MAP_SIZE
+
+        @Volatile private var realMapCapacity = MAX_REAL_IP_MAP_SIZE
+
+        @Volatile private var domainMapCapacity = MAX_DOMAIN_IP_MAP_SIZE
+
         @Volatile private var ipToDomain = LruStringMap(MAX_IP_DOMAIN_MAP_SIZE)
 
         /** 真实 IP → 域名, 只由 [lookupDomain] 作兜底读取, 不参与假 IP 生命周期。 */
-        private val realIpToDomain = LruStringMap(MAX_REAL_IP_MAP_SIZE)
+        @Volatile private var realIpToDomain = LruStringMap(MAX_REAL_IP_MAP_SIZE)
 
         // key: "$qname.$qtype", value: 假 IP (同样在池耗尽重建时整体替换)
         @Volatile private var domainToIp = LruStringMap(MAX_DOMAIN_IP_MAP_SIZE)
@@ -465,10 +474,10 @@ class DnsInterceptor
          * 一堆分散的失败行; 这里给出**当前占用**, 一眼看出是不是快满了。
          */
         fun diagnostics(): String =
-            "假 IP 映射 ${ipToDomain.size}/$MAX_IP_DOMAIN_MAP_SIZE · " +
+            "假 IP 映射 ${ipToDomain.size}/$fakeMapCapacity · " +
                 "待摘除 ${pendingFakeIpRelease.size} · " +
-                "真实 IP 映射 ${realIpToDomain.size}/$MAX_REAL_IP_MAP_SIZE · " +
-                "域名→IP ${domainToIp.size}/$MAX_DOMAIN_IP_MAP_SIZE · " +
+                "真实 IP 映射 ${realIpToDomain.size}/$realMapCapacity · " +
+                "域名→IP ${domainToIp.size}/$domainMapCapacity · " +
                 // 应答队列溢出: 非零 = TUN 投递端停摆 (断连瞬间/客户端不收包), 队列 2048 被打满
                 "应答丢弃 ${droppedDnsResponses.get()}"
 
@@ -513,6 +522,40 @@ class DnsInterceptor
          */
         fun cancelFakeIpRelease(ip: String) {
             pendingFakeIpRelease.remove(ip)
+        }
+
+        /**
+         * 按档位设置映射表容量 (P0)。**只在会话边界调用** (connect, 无活跃连接):
+         * 容量变化时整表重建 (丢掉的映射由下一次 DNS 查询重建), 与逐条淘汰相比更简单且不会误留旧上限。
+         */
+        fun applyMapLimits(
+            fake: Int,
+            real: Int,
+            cache: Int,
+        ) {
+            if (fake <= 0 || real <= 0 || cache <= 0) return
+            synchronized(fakeIpAllocLock) {
+                if (fake != fakeMapCapacity) {
+                    ipToDomain = LruStringMap(fake)
+                    domainToIp = LruStringMap(fake)
+                    fakeMapCapacity = fake
+                    domainMapCapacity = fake
+                }
+                if (real != realMapCapacity) {
+                    realIpToDomain = LruStringMap(real)
+                    realMapCapacity = real
+                }
+                dnsCacheCapacity = cache
+                if (dnsCache.size > cache) {
+                    val iter = dnsCache.entries.iterator()
+                    var removed = 0
+                    while (iter.hasNext() && removed < dnsCache.size - cache) {
+                        iter.next()
+                        iter.remove()
+                        removed++
+                    }
+                }
+            }
         }
 
         /**

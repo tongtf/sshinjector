@@ -86,7 +86,12 @@ class ResourceLimits
             state = state.copy(quotas = quotas)
         }
 
-        /** 当前配置的一句话摘要 (快照/设置页共用)。 */
+        /** 快照里用的短摘要: 目标 PSS 已由 `内存 PSS x/target` 表达, 这里不重复。 */
+        fun snapshotText(): String =
+            "档位 ${state.tier.name.lowercase()} · 并发 ${state.limits.maxConnections} · " +
+                "后台带宽 ${state.limits.backgroundRatePercent}%"
+
+        /** 当前配置的一句话摘要 (连接日志用)。 */
         fun summary(): String =
             "档位 ${state.tier.name.lowercase()} · 并发 ${state.limits.maxConnections} · " +
                 "目标 PSS ${state.limits.targetPssMb}MB · 后台带宽 ${state.limits.backgroundRatePercent}%"

@@ -186,6 +186,21 @@ class DnsInterceptorTest {
     }
 
     /**
+     * 档位下发的映射容量 (P0): 在会话边界整表重建, 旧映射丢弃、诊断显示新上限。
+     * (重建而不是逐条淘汰: 丢弃的映射由下一次 DNS 查询重建, 且不会留下"旧上限"的假象。)
+     */
+    @Test
+    fun `applyMapLimits rebuilds tables with the new capacity`() {
+        val dns = DnsInterceptor()
+        dns.seedFakeIpMappingForTest("198.18.0.9", "old.test")
+        dns.applyMapLimits(fake = 4, real = 2, cache = 2)
+
+        assertNull("会话边界重建后旧映射应丢弃", dns.lookupDomain("198.18.0.9"))
+        assertTrue(dns.diagnostics().contains("假 IP 映射 0/4"))
+        assertTrue(dns.diagnostics().contains("真实 IP 映射 0/2"))
+    }
+
+    /**
      * 宽限期内新连接复用同一张假 IP → 必须撤销待摘除, 到点扫描不得删。
      * (真机现场: 映射在一条存活 137s 的连接还在用时被扫掉, 关闭日志只剩裸 IP。)
      */
