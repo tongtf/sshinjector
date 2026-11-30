@@ -51,8 +51,12 @@ interface AppUsageDao {
     @Query("DELETE FROM app_usage_daily WHERE day < :beforeDay")
     suspend fun deleteBefore(beforeDay: Int): Int
 
-    @Query("DELETE FROM app_usage_daily")
-    suspend fun clear()
+    @Query("SELECT COUNT(*) FROM app_usage_daily")
+    suspend fun countAll(): Int
+
+    /** 删除最旧的一整天 (返回删除行数; 0 = 表已空)。 */
+    @Query("DELETE FROM app_usage_daily WHERE day = (SELECT MIN(day) FROM app_usage_daily)")
+    suspend fun deleteOldestDay(): Int
 
     @Query("SELECT * FROM app_limits")
     fun limitsFlow(): Flow<List<AppLimitEntity>>

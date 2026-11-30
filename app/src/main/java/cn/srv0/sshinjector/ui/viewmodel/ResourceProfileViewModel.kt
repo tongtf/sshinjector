@@ -57,7 +57,6 @@ data class ResourceUiState(
     val autoOptimize: Boolean = true,
     val autoSummary: String = "",
     val busy: Boolean = false,
-    val message: String? = null,
 )
 
 /**
@@ -89,10 +88,6 @@ class ResourceProfileViewModel
 
         fun autoCategoryOf(uid: Int): AppCategory = classifier.classify(uid)
 
-        fun dismissMessage() {
-            _state.value = _state.value.copy(message = null)
-        }
-
         fun selectTier(tier: ResourceTier) {
             viewModelScope.launch {
                 val base = tier.preset()
@@ -114,7 +109,6 @@ class ResourceProfileViewModel
                         quotas = quotas,
                         customMaxConns = customMax,
                         customBackgroundRate = customBg,
-                        message = null,
                     )
                 refresh()
             }
@@ -235,13 +229,6 @@ class ResourceProfileViewModel
             }
         }
 
-        fun clearUsage() {
-            viewModelScope.launch {
-                usageStore.clearAll()
-                refresh()
-            }
-        }
-
         private suspend fun refresh() {
             _state.value = _state.value.copy(busy = true)
             val tier = ResourceTier.fromName(settings.resourceTier.first())
@@ -287,7 +274,6 @@ class ResourceProfileViewModel
                     autoOptimize = settings.autoOptimize.first(),
                     autoSummary = limits.lastAutoSummary,
                     busy = false,
-                    message = _state.value.message,
                 )
         }
 

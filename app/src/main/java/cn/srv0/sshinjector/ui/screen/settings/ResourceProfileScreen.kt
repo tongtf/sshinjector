@@ -14,27 +14,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -69,33 +64,17 @@ fun ResourceProfileScreen(
     viewModel: ResourceProfileViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsState()
-    val snackbar = remember { SnackbarHostState() }
     var editing by remember { mutableStateOf<AppLimitUi?>(null) }
     var picking by remember { mutableStateOf(false) }
     var advanced by remember { mutableStateOf(false) }
-    val cleared = stringResource(R.string.resource_usage_cleared)
-
-    LaunchedEffect(state.message) {
-        state.message?.let {
-            snackbar.showSnackbar(it)
-            viewModel.dismissMessage()
-        }
-    }
-
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.settings_resource_profile)) },
                 navigationIcon = { BackNavIcon(onBack = onNavigateBack) },
-                actions = {
-                    IconButton(onClick = { viewModel.clearUsage() }) {
-                        Icon(Icons.Default.Refresh, contentDescription = cleared)
-                    }
-                },
                 colors = TopAppBarDefaults.topAppBarColors(),
             )
         },
-        snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
@@ -184,14 +163,6 @@ fun ResourceProfileScreen(
                     onClear = viewModel::clearLimit,
                 )
             }
-            if (state.usage.isNotEmpty()) {
-                item {
-                    TextButton(onClick = { viewModel.clearUsage() }) {
-                        Text(stringResource(R.string.resource_usage_clear_all))
-                    }
-                }
-            }
-
             item {
                 TextButton(onClick = { advanced = !advanced }) {
                     Text(

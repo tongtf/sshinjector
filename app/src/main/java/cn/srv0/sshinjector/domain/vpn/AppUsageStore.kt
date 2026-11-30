@@ -123,6 +123,15 @@ class AppUsageStore
                 // 用日期运算算截止日: yyyyMMdd 是整数, 直接减天数会在跨月时算错 (20260131 - 89)
                 val cutoff = dayKey(LocalDate.now().minusDays(RETENTION_DAYS.toLong() - 1))
                 dao.deleteBefore(cutoff)
+                // 兜底: 应用数 × 天数仍可能超过上限 (长期使用/多用户), 超了就从最旧的一天整天删,
+                // 保证统计表**有界**而不是"永远不会无限增长"这种口头承诺。
+                var rows = dao.countAll()
+                var guard = 0
+                while (rows > MAX_ROWS && guard < MAX_TRIM_DAYS_PER_CYCLE) {
+                    if (dao.deleteOldestDay() <= 0) break
+                    rows = dao.countAll()
+                    guard++
+                }
             }
         }
 
@@ -141,12 +150,6 @@ class AppUsageStore
             pending.entries.associate { (uid, acc) ->
                 uid to synchronized(acc) { acc.up + acc.down }
             }
-
-        suspend fun clearAll() {
-            pending.clear()
-            peakByUid.clear()
-            dao.clear()
-        }
 
         suspend fun loadLimits(): List<AppLimitEntity> = dao.limits()
 
@@ -237,6 +240,12 @@ class AppUsageStore
         companion object {
             /** 保留 90 天日粒度 (更早的日行直接删, 不做月汇总: 推荐只看最近 30 天)。 */
             private const val RETENTION_DAYS = 90
+
+            /** 统计表硬上限 (行数); 超出时按"最旧的一天"整天淘汰 (单行不到 100B, 2 万行 ≈ 2MB)。 */
+            private const val MAX_ROWS = 20_000
+
+            /** 单次巡检最多淘汰多少天, 避免一次删太多让 flush 超时。 */
+            private const val MAX_TRIM_DAYS_PER_CYCLE = 30
             private val DAY_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd")
 
             fun todayKey(): Int = dayKey(LocalDate.now())

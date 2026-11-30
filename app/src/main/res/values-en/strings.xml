@@ -497,8 +497,6 @@
     <string name="resource_rec_raise">Peak %1$d reached the cap %2$d → suggest %3$d</string>
     <string name="resource_rec_apply">Apply</string>
     <string name="resource_rec_clear">Clear cap</string>
-    <string name="resource_usage_clear_all">Clear all usage data</string>
-    <string name="resource_usage_cleared">Usage data cleared</string>
 
     <string name="resource_app_limits_section">Per-app limits</string>
     <string name="resource_app_limits_empty">No per-app limits yet</string>

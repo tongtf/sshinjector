@@ -518,8 +518,6 @@ SOFTWARE.</string>
     <string name="resource_rec_raise">峰值 %1$d 已顶到上限 %2$d → 建议上调到 %3$d</string>
     <string name="resource_rec_apply">应用</string>
     <string name="resource_rec_clear">清除上限</string>
-    <string name="resource_usage_clear_all">清除全部用量统计</string>
-    <string name="resource_usage_cleared">用量统计已清除</string>
 
     <string name="resource_app_limits_section">应用单独限制</string>
     <string name="resource_app_limits_empty">还没有单独限制的应用</string>
