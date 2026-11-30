@@ -187,7 +187,7 @@ androidTest 的 nightly 任务建议用 `workflow_dispatch` + `reactivecircus/an
 ### 7.4 验证
 
 ```
-testDebugUnitTest   757 tests / 0 skipped / 0 failures   (审计前 729)
+testDebugUnitTest   786 tests / 0 skipped / 0 failures   (审计前 729)
 ktlintCheck         ✅
 detekt              ✅
 lintDebug           ✅
@@ -196,9 +196,21 @@ assembleDebugAndroidTest ✅
 assembleRelease     ✅
 ```
 
-### 7.5 下一波（W2，未执行）
+### 7.5 W2 执行结果（2026-11-30，已完成）
 
-按 §2 P1 清单继续: `RoutingRuleEditor`（需先抽 `RulesTextStore` 接口）、
-`Socks5TunnelPlugin` 启停竞态、`JschTunnelChannel.transportAlive`、
-`RoutingTableStore` 快照并发、`PacketWriter` golden、`DomainStatsViewModel` /
-`LogViewModel` / `MultiExitViewModel` 的纯逻辑分支。
+| 类 | 新增用例 | 锁住的不变量 |
+|---|---|---|
+| `Socks5TunnelPluginTest` | 6 | 启动/停止、每次新凭据、SSH 失败回收、**启动中关闭自清理**、取消不折叠、isHealthy 跟随池 |
+| `RoutingRuleEditorTest` | 5 | 行级改写、changed=false 不写、undo 快照、**Mutex 并发不丢规则**、replaceText |
+| `RoutingTableStoreTest` | 5 | 快照组装、关闭态不解析、reset、**refresh/reset 串行**、并发 refresh 快照一致 |
+| `JschTunnelChannelTest` | 8 | connect 成功/失败折叠、**transportAlive 跟随 Session**、disconnect 钩子恰好一次 |
+| `PacketWriterTest` | 5 | IPv4/IPv6 头字段、id 单调、TCP 头、TCP 校验和（伪头+载荷） |
+
+并发/竞态用例都做了"删掉 Mutex/关闭分支 → 用例红"的实测（RoutingRuleEditor、
+RoutingTableStore、Socks5TunnelPlugin 各一组）。当前 786 用例全绿，六道门禁通过。
+
+### 7.6 W3（未执行）
+
+覆盖度量（Kover/JaCoCo spike，先只报告不阻断）、nightly androidTest（模拟器跑
+Keystore/Room 迁移）、卫生门禁扩展（条件断言、测试方法内 sleep 的 allowlist）。
+ViewModel 纯逻辑分支（DomainStats/Log/MultiExit）留在 W3 一并做。
