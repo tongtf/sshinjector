@@ -88,7 +88,29 @@ Unit tests in `app/src/test/java/cn/srv0/sshinjector/`. Concurrency-critical one
 - `DomainStatsCsvTest` — CSV 列顺序冻结 (逐字符断表头, 含 v1.2.7 追加的 `app_uids`/`app` 两列) + RFC4180 转义 (`,`/`"`/换行) + 空表只有表头 + **uid 多值加引号 / 认不出名字退化成 `uid N` / `-1` 空槽被滤掉** + 文件名正则 (字面量必须单引号包 —— 否则 `sshinjector` 里的 `i` 会被 `SimpleDateFormat` 当模式字母抛 `IllegalArgumentException`)。
 - `TcpDomainStatsTest` — 数据面接线: 一条连接走到关闭后注入的 store 里**恰好一条**记录 (本地 SOCKS 建连失败 → `isIpLiteral=true` / `failedConnCount=1`)。确定性靠"已关闭端口 + **有界** `CountDownLatch.await(5s)`" (`recordClose` 先于关闭包写出, 所以"看到 RST"即 store 已就绪), 不 sleep 赌时序。
 - `app/build.gradle.kts` enables `testLogging` (started/passed/failed/skipped), so a future CI hang is attributable to the exact test case
-- **androidTest never runs in CI** (only `testDebugUnitTest` does); it only compiles when you run `connectedDebugAndroidTest` on a device — stale androidTest (e.g. `DatabaseIntegrationTest` once referenced removed DAO methods) can rot unnoticed
+- **PR CI only compiles androidTest** (`assembleDebugAndroidTest`); `.github/workflows/android-nightly.yml` 在模拟器上跑 `connectedDebugAndroidTest` (Keystore/Room 迁移/DAO)。发版前仍建议真机跑一次 —— 陈旧 androidTest (如 `DatabaseIntegrationTest` 曾引用已删 DAO 方法) 不会在只编译时腐烂, 但也不会在 PR 里被执行
+
+## 自动化回归防线 (2026-11-30, 方案 `docs/specs/2026-11-30-test-coverage-plan.md`)
+
+- **测试数量基线** `scripts/test-baseline.json` + `scripts/check_test_baseline.py`: CI 断言
+  `tests >= min_tests` 且 `skipped == 0`; 删用例 / 加 `@Ignore` 必须显式改基线 (评审可见)。
+- **覆盖率 ratchet** `scripts/coverage-baseline.json` + `scripts/check_coverage.py`:
+  `./gradlew createDebugUnitTestCoverageReport -Pcoverage` (JaCoCo, 按需开启不拖慢日常单测);
+  按包"只升不降"(默认允许 0.5pp 抖动) + 关键包绝对下限 (domain.vpn ≥70%、routing/exit ≥90%、
+  tunnel ≥80%、model ≥90% 等)。改代码后跑 `--update` 并提交基线; 覆盖率下降会在 CI 红。
+- **测试卫生门禁** `TestHygieneTest`: 除恒真断言/自比较/裸 `assert` 外, 新增禁止
+  `@Ignore`/`Assume.` 与 `runCatching{...}.isSuccess` (静默跳过/吞异常 = 用例不存在)。
+- **夜间真机回归** `.github/workflows/android-nightly.yml`: 模拟器跑 `connectedDebugAndroidTest`
+  (真实 Keystore / Room 迁移 / DAO CAS), 数据面用例重复 3 次抓 flaky, 外加变异冒烟。
+- **变异冒烟** `scripts/mutation_smoke.py`: 在 HEAD 的临时 worktree 里定点改坏 3 处关键逻辑
+  (Icmpv6 NS 偏移 / RemoteLookup 查询 ID 零保护 / RoutingApplyDecision 默认关闭组合),
+  断言对应用例必须红。锚点找不到也算失败 (强制随重构更新)。
+- **黄金/属性测试**: `DataPlaneSnapshotTest.render()` 逐字节 golden (改文案必须显式更新);
+  `PacketChecksumPropertyTest` 用固定种子 500+400 组随机 IPv4/IPv6/TCP 包验证校验和自洽,
+  并 10k 次验证查询 ID 恒在 1..65535; `TestHygieneTest` 之外的假绿模式靠这些兜。
+- **未自动化 (明确)**: Compose 屏幕 UI 测试、`SshVpnService`/`VpnController` 编排状态机、
+  PIT 全量变异。它们需要 Hilt 测试运行器/状态机重构, 当前按真机验收清单 + 抽出的纯策略
+  (`NetworkReconnectPolicy`/`ConnectIntent`/`shouldCleanupFailureSession`) 兜底。
 
 ## 质量加固 (2026-11-30, 规划 `docs/specs/2026-11-30-quality-hardening-plan.md` §7)
 

@@ -85,6 +85,8 @@ android {
         debug {
             isMinifyEnabled = false
             isDebuggable = true
+            // 覆盖率按需开启 (`-Pcoverage`): 日常单测不受插桩拖慢, CI 的覆盖率任务显式传入。
+            enableUnitTestCoverage = providers.gradleProperty("coverage").isPresent
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
             // 统一签名: .debug 包同样使用共享 key, 跨机器一致

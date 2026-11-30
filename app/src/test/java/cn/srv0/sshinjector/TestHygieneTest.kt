@@ -14,6 +14,8 @@ import java.io.File
  * - `assertTrue(true)` / `assertTrue( true )`
  * - `assertEquals(x, x)` 同表达式自比较
  * - Kotlin 裸 `assert(...)` (不是 JUnit, 依赖 `-ea`, 且失败信息不可读)
+ * - `@Ignore` / `Assume.` (静默跳过 = 用例不存在)
+ * - `runCatching { ... }.isSuccess` (吞掉异常, 失败路径不报错)
  *
  * 规则扩展前先观察误报: 条件断言 (`if (x != null) { assert… }`) 与测试方法内
  * `Thread.sleep` 需要 allowlist, 暂不纳入。
@@ -30,6 +32,8 @@ class TestHygieneTest {
         val vacuous = "assertTrue(" + "true)"
         val bareAssert = Regex("(?<![.\\w])" + "assert" + "\\s*\\(")
         val selfCompare = Regex("assertEquals\\(\\s*([A-Za-z_][\\w.]*)\\s*,\\s*\\1\\s*\\)")
+        val skipped = Regex("@Ignore|Assume\\.")
+        val swallowed = Regex("runCatching[^\\n]*\\.isSuccess")
         val offenders = mutableListOf<String>()
 
         testRoot
@@ -37,6 +41,8 @@ class TestHygieneTest {
             .filter { it.isFile && it.extension == "kt" }
             .sortedBy { it.path }
             .forEach { file ->
+                // 扫描器自身必然包含这些规则字符串, 不参与自检 (它不是业务用例)。
+                if (file.name == "TestHygieneTest.kt") return@forEach
                 file.readLines().forEachIndexed { index, line ->
                     val trimmed = line.trim()
                     if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
@@ -44,6 +50,8 @@ class TestHygieneTest {
                     if (line.contains(vacuous)) offenders += "$where 恒真断言 (assert true)"
                     if (bareAssert.containsMatchIn(line)) offenders += "$where Kotlin 裸断言调用 (应使用 JUnit 断言)"
                     if (selfCompare.containsMatchIn(line)) offenders += "$where 自比较断言 (两个参数是同一表达式)"
+                    if (skipped.containsMatchIn(line)) offenders += "$where 静默跳过的用例 (@Ignore/Assume)"
+                    if (swallowed.containsMatchIn(line)) offenders += "$where runCatching.isSuccess 吞掉异常"
                 }
             }
 

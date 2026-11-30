@@ -228,3 +228,22 @@ RoutingTableStore、Socks5TunnelPlugin 各一组）。当前 786 用例全绿，
   无争议的三类）。
 - 其余 ViewModel（Log / MultiExit）的纯逻辑已间接由 `RoutingApplyDecision`、
   `SimpleRoutingPolicy`、`LogDomainParser` 覆盖，暂不再抽。
+
+## 8. 自动化回归防线落地 (2026-11-30)
+
+本轮把方案 §4 从"计划"变成可执行门禁:
+
+| 门禁 | 文件 | 触发 | 失败条件 |
+|---|---|---|---|
+| 测试数量基线 | `scripts/test-baseline.json` / `check_test_baseline.py` | 每次 PR | `tests < 806` 或 `skipped > 0` |
+| 覆盖率 ratchet | `scripts/coverage-baseline.json` / `check_coverage.py` | 每次 PR (JaCoCo) | 任一带基线包下降 >0.5pp, 或低于绝对下限, 或包消失 |
+| 测试卫生 | `TestHygieneTest` | 每次 PR | 恒真/自比较/裸 assert/@Ignore/Assume/runCatching.isSuccess |
+| 黄金快照 | `DataPlaneSnapshotTest` | 每次 PR | 快照文案逐字节变化 (必须显式更新) |
+| 属性测试 | `PacketChecksumPropertyTest` | 每次 PR | 随机 IPv4/IPv6/TCP 校验和失配、查询 ID 越界 |
+| 真机夜间 | `.github/workflows/android-nightly.yml` | 每日 02:00 / 手动 | `connectedDebugAndroidTest` 失败 |
+| flaky 重复 | 同上 (数据面用例 ×3) | 夜间 | 任一轮失败 |
+| 变异冒烟 | `scripts/mutation_smoke.py` | 夜间 / 手动 | 3 处定点变异存活或锚点漂移 |
+
+覆盖率当前基线: overall 29.09%, 35 个包; 关键包 `domain/vpn` 75.8%、`routing` 95.9%、
+`exit` 97.4%、`tunnel` 88.4%、`model` 95.4%。UI 仍接近 0 (见 §2 P1), 由后续 Compose/ViewModel
+补测提升; ratchet 会阻止它继续下降。

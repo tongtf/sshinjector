@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""变异冒烟测试 (mutation smoke)。
+
+对**已提交的 HEAD** 在临时 worktree 里定点改坏 3 处关键生产逻辑, 断言对应用例必须变红。
+与 PIT 的区别: 不追求覆盖率/全量变异, 只验证"这几条最贵的防线真的在拦人"。
+适合 nightly / 手动, 不放在 PR 快路径。
+
+任何一条变异**存活** (测试仍绿) 都说明该用例失去判定力; 变异无法应用 (代码已重构)
+同样失败 —— 强制维护脚本, 避免它悄悄失效。
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# (名称, 文件, 原文, 替换, 测试过滤)
+MUTATIONS = [
+    (
+        "Icmpv6 NS target offset",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/Icmpv6Responder.kt",
+        "buffer.position(payloadStart + 8)",
+        "buffer.position(payloadStart + 4)",
+        "*Icmpv6ResponderTest*",
+    ),
+    (
+        "RemoteLookup query id zero guard",
+        "app/src/main/java/cn/srv0/sshinjector/data/remote/ssh/RemoteLookup.kt",
+        "return if (low == 0) 1 else low",
+        "return low",
+        "*RemoteLookupTest*",
+    ),
+    (
+        "RoutingApplyDecision disabled default",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/routing/RoutingApplyFeedback.kt",
+        "!changed -> RoutingApplyFeedback(RoutingApplyOutcome.UNCHANGED, canUndo = false)",
+        "!changed && enabled -> RoutingApplyFeedback(RoutingApplyOutcome.UNCHANGED, canUndo = false)",
+        "*RoutingApplyFeedbackTest*",
+    ),
+]
+
+
+def run(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
+
+
+def main() -> int:
+    worktree = Path("/tmp/sshinjector-mutation-smoke")
+    if worktree.exists():
+        shutil.rmtree(worktree, ignore_errors=True)
+
+    add = run(["git", "worktree", "add", "--detach", str(worktree), "HEAD"], ROOT)
+    if add.returncode != 0:
+        print(add.stderr, file=sys.stderr)
+        return 1
+
+    # 构建必需的本机配置 (gitignored)
+    for name in ("local.properties", "keystore.properties"):
+        src = ROOT / name
+        if src.is_file():
+            shutil.copy2(src, worktree / name)
+
+    env = dict(os.environ)
+    env.setdefault("JAVA_HOME", "/opt/homebrew/opt/openjdk@17")
+    env["GRADLE_USER_HOME"] = env.get("GRADLE_USER_HOME", str(Path.home() / ".gradle"))
+
+    survived: list[str] = []
+    try:
+        for name, rel, old, new, tests in MUTATIONS:
+            path = worktree / rel
+            text = path.read_text(encoding="utf-8")
+            if text.count(old) != 1:
+                print(
+                    f"::error::mutation '{name}' cannot apply (anchor count={text.count(old)}); "
+                    "production code changed — update scripts/mutation_smoke.py",
+                    file=sys.stderr,
+                )
+                return 1
+            path.write_text(text.replace(old, new), encoding="utf-8")
+            try:
+                result = run(
+                    ["./gradlew", "testDebugUnitTest", "--rerun-tasks", f"--tests={tests}"],
+                    worktree,
+                    env,
+                )
+            finally:
+                run(["git", "checkout", "--", rel], worktree)
+            if result.returncode == 0:
+                survived.append(f"{name} ({tests})")
+                print(f"MUTATION SURVIVED: {name} — {tests} stayed green", file=sys.stderr)
+            else:
+                print(f"mutation caught: {name} — {tests} failed as expected")
+    finally:
+        run(["git", "worktree", "remove", "--force", str(worktree)], ROOT)
+
+    if survived:
+        print("::error::tests lost mutation-killing power:\n  - " + "\n  - ".join(survived), file=sys.stderr)
+        return 1
+    print(f"mutation smoke passed: {len(MUTATIONS)}/{len(MUTATIONS)} mutations caught")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

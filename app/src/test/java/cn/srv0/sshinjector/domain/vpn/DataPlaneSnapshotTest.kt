@@ -128,4 +128,28 @@ class DataPlaneSnapshotTest {
         // 3s 窗口 +1000B → 333 B/s (向下取整, 不能四舍五入放到 334)
         assertEquals("↑333 B/s ↓0 B/s", DataPlaneSnapshot.rateText(3, 1000, 0, 0, 0))
     }
+
+    @Test
+    fun `render is byte stable for the canonical snapshot`() {
+        // 快照是无 adb 现场唯一的观测面: 改字段/分隔符必须显式更新这条 golden,
+        // 否则诊断脚本与肉眼判读会在无人察觉的情况下漂移。
+        assertEquals(
+            "数据面快照 · 上行 1000 B / 下行 2000 B · 包 ↑11 ↓22 · ↑1 B/s ↓2 B/s · " +
+                "TUN 写丢弃 3 个(300B 控制包) · TUN 残留未解析 7B · TUN 接口空丢包 5 · " +
+                "TUN 写队列 2 · 假 IP 映射 9/16384 · TCP 连接=1 · UDP 丢弃 2 个 · " +
+                "IPv6 NA=4 · SA 通道数=2",
+            snapshot().render(),
+        )
+    }
+
+    @Test
+    fun `render appends failure and exit sections in fixed order`() {
+        assertEquals(
+            "数据面快照 · 上行 1000 B / 下行 2000 B · 包 ↑11 ↓22 · ↑1 B/s ↓2 B/s · " +
+                "TUN 写丢弃 3 个(300B 控制包) · TUN 残留未解析 7B · TUN 接口空丢包 5 · " +
+                "TUN 写队列 2 · 假 IP 映射 9/16384 · TCP 连接=1 · UDP 丢弃 2 个 · " +
+                "IPv6 NA=4 · SA 通道数=2 · 故障归因 · 本会话 1 类 2 次 — 示例 · 出口 hk: 1 连",
+            snapshot(failure = "故障归因 · 本会话 1 类 2 次 — 示例", exitDiagnostics = "出口 hk: 1 连").render(),
+        )
+    }
 }

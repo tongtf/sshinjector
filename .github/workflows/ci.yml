@@ -104,6 +104,28 @@ jobs:
               print("::error::unit tests did not pass or did not run")
               sys.exit(1)
           PYEOF
+
+      # 防"删用例/@Ignore 变绿": 用例数只允许上调, 删除必须显式改基线
+      - name: Assert test count baseline
+        run: python3 scripts/check_test_baseline.py
+
+      # 覆盖率只升不降 (按包 ratchet): 新代码零测试/删测试都会在这里变红
+      - name: Coverage report (unit tests)
+        run: ./gradlew createDebugUnitTestCoverageReport -Pcoverage
+
+      - name: Check coverage did not regress
+        run: python3 scripts/check_coverage.py
+
+      - name: Upload test & coverage reports
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: test-reports
+          path: |
+            app/build/reports/tests
+            app/build/test-results
+            app/build/reports/coverage
+          if-no-files-found: ignore
       
       # 失败时把测试名+首行 message 提为 annotation — 日志接口匿名不可读,
       # annotation 走公开 API 且直接挂在 run 页面上, 免去翻 artifact
