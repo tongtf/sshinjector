@@ -68,11 +68,14 @@ class AppIdentityTest {
     }
 
     @Test
-    fun `diagnostics reports the cache size`() {
-        val identity = AppIdentity { uid -> "com.example.$uid" }
-        identity.packageOf(1)
-        identity.packageOf(2)
+    fun `a miss does not grow the cache`() {
+        val identity = AppIdentity { _ -> null }
+        assertNull(identity.packageOf(12345))
 
-        assertEquals("应用映射 2 条", identity.diagnostics())
+        assertEquals(
+            "未命中的 uid 不得写进缓存 (负缓存会让路由规则整个会话永久失效)",
+            "应用映射 0 条",
+            identity.diagnostics(),
+        )
     }
 }

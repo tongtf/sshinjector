@@ -160,13 +160,29 @@ class AppUsageStoreTest {
     fun `auto tuning never downgrades a manual row`() =
         runBlocking {
             val (dao, store) = newStore()
-            store.setAppLimit(4, null, 10, source = AppLimitEntity.SOURCE_MANUAL)
+            store.setAppLimit(4, AppCategory.SOCIAL, 10, source = AppLimitEntity.SOURCE_MANUAL)
             store.setAppLimit(4, AppCategory.OTHER, -1, source = AppLimitEntity.SOURCE_AUTO)
+            val row = dao.limits.getValue(4)
             assertEquals(
                 "自动归类不得把手动行改成 AUTO",
                 AppLimitEntity.SOURCE_MANUAL,
-                dao.limits.getValue(4).source,
+                row.source,
             )
+            assertEquals("自动优化不得覆盖手动行的显式分类", AppCategory.SOCIAL.name, row.category)
+            assertEquals("自动写入未指定上限时不得动已有上限", 10, row.maxConns)
+        }
+
+    @Test
+    fun `auto tuning fills a manual row whose category is still following`() =
+        runBlocking {
+            val (dao, store) = newStore()
+            // 手动只锁了上限, 分类仍是"跟随" → AUTO 可以补分类, 但 source/上限不得变
+            store.setAppLimit(5, null, 8, source = AppLimitEntity.SOURCE_MANUAL)
+            store.setAppLimit(5, AppCategory.DOWNLOAD, -1, source = AppLimitEntity.SOURCE_AUTO)
+            val row = dao.limits.getValue(5)
+            assertEquals(AppLimitEntity.SOURCE_MANUAL, row.source)
+            assertEquals("分类为空 (= 跟随) 时自动优化可以补上", AppCategory.DOWNLOAD.name, row.category)
+            assertEquals(8, row.maxConns)
         }
 
     @Test

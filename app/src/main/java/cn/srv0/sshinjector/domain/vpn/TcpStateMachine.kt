@@ -2458,7 +2458,7 @@ class TcpStateMachine(
         return dnsInterceptor?.lookupDomain(ip) ?: "$ip:${conn.dstPort}"
     }
 
-    private fun closeTcpConnection(
+    internal fun closeTcpConnection(
         key: Long,
         conn: TcpConnection,
         notifyBrowser: Boolean = true,

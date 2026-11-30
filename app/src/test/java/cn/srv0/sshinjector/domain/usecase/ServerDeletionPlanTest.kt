@@ -23,6 +23,15 @@ class ServerDeletionPlanTest {
     }
 
     @Test
+    fun `clearing lastServerId keys off lastServerId, not on whether the row was active`() {
+        // 被删的是 lastServerId 但**不是**默认服务器: 开机自启仍必须清掉, 否则会去连不存在的 id
+        // (把判据写成 `wasActive && lastServerId == deletedId` 就会漏掉这一支)
+        val plan = serverDeletionPlan(wasActive = false, remainingIds = listOf(1, 2), lastServerId = 7, deletedId = 7)
+        assertTrue("按 lastServerId 清, 不按 active", plan.clearLastServerId)
+        assertNull("非默认服务器被删不需要提升", plan.nextActiveId)
+    }
+
+    @Test
     fun `deleting the last remaining server clears lastServerId and has no successor`() {
         val plan = serverDeletionPlan(wasActive = true, remainingIds = emptyList(), lastServerId = 7, deletedId = 7)
         assertNull(plan.nextActiveId)

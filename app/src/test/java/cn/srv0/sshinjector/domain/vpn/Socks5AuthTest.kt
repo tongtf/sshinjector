@@ -150,12 +150,21 @@ class Socks5AuthTest {
             out.write("hello".toByteArray())
             out.flush()
             assertEquals("first write must relay", "hello", awaitTunnelBytes(5, firstOnly = true))
+            // 不用 sleep 赌"第一次 handleRead 已结束": 用观测计数器确认第一段确实在 Relaying 期
+            // 被读到。下面再断言第二段落在**新的一次 read** 上, 合并成一次就会先失败而不是静默通过。
+            awaitTrue("第一段必须真的被 Relaying 期读到 (relayingReads 未增长)") {
+                server.relayTrafficStats.relayingReads.get() >= 1
+            }
+            val readsAfterFirst = server.relayTrafficStats.relayingReads.get()
 
-            // 确保第一次 handleRead (含尾部重置) 已完全结束, 再投递第二段
-            Thread.sleep(100)
             out.write("world".toByteArray())
             out.flush()
             assertEquals("no stale-buffer flood", "helloworld", awaitTunnelBytes(10, firstOnly = false))
+            awaitTrue(
+                "第二段必须落在一次新的读上 (与第一段合并 = 没有覆盖到第二次写路径)",
+            ) {
+                server.relayTrafficStats.relayingReads.get() >= readsAfterFirst + 1
+            }
         }
     }
 
@@ -246,6 +255,20 @@ class Socks5AuthTest {
         }
         fail("tunnel received only ${fakeTunnel.received().size} bytes, expected >= $n")
         return ""
+    }
+
+    /** 有界条件轮询 (缓存计数器/隧道字节这类跨线程观测的同步点); 超时 fail。 */
+    private fun awaitTrue(
+        message: String,
+        timeoutMs: Long = SOCKET_TIMEOUT_MS.toLong(),
+        cond: () -> Boolean,
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (cond()) return
+            Thread.sleep(20)
+        }
+        fail(message)
     }
 
     companion object {

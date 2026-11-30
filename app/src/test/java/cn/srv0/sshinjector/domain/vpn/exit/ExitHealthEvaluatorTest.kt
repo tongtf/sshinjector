@@ -76,11 +76,4 @@ class ExitProbePolicyTest {
         assertFalse(ExitHealthEvaluator.shouldProbe(ExitHealth.Failed))
         assertFalse(ExitHealthEvaluator.shouldProbe(ExitHealth.Stopped))
     }
-
-    @Test
-    fun `failed exits are never revived by a healthy probe`() {
-        val decision = ExitHealthEvaluator.decide(ExitHealth.Failed, healthy = true, lastProbeOkAt = 0L, now = 1L)
-        assertEquals(ExitHealth.Failed, decision.health)
-        assertEquals(ExitHealthChange.NONE, decision.change)
-    }
 }

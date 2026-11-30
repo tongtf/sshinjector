@@ -14,6 +14,8 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * ④ 按应用归属的反查器纪律 (不需要真机也不需要真 VPN):
@@ -92,11 +94,41 @@ class AppUidResolverTest {
     fun `a request always completes even without platform capability`() =
         runBlocking {
             val resolver = ConnectivityAppUidResolver(mock())
+            val done = CountDownLatch(1)
+            var received: Int? = null
 
-            val uid = resolver.request(src, 41000, dst, 443).await(1_000)
+            val handle = resolver.request(src, 41000, dst, 443)
+            handle.onComplete {
+                received = it
+                done.countDown()
+            }
 
-            assertEquals("句柄必须完成 (未命中给 NO_UID), 否则 await 的有界性不成立", AppUidResolver.NO_UID, uid)
+            assertTrue(
+                "句柄必须完成 (无能力也给 NO_UID), 否则统计侧永远等不到回调",
+                done.await(2, TimeUnit.SECONDS),
+            )
+            assertEquals("未命中必须是 NO_UID", AppUidResolver.NO_UID, received)
+            assertEquals("await 与 onComplete 必须给同一个值", AppUidResolver.NO_UID, handle.await(1_000))
         }
+
+    @Test
+    fun `onComplete receives the resolved uid when the platform answers`() {
+        val cm = mock<ConnectivityManager>()
+        whenever(cm.getConnectionOwnerUid(anyInt(), any(), any())).thenReturn(10123)
+        val resolver = ConnectivityAppUidResolver(contextWith(cm))
+        val done = CountDownLatch(1)
+        var received: Int? = null
+
+        resolver.request(src, 41000, dst, 443).onComplete {
+            received = it
+            done.countDown()
+        }
+
+        assertTrue("平台可用时必须真的回调 (统计侧靠 onComplete 拿结果)", done.await(2, TimeUnit.SECONDS))
+        assertEquals(10123, received)
+        // 命中计数在 complete 之前累加, 所以回调已触发 = 诊断已落账
+        assertTrue("命中必须计数: ${resolver.diagnostics()}", resolver.diagnostics().contains("命中 1/1 查询"))
+    }
 
     @Test
     fun `await returns the resolved uid once completed`() =

@@ -90,6 +90,11 @@ class RoutingTableTest {
             "IPv4 规则不得命中 IPv6 目标 (跨族)",
             t.select(target(ip = InetAddress.getByName("2001:db9::1"))),
         )
+        // 首字节 cb 00 71 07 == 203.0.113.7: 只按字节前缀比、不查地址族时这条会被 IPv4 规则误命中
+        assertNull(
+            "IPv6 目标的首 4 字节等于 203.0.113.7 时也不得命中 IPv4 规则",
+            t.select(target(ip = InetAddress.getByName("cb00:7107::"))),
+        )
     }
 
     @Test

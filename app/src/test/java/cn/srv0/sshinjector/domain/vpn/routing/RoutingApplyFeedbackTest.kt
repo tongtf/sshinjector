@@ -18,6 +18,14 @@ class RoutingApplyFeedbackTest {
     }
 
     @Test
+    fun `unchanged text with multi-exit disabled is still unchanged and not undoable`() {
+        // 多出口默认关闭 + 文本没变: 既没写盘, 也不能弹"已保存 (可撤销)"
+        val fb = RoutingApplyDecision.from(changed = false, enabled = false)
+        assertEquals(RoutingApplyOutcome.UNCHANGED, fb.outcome)
+        assertFalse(fb.canUndo)
+    }
+
+    @Test
     fun `changed with multi-exit enabled is applied and undoable`() {
         val fb = RoutingApplyDecision.from(changed = true, enabled = true)
         assertEquals(RoutingApplyOutcome.APPLIED, fb.outcome)

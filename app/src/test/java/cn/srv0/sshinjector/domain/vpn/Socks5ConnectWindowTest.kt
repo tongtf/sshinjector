@@ -71,15 +71,34 @@ class Socks5ConnectWindowTest {
             output.write(PAYLOAD)
             output.flush()
 
-            // 只给 eventLoop 一个消费窗口 —— 老实现正是在这里把字节读进 buffer 后再也不会处理。
-            // (修好之后这条 sleep 无意义: 字节留在内核缓冲, 由放开 OP_READ 后的事件读走。)
-            Thread.sleep(CONNECTING_DWELL_MS)
+            // 确定性同步点 (不是 sleep): 另开一条探针连接走完方法协商。事件循环是单线程的,
+            // 它必须在 PAYLOAD 已躺在内核缓冲之后至少完整转一轮 select —— 于是"Connecting 期
+            // 有没有读到这批上行"变成可断言事实, 而不是靠 300ms 赌 runner 快慢。
+            Socket("127.0.0.1", port).use { probe ->
+                probe.soTimeout = 5_000
+                probe.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x02))
+                probe.getOutputStream().flush()
+                assertEquals(
+                    "探针连接必须被事件循环处理完 (证明它确实转了一轮)",
+                    0x02,
+                    readExact(probe.getInputStream(), 2)[1].toInt(),
+                )
+            }
+            assertEquals(
+                "Connecting 期不得把上行读进连接 buffer (读到 = 老 bug: 状态翻 Relaying 后不会再有读事件)",
+                0L,
+                server.relayTrafficStats.connectingBytesRead.get(),
+            )
 
             tunnel.releaseConnect()
 
             assertEquals(0x00, readExact(input, SOCKS_REPLY_SIZE)[1].toInt())
             assertTrue("上行应在通道就绪后被转发", tunnel.received.await(10, TimeUnit.SECONDS))
             assertArrayEquals(PAYLOAD, tunnel.written())
+            assertTrue(
+                "上行必须在 Relaying 期被真正读到 (从内核接收缓冲转发的唯一证据)",
+                awaitUntil { server.relayTrafficStats.relayingReads.get() >= 1 },
+            )
         }
     }
 
@@ -117,12 +136,23 @@ class Socks5ConnectWindowTest {
         return buf
     }
 
+    private fun awaitUntil(
+        timeoutMs: Long = 5_000,
+        cond: () -> Boolean,
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (cond()) return true
+            Thread.sleep(20)
+        }
+        return cond()
+    }
+
     companion object {
         private const val USER = "testUser"
         private const val PASS = "testPass"
         private const val TARGET_HOST = "example.test"
         private const val SOCKS_REPLY_SIZE = 10
-        private const val CONNECTING_DWELL_MS = 300L
         private val PAYLOAD = "PING".toByteArray()
     }
 }

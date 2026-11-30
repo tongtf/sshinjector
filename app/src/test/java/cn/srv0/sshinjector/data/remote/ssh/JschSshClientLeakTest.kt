@@ -6,6 +6,7 @@ import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.Session
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -46,8 +47,17 @@ class JschSshClientLeakTest {
             val client = newClient()
             val session1: Session = mock()
             val session2: Session = mock()
-            client.seedPooledSessionForTest(PooledSession(session = session1, scope = newScope(), healthy = false))
-            client.seedPooledSessionForTest(PooledSession(session = session2, scope = newScope(), healthy = false))
+            // 每条会话自带一个 scope + keepAlive 协程: 释放必须把两个都停掉
+            val scope1 = newScope()
+            val scope2 = newScope()
+            val keepAlive1 = Job()
+            val keepAlive2 = Job()
+            client.seedPooledSessionForTest(
+                PooledSession(session = session1, scope = scope1, keepAliveJob = keepAlive1, healthy = false),
+            )
+            client.seedPooledSessionForTest(
+                PooledSession(session = session2, scope = scope2, keepAliveJob = keepAlive2, healthy = false),
+            )
 
             // 复现泄漏场景: 池失败把 flag 置 false, 但池本身没被排空。
             client.checkPoolHealth()
@@ -58,6 +68,12 @@ class JschSshClientLeakTest {
             verify(session1).disconnect()
             verify(session2).disconnect()
             assertEquals("池必须被排空", 0, client.poolSizeForTest())
+
+            // `releasePooledSession` 少调任何一步都会留下常驻协程 (scope 曾就是漏掉的那个)
+            assertFalse("会话 scope 必须被取消", scope1.coroutineContext[Job]!!.isActive)
+            assertFalse("会话 scope 必须被取消", scope2.coroutineContext[Job]!!.isActive)
+            assertTrue("keepAlive 协程必须被取消", keepAlive1.isCancelled)
+            assertTrue("keepAlive 协程必须被取消", keepAlive2.isCancelled)
         }
 
     @Test

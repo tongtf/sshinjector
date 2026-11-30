@@ -41,9 +41,13 @@ class SetupScriptConsistencyTest {
     @Test
     fun `script uses fixed account name sshproxy`() {
         val script = readScript()
-        assertTrue("must hardcode ACCT=sshproxy", script.contains("ACCT=sshproxy"))
-        // ACCT 不应从任何外部输入（argv/env）读取
-        assertTrue("ACCT must not be parameterized", !script.contains("ACCT=\$1") && !script.contains("ACCT=\""))
+        // 严格形态: 只能有一条 ACCT 赋值, 且必须是纯常量 `ACCT=sshproxy`
+        // (带上 $ 或 {} 就意味着它可能被 env/argv 改写, 账号名也随之可注入)
+        val assignments = script.lines().map { it.trim() }.filter { it.startsWith("ACCT=") }
+        assertEquals("must declare ACCT exactly once, got $assignments", 1, assignments.size)
+        val assignment = assignments.single()
+        assertEquals("ACCT must be the plain constant ACCT=sshproxy", "ACCT=sshproxy", assignment)
+        assertFalse("ACCT must not be parameterized", assignment.contains("\$") || assignment.contains("{"))
     }
 
     @Test

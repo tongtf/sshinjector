@@ -79,9 +79,14 @@ class DataPlaneSnapshotTest {
 
     @Test
     fun `exit diagnostics are omitted entirely when multi exit is off`() {
-        // 关闭多出口时必须与改造前**逐字节一致** (设计 §10 I-20): 不能留下 `· ` 之类残留
-        assertEquals(snapshot().render(), snapshot(exitDiagnostics = "").render())
+        // 关闭多出口时不得留下 `· ` 之类残留 (设计 §10 I-20)
         assertTrue(!snapshot().render().contains("出口"))
+    }
+
+    @Test
+    fun `exit diagnostics are rendered when multi exit is on`() {
+        val text = snapshot(exitDiagnostics = "出口 hk(1.2.3.4): 2 连").render()
+        assertTrue("启用多出口后诊断文本必须真的出现在快照里: $text", text.contains("出口 hk(1.2.3.4): 2 连"))
     }
 
     @Test

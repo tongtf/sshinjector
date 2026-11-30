@@ -36,6 +36,12 @@ class TcpCloseBannerTest {
 
         sendSyn(sm)
         assertTrue("refused connect must emit RST within 5s", awaitUntil { tunPackets.any(::isRst) })
+        // RST 先写 TUN、条目后从 map 删除 —— 不能把"看到关闭包"当作"条目已移除"。
+        // 用 diagnostics 的连接数归零做可观测信号, 再发第二个 SYN (否则可能命中仍在的条目 → 假红)。
+        assertTrue(
+            "connection entry must be removed after the close packet: ${sm.diagnostics()}",
+            awaitUntil { connectionCount(sm) == 0 },
+        )
 
         tunPackets.clear()
         // 同五元组再来一个 SYN: 若条目未移除会走 existing 分支不再建连 → 不会有第二个 RST
@@ -341,7 +347,18 @@ class TcpCloseBannerTest {
 
     private fun isRst(p: ByteArray) = p.size >= 34 && (p[33].toInt() and 0x04) != 0
 
-    private fun isFinAck(p: ByteArray) = p.size >= 34 && (p[33].toInt() and 0x01) != 0
+    /**
+     * 正常收尾必须是 **FIN + ACK**: 只查 FIN 位会让"FIN-only 却没确认客户端 FIN"也过 ——
+     * 客户端会停在 FIN_WAIT_1 无限重传 FIN (每帧落进孤儿桶)。
+     */
+    private fun isFinAck(p: ByteArray) = p.size >= 34 && (p[33].toInt() and 0x11) == 0x11
+
+    /** 从 `数据面诊断` 里取当前连接数 (`TCP 连接 N · …`); 文案解析失败直接 fail。 */
+    private fun connectionCount(sm: TcpStateMachine): Int {
+        val text = sm.diagnostics()
+        val match = Regex("TCP 连接 (\\d+)").find(text)
+        return requireNotNull(match) { "unparsable diagnostics: $text" }.groupValues[1].toInt()
+    }
 
     private fun isSynAck(p: ByteArray) = p.size >= 34 && (p[33].toInt() and 0xFF) == 0x12
 

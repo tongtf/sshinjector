@@ -83,10 +83,7 @@ class SecurityTest {
     fun `script never writes password or key to shell args`() {
         assertTrue(script.isNotEmpty())
         // 公钥经 stdin 写入临时文件，由固定参数读取，不参与命令拼接
-        assertTrue(
-            "must read pubkey from file arg",
-            script.contains("PUBKEY_FILE=$1") || script.contains("PUBKEY_FILE"),
-        )
+        assertTrue("must read pubkey from file arg", script.contains("PUBKEY_FILE=\$1"))
         // 不出现 eval / `...` / $() 等动态执行用户输入的结构
         assertFalse("no eval", script.contains("eval "))
     }
@@ -95,8 +92,8 @@ class SecurityTest {
     fun `script is idempotent for account creation`() {
         // 账号创建被 id 检查包裹
         assertTrue("must guard account creation with id check", script.contains("if ! id \"\${ACCT}\""))
-        // authorized_keys 幂等追加（grep 判重）
-        assertTrue("must grep -qF before append", script.contains("grep -qFf") || script.contains("grep -qF"))
+        // authorized_keys 幂等追加（grep -qFf 按文件判重; 退化成 grep -qF 会把密钥文件路径当模式匹配）
+        assertTrue("must grep -qFf before append", script.contains("grep -qFf"))
         // Match 块幂等（grep 判重）
         assertTrue("must check Match block before append", script.contains("grep -q \"Match User ${'$'}{ACCT}\""))
     }
@@ -104,6 +101,7 @@ class SecurityTest {
     @Test
     fun `script restores sshd config backup on test failure`() {
         // sshd -t 失败分支必须有恢复备份
+        assertTrue("脚本必须包含 if ! sshd -t 门", script.contains("if ! sshd -t"))
         val testSection = script.substringAfter("if ! sshd -t")
         assertTrue("must restore backup on sshd -t failure", testSection.contains("SSHD_CONFIG_BAK"))
         assertTrue("must exit nonzero on failure", testSection.contains("exit 1"))

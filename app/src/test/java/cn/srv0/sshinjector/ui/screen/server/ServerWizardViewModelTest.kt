@@ -22,6 +22,7 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
@@ -173,6 +174,17 @@ class ServerWizardViewModelTest {
             val captor = argumentCaptor<cn.srv0.sshinjector.domain.model.ServerConfig>()
             verify(serverRepository).saveServerEdit(eq(-1L), captor.capture(), eq(false))
             assertEquals("sshproxy", captor.firstValue.username)
+
+            // 保存的 keyAlias 必须就是 generateKeyPair 实际创建的别名 —— 硬编码成别的值
+            // 会让服务器指向一个不存在的密钥, 连接时才炸 (且错误信息完全无关)
+            val aliasCaptor = argumentCaptor<String>()
+            verify(keyManager).generateKeyPair(aliasCaptor.capture(), eq(0), eq(false))
+            assertEquals(
+                "saved keyAlias must match the generated key",
+                aliasCaptor.firstValue,
+                captor.firstValue.keyAlias,
+            )
+            assertTrue(captor.firstValue.keyAlias.isNotBlank())
         }
 
     @Test
@@ -201,6 +213,10 @@ class ServerWizardViewModelTest {
 
             assertEquals(WizardStep.RESULT, viewModel.currentStep.value)
             assertTrue(viewModel.result.value is WizardResult.Tampered)
+
+            // 篡改 = 脚本完整性校验失败: 绝不能落库, 且向导生成的密钥必须被删掉
+            verify(serverRepository, never()).saveServerEdit(any(), any(), any())
+            verify(keyManager).deleteKey(any())
         }
 
     @Test

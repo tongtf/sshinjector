@@ -8,7 +8,9 @@ import org.junit.Test
 /**
  * 白名单过滤/全选语义 (T-13 / T-19)。
  *
- * 两个都是纯函数 —— 过滤集决定了「全选」对哪些包生效, 一旦语义错了就是
+ * 覆盖: 搜索 (大小写不敏感, 按应用 name) / 系统应用滤器不被 hideSystemApps 吞掉 /
+ * 搜索与滤器叠加 / 已选滤器的交集 / 「全选」由当前过滤集派生。
+ * 两个被测函数都是纯函数 —— 过滤集决定了「全选」对哪些包生效, 一旦语义错了就是
  * 「点全选没反应」或「系统应用永远勾不上」。
  */
 class WhitelistFilterTest {
@@ -43,6 +45,68 @@ class WhitelistFilterTest {
                 enabledPackages = emptySet(),
             )
         assertEquals(listOf(userApp, otherUserApp), filtered)
+    }
+
+    @Test
+    fun `all filter shows system apps when hideSystemApps is off`() {
+        val filtered =
+            filterWhitelistApps(
+                allApps = all,
+                searchQuery = "",
+                hideSystemApps = false,
+                filterMode = WHITELIST_FILTER_ALL,
+                enabledPackages = emptySet(),
+            )
+        assertEquals(all, filtered)
+    }
+
+    @Test
+    fun `search matches app names case insensitively`() {
+        // `User` / `User2` 的 name 都含 "user" (小写查询), 系统应用的 "Android System" 不含
+        val filtered =
+            filterWhitelistApps(
+                allApps = all,
+                searchQuery = "user",
+                hideSystemApps = false,
+                filterMode = WHITELIST_FILTER_ALL,
+                enabledPackages = emptySet(),
+            )
+        assertEquals(listOf(userApp, otherUserApp), filtered)
+
+        val upper =
+            filterWhitelistApps(
+                allApps = all,
+                searchQuery = "USER",
+                hideSystemApps = false,
+                filterMode = WHITELIST_FILTER_ALL,
+                enabledPackages = emptySet(),
+            )
+        assertEquals("查询也必须大小写不敏感", listOf(userApp, otherUserApp), upper)
+    }
+
+    @Test
+    fun `search combines with the system filter`() {
+        // 命中: 系统滤器 + 搜索 "android"; hideSystemApps=true 不得把系统项滤掉
+        val matchedSystem =
+            filterWhitelistApps(
+                allApps = all,
+                searchQuery = "ANDROID",
+                hideSystemApps = true,
+                filterMode = WHITELIST_FILTER_SYSTEM,
+                enabledPackages = emptySet(),
+            )
+        assertEquals(listOf(systemApp), matchedSystem)
+
+        // 未命中: 系统滤器与用户查询取交集 → 空 (证明搜索不是被忽略的)
+        val noMatch =
+            filterWhitelistApps(
+                allApps = all,
+                searchQuery = "user",
+                hideSystemApps = true,
+                filterMode = WHITELIST_FILTER_SYSTEM,
+                enabledPackages = emptySet(),
+            )
+        assertEquals(emptyList<InstalledApp>(), noMatch)
     }
 
     @Test

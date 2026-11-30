@@ -46,6 +46,26 @@ private const val ZERO_RETURN_WARN_MS = 5000L
 /** 是否 DnsInterceptor 分配的假 IP 主机 — 判据单源在 [VpnNetwork.isFakeHost], 必须先映射回域名才能连接。 */
 private fun isFakeTunnelHost(host: String): Boolean = VpnNetwork.isFakeHost(host)
 
+/**
+ * 测试观测计数器 (只读观测, 不参与任何行为决策)。
+ *
+ * 两个数各锁一条真实不变量:
+ * - [connectingBytesRead] 必须恒为 0 —— Connecting 期间 OP_READ 已被按下, 客户端上行应留在
+ *   内核接收缓冲由 TCP 反向背压, 一旦被读进连接 buffer 就再也等不到下一次读事件 (旧 bug);
+ * - [relayingReads] 证明"每段上行各落在一次独立 read 上", 让分段写入的用例不再靠 sleep 赌时序。
+ *
+ * 不带 reset 会跨连接累计 (Socks5ProxyServer 一个实例一条会话), 用例按需清零。
+ */
+internal class RelayTrafficStats {
+    val connectingBytesRead = AtomicLong(0)
+    val relayingReads = AtomicLong(0)
+
+    fun reset() {
+        connectingBytesRead.set(0)
+        relayingReads.set(0)
+    }
+}
+
 // L4: 出向队列 64×32KB=2MB/连接。**实测过小**: 下行卡住时 SSH 写协程随之阻塞, 队列一满就
 // 只能"丢段靠客户端重传", 表现为上行重传风暴 (实测 1 分钟 16MB 上行 / 0.4MB 下行)。128 段留足突发吸收。
 private const val SSH_SEND_QUEUE_CAPACITY = 128
@@ -83,6 +103,9 @@ class Socks5ProxyServer
         private val connections = ConcurrentHashMap<Int, Socks5Connection>()
         private val connectionIdCounter = AtomicLong(0)
 
+        /** 测试观测计数器 (见 [RelayTrafficStats]): 只观测, 不改变任何行为。 */
+        internal val relayTrafficStats = RelayTrafficStats()
+
         // 会话累计 (多出口快照 §12.1): 关闭时把该连接的上/下行字节累加进来。
         // 用"关闭时累加"而不是"实时求和": 后者每次快照都要遍历连接, 而且长连接关闭后
         // 从快照里消失, 看不到"哪个出口干了多少活"。
@@ -114,6 +137,9 @@ class Socks5ProxyServer
 
         /** RFC 1929 期望凭据；由插件在 start() 前设置。null = 拒绝一切认证（fail-closed，不降级无认证）。 */
         @Volatile private var expectedAuth: Pair<String, String>? = null
+
+        /** 测试钩子: 清零观测计数器 (见 [RelayTrafficStats]); 只观测, 不影响行为。 */
+        internal fun resetRelayTrafficStats() = relayTrafficStats.reset()
 
         fun setExpectedAuth(
             user: String,
@@ -345,6 +371,7 @@ class Socks5ProxyServer
                     bufferBytes = resourceLimits?.limits?.relayBufferBytes ?: 32_768,
                     sendQueueCapacity = resourceLimits?.limits?.sshSendQueue ?: SSH_SEND_QUEUE_CAPACITY,
                     readBufferBytes = resourceLimits?.limits?.relayBufferBytes ?: 65_535,
+                    relayTrafficStats = relayTrafficStats,
                 )
 
             // 延迟查找回调: relayFromTarget 首次使用前从 pendingTunCallbacks 获取
@@ -415,6 +442,8 @@ private class Socks5Connection(
     private val bufferBytes: Int = 32_768,
     private val sendQueueCapacity: Int = SSH_SEND_QUEUE_CAPACITY,
     private val readBufferBytes: Int = 65_535,
+    /** 测试观测计数器 (见 [RelayTrafficStats]): 只读, 不参与任何决策。 */
+    private val relayTrafficStats: RelayTrafficStats = RelayTrafficStats(),
 ) {
     private val buffer = ByteBuffer.allocateDirect(bufferBytes)
 
@@ -535,6 +564,16 @@ private class Socks5Connection(
 
             // 不 clear: 上次未消费的半包留在 buffer 开头, 本次 read 追加其后
             val read = channel.read(buffer)
+            if (read > 0) {
+                // 观测 (不改行为): 哪个状态下读到了客户端上行。Connecting 期读到 = 旧 bug 的
+                // 入口 (这批字节会留在 buffer 里等一次不会到来的 OP_READ); Relaying 期次数
+                // 让"分段写入各落在一次独立 read"可断言。
+                when (state) {
+                    SocksState.Connecting -> relayTrafficStats.connectingBytesRead.addAndGet(read.toLong())
+                    SocksState.Relaying -> relayTrafficStats.relayingReads.incrementAndGet()
+                    else -> Unit
+                }
+            }
 
             if (read == -1) {
                 if (IS_DEBUG) Log.d("Socks5Proxy", "[conn=$id] handleRead: EOF (state=$state)")

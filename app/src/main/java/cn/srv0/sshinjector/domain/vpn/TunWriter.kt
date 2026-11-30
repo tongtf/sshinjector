@@ -82,6 +82,15 @@ class TunWriter(
      */
     fun depth(): Int = queue.size
 
+    /**
+     * 测试钩子: 写线程是否仍存活。
+     *
+     * `close()` 的语义是"排空 + 退出写线程", 但 `join(joinTimeoutMs)` 超时后线程可能仍在跑
+     * (卡在 TUN 写上) —— 没有这个查询, 单测只能靠"close 没抛异常"来假装验证了退出。
+     * 只读, 不影响任何行为。
+     */
+    internal fun isWriterThreadAliveForTest(): Boolean = writer.isAlive
+
     override fun write(data: ByteArray): Boolean {
         // 关闭后的写入不计数: 会话已结束, 这不是数据面故障 (计进去会污染快照/健康窗口)
         if (!accepting.get()) return false

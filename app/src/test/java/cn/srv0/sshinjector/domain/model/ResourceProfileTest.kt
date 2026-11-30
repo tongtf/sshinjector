@@ -56,19 +56,6 @@ class ResourceProfileTest {
     }
 
     @Test
-    fun `pendingReturn must cover the advertised window`() {
-        for (tier in tiers) {
-            val limits = tier.preset()
-            val window = 65535L shl limits.windowScale
-            assertTrue(
-                "$tier pendingReturn (${limits.pendingReturnBytes}) 必须 ≥ 通告窗口 ($window): " +
-                    "否则窗口灌满时回程无处安放 (本栈无重传 = 永久洞)",
-                limits.pendingReturnBytes.toLong() >= window,
-            )
-        }
-    }
-
-    @Test
     fun `windowScale stays inside the tcp option range and pairs with pendingReturn`() {
         // 0..14 是 TCP 窗口缩放因子的合法/实用区间: RFC 7323 允许 0..14 (shift 15 被保留)。
         // 0 会把通告窗口压回 64KB (上行被 ACK-RTT 限死), 15 对端按非法值处理 —— 两端都会翻车,

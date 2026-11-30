@@ -4,7 +4,7 @@ import cn.srv0.sshinjector.domain.vpn.tunnel.TargetEof
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.any
@@ -17,6 +17,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -90,7 +91,8 @@ class Socks5RelayExitTest {
             val sock = SocketChannel.open()
             sock.configureBlocking(true)
             sock.connect(InetSocketAddress("127.0.0.1", port))
-            val callbackCount = CountDownLatch(1)
+            val callbackCount = CountDownLatch(2)
+            val count = AtomicInteger(0)
             val reported = AtomicReference<TargetEof?>(null)
             try {
                 handshakeAuth(sock)
@@ -99,18 +101,26 @@ class Socks5RelayExitTest {
                     sock.socket().localPort,
                 ) { eof ->
                     reported.set(eof)
+                    count.incrementAndGet()
                     callbackCount.countDown()
                 }
                 sendConnect(sock, "1.2.3.4", 80)
-                assertTrue(
+                // 等第一条回调 (有界): 用 latch 而不是 sleep 赌时序
+                val deadline = System.currentTimeMillis() + 5_000
+                while (count.get() == 0 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+                assertEquals(
                     "会话掉线退出循环后必须上报 TargetEof (否则挂到 300s)",
-                    callbackCount.await(5, TimeUnit.SECONDS),
+                    1,
+                    count.get(),
                 )
                 assertEquals(
                     "会话已断 → SESSION_LOST (RST), 不能伪装成 LOCAL_ABORT/REMOTE_CLEAN",
                     TargetEof.SESSION_LOST,
                     reported.get(),
                 )
+                // exactly-once: 500ms 内不得再触发第二次 (remove-and-invoke 的原子性)
+                assertFalse("TargetEof 上报必须恰好一次", callbackCount.await(500, TimeUnit.MILLISECONDS))
+                assertEquals("重复上报会让同一条连接被关两次/计两次会话断开", 1, count.get())
             } finally {
                 sock.close()
             }

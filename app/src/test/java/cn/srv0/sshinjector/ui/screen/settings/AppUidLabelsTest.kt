@@ -49,4 +49,44 @@ class AppUidLabelsTest {
 
         assertEquals("已卸载应用的 uid 不能变成空白", "uid 999", AppUidLabels(context).label(999))
     }
+
+    @Test
+    fun `a failed package lookup is not cached`() {
+        val pm = mock<PackageManager>()
+        // 第一次查不到包名 (应用刚安装/正在更新), 第二次能查到
+        whenever(pm.getPackagesForUid(10087)).thenReturn(null, arrayOf("com.example.late"))
+        whenever(pm.getApplicationInfo("com.example.late", 0)).thenReturn(mock<ApplicationInfo>())
+        whenever(pm.getApplicationLabel(any())).thenReturn("迟到应用")
+        val context = mock<Context>()
+        whenever(context.packageManager).thenReturn(pm)
+
+        val labels = AppUidLabels(context)
+        assertEquals("拿不到包名时退化为机器事实", "uid 10087", labels.label(10087))
+        assertEquals(
+            "失败结果不得永久缓存: 第二次必须重新查询并解析出真名",
+            "迟到应用",
+            labels.label(10087),
+        )
+        verify(pm, times(2)).getPackagesForUid(10087)
+    }
+
+    @Test
+    fun `a label lookup failure falls back to the package name and can refresh later`() {
+        val pm = mock<PackageManager>()
+        whenever(pm.getPackagesForUid(10088)).thenReturn(arrayOf("com.example.installing"))
+        whenever(pm.getApplicationInfo("com.example.installing", 0))
+            .thenThrow(PackageManager.NameNotFoundException("com.example.installing"))
+            .thenReturn(mock<ApplicationInfo>())
+        whenever(pm.getApplicationLabel(any())).thenReturn("安装完成")
+        val context = mock<Context>()
+        whenever(context.packageManager).thenReturn(pm)
+
+        val labels = AppUidLabels(context)
+        assertEquals("解析失败退化为包名 (比 uid N 更有信息量)", "com.example.installing", labels.label(10088))
+        assertEquals(
+            "退化值不缓存: 第二次 getApplicationInfo 成功后必须刷新出应用名",
+            "安装完成",
+            labels.label(10088),
+        )
+    }
 }

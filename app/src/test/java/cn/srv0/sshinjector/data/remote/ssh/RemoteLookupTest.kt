@@ -148,9 +148,38 @@ class RemoteLookupTest {
     }
 
     @Test
-    fun `query id is a sane non-zero 16 bit value`() {
-        val ids = (1..50).map { RemoteLookup.nextQueryId() }
-        assertTrue(ids.all { it in 1..0xFFFF })
+    fun `query id normalizer never yields zero and converges on the boundaries`() {
+        // 低 16 位全 0 的输入 (0 / ±65536 的倍数) 必须收敛到 1: 0 是"事务 ID 未设置"的形态
+        assertEquals(1, RemoteLookup.normalizeQueryId(0))
+        assertEquals(1, RemoteLookup.normalizeQueryId(0x1_0000))
+        assertEquals(1, RemoteLookup.normalizeQueryId(-0x1_0000))
+        assertEquals(1, RemoteLookup.normalizeQueryId(Int.MIN_VALUE))
+        // 合法的 16 位值原样保留 (65535 本身是合法 ID, 不重映射)
+        assertEquals(1, RemoteLookup.normalizeQueryId(1))
+        assertEquals(0x1234, RemoteLookup.normalizeQueryId(0x1234))
+        assertEquals(65535, RemoteLookup.normalizeQueryId(65535))
+        assertEquals(65535, RemoteLookup.normalizeQueryId(-1)) // 低 16 位 = 0xFFFF
+        // 超界按低 16 位收敛
+        assertEquals(0x1234, RemoteLookup.normalizeQueryId(0x1_1234))
+        assertEquals(0xFFFF, RemoteLookup.normalizeQueryId(Int.MAX_VALUE)) // 0x7FFF_FFFF
+        // 全范围性质: 任何输入都落在 1..65535, 0 永不出现
+        val crafted =
+            listOf(
+                Int.MIN_VALUE,
+                -65_537,
+                -0x1_0000,
+                -2,
+                -1,
+                0,
+                1,
+                65_535,
+                65_536,
+                65_537,
+                Int.MAX_VALUE,
+            )
+        for (raw in crafted) {
+            assertTrue("raw=$raw", RemoteLookup.normalizeQueryId(raw) in 1..0xFFFF)
+        }
     }
 
     private fun response(

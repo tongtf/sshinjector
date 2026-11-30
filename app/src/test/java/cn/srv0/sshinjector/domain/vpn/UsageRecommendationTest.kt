@@ -53,9 +53,28 @@ class UsageRecommendationTest {
     }
 
     @Test
-    fun `floor is applied`() {
-        val recs = UsageRecommendation.recommend(listOf(summary(uid = 4, peak = 0)), currentCaps = emptyMap())
-        assertEquals("峰值 0 也要给到下限 4 条, 否则应用起不来", UsageRecommendation.FLOOR, recs[0].suggestedMaxConns)
+    fun `initial suggestion never drops below the floor`() {
+        // HEADROOM_INITIAL 是 private: 从结果反推余量 (取一个 FLOOR 必然不生效的高峰值)
+        val probe = UsageRecommendation.recommend(listOf(summary(uid = 100, peak = 40)), emptyMap())
+        assertEquals(1, probe.size)
+        val headroom = probe[0].suggestedMaxConns - 40
+        assertTrue("余量必须为正 (建议值必须高于观测峰值, 否则上限一碰就顶)", headroom > 0)
+
+        for (peak in 0..64) {
+            val recs = UsageRecommendation.recommend(listOf(summary(uid = 200 + peak, peak = peak)), emptyMap())
+            assertEquals("peak=$peak 必须给出初始建议", 1, recs.size)
+            assertEquals(RecommendationKind.INITIAL, recs[0].kind)
+            val suggested = recs[0].suggestedMaxConns
+            assertTrue(
+                "peak=$peak: 建议 $suggested 不得低于下限 ${UsageRecommendation.FLOOR}",
+                suggested >= UsageRecommendation.FLOOR,
+            )
+            assertEquals(
+                "peak=$peak: 建议值必须是 max(FLOOR, 峰值 + 余量)",
+                maxOf(UsageRecommendation.FLOOR, peak + headroom),
+                suggested,
+            )
+        }
     }
 
     @Test

@@ -231,6 +231,11 @@ class TunWriterTest {
 
         writer.close()
         assertEquals("close 必须排空已入队的数据再退出", "xyz", sink.bytes.toString("UTF-8"))
+        // "退出写线程"本身必须被断言: 只查字节排空无法发现写线程仍在跑 (close 的 join 超时后
+        // 线程可能活着), 而残留写线程会在下一次 attach/新实例并发写同一个流。
+        val deadline = System.currentTimeMillis() + 2000
+        while (writer.isWriterThreadAliveForTest() && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertFalse("close 后写线程必须退出", writer.isWriterThreadAliveForTest())
     }
 
     @Test

@@ -66,8 +66,16 @@ class AdBlockerTest {
     }
 
     @Test
-    fun `关闭时反向 DNS 与 arpa 不命中`() {
-        val b = blocker("ad.qq.com")
+    fun `关闭总开关时普通域名与 arpa 都放行`() {
+        val b = blocker("ad.qq.com\n168.192.in-addr.arpa", enabled = false)
+        assertFalse(b.isBlocked("ad.qq.com"))
         assertFalse(b.isBlocked("1.168.192.in-addr.arpa")) // 反向解析放行
+    }
+
+    @Test
+    fun `反向解析 arpa 即使匹配规则也放行`() {
+        // 规则里恰好有这条 arpa 记录时, 若没有 ".arpa" 跳过逻辑就会被误判成广告
+        val b = blocker("168.192.in-addr.arpa")
+        assertFalse(b.isBlocked("1.168.192.in-addr.arpa"))
     }
 }

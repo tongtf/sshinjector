@@ -14,6 +14,10 @@ import javax.inject.Singleton
  * (几十), `PackageManager` 查询每次 ~ms, 缓存后重复刷新零成本。
  *
  * 拿不到名字时退化成 `uid N` (不隐藏事实): 系统共享 uid / 已卸载应用 / 被限制查询时都会走到这里。
+ *
+ * **失败结果不进缓存**: `uid N` / 包名兜底都是"这一次没解析出来"的退化值, 缓存它们会让
+ * "应用刚安装 / PackageManager 正在更新 / 查询被临时限制"变成整个进程生命周期都显示不出来 ——
+ * 与 `AppIdentity` 的"不写负缓存"同一条纪律。
  */
 @Singleton
 class AppUidLabels
@@ -23,22 +27,21 @@ class AppUidLabels
     ) {
         private val cache = ConcurrentHashMap<Int, String>()
 
-        /** 查 uid 的可读名 (命中缓存直接返回; 绝不抛)。 */
+        /** 查 uid 的可读名 (命中缓存直接返回; 绝不抛; 失败结果不缓存)。 */
         fun label(uid: Int): String {
-            cache[uid]?.let { return it }
-            val resolved = resolve(uid)
-            cache[uid] = resolved
-            return resolved
-        }
-
-        private fun resolve(uid: Int): String {
             if (uid < 0) return ""
-            val fallback = "uid $uid"
+            cache[uid]?.let { return it }
             val pm = context.packageManager
-            val pkg = runCatching { pm.getPackagesForUid(uid)?.firstOrNull() }.getOrNull() ?: return fallback
+            val pkg =
+                runCatching { pm.getPackagesForUid(uid)?.firstOrNull() }.getOrNull()
+                    ?: return fallback(uid)
             val label =
                 runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }
                     .getOrNull()
-            return if (label.isNullOrBlank()) pkg else label
+            if (label == null || label.isBlank()) return pkg // 退化值, 不缓存: 下一次刷新仍能解析出真名
+            cache[uid] = label
+            return label
         }
+
+        private fun fallback(uid: Int): String = "uid $uid"
     }

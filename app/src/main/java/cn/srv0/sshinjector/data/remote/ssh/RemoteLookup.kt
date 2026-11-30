@@ -49,8 +49,8 @@ internal object RemoteLookup {
     /** 单条应答上限: 正常 A/AAAA 应答几百字节, 上限挡的是被灌爆内存。 */
     private const val MAX_FRAME_BYTES = 8 * 1024
 
-    /** 16 位查询 ID 上界 (不含): `nextInt(1, 本值)` 取有效非零 ID。 */
-    private const val QUERY_ID_EXCLUSIVE_BOUND = 0x1_0000
+    /** 查询 ID 的有效位宽: DNS header 的 ID 字段是 2 字节。 */
+    private const val QUERY_ID_MASK = 0xFFFF
 
     private val HOST_PATTERN =
         Regex(
@@ -67,8 +67,20 @@ internal object RemoteLookup {
         return HOST_PATTERN.matches(host)
     }
 
+    /**
+     * 把任意整数收敛成合法的 DNS 查询 ID (`1..65535`)。
+     *
+     * 拆成纯函数是为了**可确定性测试**: 随机源无法断言边界, 只能"跑 50 次看看"。
+     * 语义: 取低 16 位; 结果为 0 时收敛到 1 —— 0 是"事务 ID 未设置"的形态, 部分对端会
+     * 当成陈旧应答丢掉。**非零的 16 位值原样保留**: `65535` 本身是合法 ID, 不应被重映射。
+     */
+    internal fun normalizeQueryId(raw: Int): Int {
+        val low = raw and QUERY_ID_MASK
+        return if (low == 0) 1 else low
+    }
+
     /** 随机查询 ID (与事务匹配无关, 只是不让固定 ID 撞上"陈旧应答"这类猜疑)。 */
-    fun nextQueryId(): Int = ThreadLocalRandom.current().nextInt(1, QUERY_ID_EXCLUSIVE_BOUND)
+    fun nextQueryId(): Int = normalizeQueryId(ThreadLocalRandom.current().nextInt())
 
     /**
      * 组一条 TCP 上的 DNS 查询 (**含 2 字节长度前缀**), 直接写进通道。

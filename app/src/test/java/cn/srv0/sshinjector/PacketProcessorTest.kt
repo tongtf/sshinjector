@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector
 
+import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
 import cn.srv0.sshinjector.domain.vpn.IpPacketParser
 import cn.srv0.sshinjector.domain.vpn.PacketProcessor
 import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
@@ -58,15 +59,45 @@ class PacketProcessorTest {
     @Test
     fun `malformed dns is dropped counted and never reprocessed (F12-e)`() {
         runBlocking {
+            // 注入真实 DnsInterceptor: 未注入时只会走 interceptor==null 分支, 根本没解析负载,
+            // 用例名字里的 "malformed dns" 就名不副实 (旧版盲点)。这里喂两种畸形负载:
+            // ① 截断 header (dnsjava 解析抛异常) ② 合法 header 但 QDCOUNT=0 (无问题段)。
+            val dns = DnsInterceptor()
             val processor = PacketProcessor(mock<TunnelManager>(), SshIoDispatcher())
-            // UDP:53 + 畸形负载; DnsInterceptor 未注入 → 走 interceptor==null 的丢弃分支
-            val packet = buildIpv4UdpPacket(dstPort = 53, payload = byteArrayOf(0x01, 0x02, 0x03))
+            processor.setDnsInterceptor(dns)
 
-            val handled = processor.processIpv4Packet(ByteBuffer.wrap(packet).order(ByteOrder.BIG_ENDIAN))
-            assertFalse("unhandled packet must be dropped, not returned for TUN re-injection", handled)
-            withTimeout(3000) { processor.errors.first { it > 0 } }
+            val truncated = buildIpv4UdpPacket(dstPort = 53, payload = byteArrayOf(0x12, 0x34, 0x01))
+            assertFalse(
+                "truncated DNS header must be dropped, not returned for TUN re-injection",
+                processor.processIpv4Packet(ByteBuffer.wrap(truncated).order(ByteOrder.BIG_ENDIAN)),
+            )
+
+            val noQuestion = buildIpv4UdpPacket(dstPort = 53, payload = dnsHeader(qdCount = 0))
+            assertFalse(
+                "DNS header without questions must be dropped",
+                processor.processIpv4Packet(ByteBuffer.wrap(noQuestion).order(ByteOrder.BIG_ENDIAN)),
+            )
+
+            // 两个包都必须计入丢弃 (stats 每 100ms 发布一次, 有界等待)
+            withTimeout(3000) { processor.errors.first { it >= 2 } }
+            // 从未进入"已解析"路径: 畸形负载不能在 DnsInterceptor 里被当成有效查询
+            assertEquals("malformed payload must never reach the processed path", 0L, dns.getStats().queriesIntercepted)
         }
     }
+
+    /** 12 字节 DNS header (无附加记录); [qdCount] 决定问题段数量。 */
+    private fun dnsHeader(qdCount: Int): ByteArray =
+        ByteBuffer
+            .allocate(12)
+            .order(ByteOrder.BIG_ENDIAN)
+            .apply {
+                putShort(0x1234) // id
+                putShort(0x0100) // RD
+                putShort(qdCount.toShort())
+                putShort(0) // ANCOUNT
+                putShort(0) // NSCOUNT
+                putShort(0) // ARCOUNT
+            }.array()
 
     /** 最小 IPv4 + UDP 报文 (20B IP 头 + 8B UDP 头 + payload), 目的端口可指定。 */
     private fun buildIpv4UdpPacket(

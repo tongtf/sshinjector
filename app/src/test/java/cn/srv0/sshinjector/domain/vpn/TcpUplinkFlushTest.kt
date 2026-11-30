@@ -238,9 +238,33 @@ class TcpUplinkFlushTest {
                 val conn = newConnection()
                 conn.socksChannel = channel
                 conn.queueUpstream("OLD")
-                // 另一条路径正在排空 (建连协程的 flush): 这条连接此刻必须"什么都不写"
-                conn.uplinkFlushing = true
                 val sm = newStateMachine(tunPackets)
+
+                // 真并发: 另一条线程真的在 UplinkDrain.drain 里写, 其 write lambda 卡在 latch 上
+                // (这才是"正在排空"的实际形态, 手工置 uplinkFlushing 测不出让路逻辑会怎样失效)。
+                val draining = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val drainDone = CountDownLatch(1)
+                val drained = ByteArrayOutputStream()
+                Thread {
+                    try {
+                        UplinkDrain.drain(conn) { buf ->
+                            draining.countDown()
+                            release.await(5, TimeUnit.SECONDS)
+                            val n = buf.remaining()
+                            val copy = ByteArray(n)
+                            buf.get(copy)
+                            synchronized(drained) { drained.write(copy) }
+                            n
+                        }
+                    } finally {
+                        drainDone.countDown()
+                    }
+                }.apply {
+                    isDaemon = true
+                    start()
+                }
+                assertTrue("drain 线程必须进入 write", draining.await(5, TimeUnit.SECONDS))
 
                 val written = sm.forwardToSocks(conn, ByteBuffer.wrap("NEW".toByteArray()), 0, 3, payloadSeq = 1001L)
 
@@ -248,6 +272,22 @@ class TcpUplinkFlushTest {
                 assertEquals("不推进 forwardedBytes (客户端会重传这一段)", 0L, conn.forwardedBytes)
                 assertTrue("不得 ACK: ACK 会让客户端误以为这段已送达", tunPackets.isEmpty())
                 assertEquals("对端不该收到任何字节", 0, readAvailable(peerResult.get()))
+
+                release.countDown()
+                assertTrue("drain 必须结束", drainDone.await(5, TimeUnit.SECONDS))
+                assertEquals("OLD", synchronized(drained) { drained.toString("US-ASCII") })
+                assertEquals("排空写出的旧数据要记账", 3L, conn.forwardedBytes)
+
+                // 队列已空 → 新数据才允许直写, 且不会越过已写完的旧数据
+                val fresh = sm.forwardToSocks(conn, ByteBuffer.wrap("NEW".toByteArray()), 0, 3, payloadSeq = 1004L)
+                assertEquals(3, fresh)
+                assertEquals(
+                    "旧数据在前、新数据在后",
+                    "NEW",
+                    String(readExactly(peerResult.get(), 3, SOCKET_TIMEOUT_MS), Charsets.US_ASCII),
+                )
+                conn.forwardedBytes += fresh
+                assertEquals(6L, conn.forwardedBytes)
             } finally {
                 runCatching { channel.close() }
             }

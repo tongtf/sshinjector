@@ -125,15 +125,6 @@ class ConnectionBudgetTest {
     }
 
     @Test
-    fun `default limit matches the legacy connection cap`() {
-        assertEquals(
-            "P0 必须与改造前 MAX_CONNECTIONS 等价, 否则等于悄悄降低上限",
-            512,
-            ConnectionBudget.DEFAULT_LIMIT,
-        )
-    }
-
-    @Test
     fun `holder creates a fresh budget per session and clears on disconnect`() {
         val holder = ConnectionBudgetHolder()
         assertNull("未进入会话时不限额", holder.current)

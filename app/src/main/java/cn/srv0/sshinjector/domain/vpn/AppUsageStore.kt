@@ -228,6 +228,11 @@ class AppUsageStore
             val mergedCategory =
                 when {
                     clearCategory -> null
+                    // 自动优化不得覆盖手动行的显式分类 (与 source 同理: 自动只补空缺, 不改用户
+                    // 明确选过的值)。旧实现由 AUTO 直接改 category, 用户锁定的分类每轮都被改写。
+                    existing?.source == AppLimitEntity.SOURCE_MANUAL &&
+                        source == AppLimitEntity.SOURCE_AUTO &&
+                        existing.category != null -> existing.category
                     category != null -> category.name
                     else -> existing?.category
                 }

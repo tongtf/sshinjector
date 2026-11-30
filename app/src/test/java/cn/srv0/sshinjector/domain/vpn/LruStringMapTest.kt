@@ -22,11 +22,10 @@ class LruStringMapTest {
     @Test
     fun `trim evicts least recently accessed first`() {
         val map = LruStringMap(10)
+        // 生产实现已改用单调的 nanoTime (纳秒分辨率): 紧邻的调用必然递增, 不再需要 sleep 拉开
         repeat(12) { i ->
             map.put("k$i", "v$i")
-            Thread.sleep(2) // lastAccessMs 毫秒粒度, 保证新旧有序
         }
-        Thread.sleep(2)
         map.get("k0") // 刷新 k0 → 变为最新
 
         map.trim()

@@ -35,6 +35,14 @@ object UsageRecommendation {
     const val MIN_DAYS: Int = 3
     const val MIN_CONNS: Int = 20
     const val MIN_BYTES: Long = 10L * 1024 * 1024
+
+    /**
+     * 单应用上限的绝对下限。
+     *
+     * 注意: 当前 [HEADROOM_INITIAL] 也是 4, 所以本项**在任何峰值下都不会单独生效**
+     * (`peak + 4 >= 4` 恒成立) —— 它是安全网, 不是一条能独立触发的分支。只有把
+     * [HEADROOM_INITIAL] 调到 4 以下时它才真正兜底 (单测只能钉住"不低于 FLOOR"这一性质)。
+     */
     const val FLOOR: Int = 4
 
     /** 无上限时按峰值留的余量; 已有上限时留的余量 (上调判断用)。 */

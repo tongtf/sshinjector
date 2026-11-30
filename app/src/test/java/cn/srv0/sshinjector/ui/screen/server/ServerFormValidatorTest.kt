@@ -13,6 +13,23 @@ class ServerFormValidatorTest {
         assertNull(ServerFormValidator.hostError("10.0.0.255"))
         assertNull(ServerFormValidator.hostError("2400:cb00::2048"))
         assertNull(ServerFormValidator.hostError("::1"))
+        assertNull(ServerFormValidator.hostError("1:2:3:4:5:6:7:8"))
+    }
+
+    @Test
+    fun `host rejects malformed ipv6 literals`() {
+        // 宽松正则 (只查字符集 / 冒号) 会放过下面每一条 —— 必须走 InetAddress 严格解析
+        val malformed =
+            listOf(
+                ":::", // 连续三个冒号
+                "1:2:3:4:5:6:7:8:9", // 9 组, 超过 8 组
+                "2400:cb00:::1", // "::" 夹在中间
+                "2001:db8::1::2", // 两个 "::"
+                "2001:db8::12345", // 组内 5 位 hex, 超 16 位
+            )
+        for (host in malformed) {
+            assertEquals(host, ServerFormError.HOST_INVALID, ServerFormValidator.hostError(host))
+        }
     }
 
     @Test

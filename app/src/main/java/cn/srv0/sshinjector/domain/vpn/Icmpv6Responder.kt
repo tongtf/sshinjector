@@ -57,7 +57,10 @@ class Icmpv6Responder(
         // NS: Type(1) Code(1) Checksum(2) Reserved(4) TargetAddr(16) Options...
         if (payloadLength < 24) return false
 
-        buffer.position(payloadStart + 4) // Skip type, code, checksum, reserved
+        // ICMPv6 NS: Type(1) Code(1) Checksum(2) Reserved(4) TargetAddr(16)。
+        // target 从 +8 开始 —— 只跳 +4 会把 reserved 当成 target 首字节 (恒 0), 于是
+        // 所有 NS 都被判成"非 fd00::/8"直接丢弃 (IPv6 假 IP 的邻居发现永远失败)。
+        buffer.position(payloadStart + 8)
         val targetAddr = ByteArray(16)
         buffer.get(targetAddr)
 
@@ -120,8 +123,10 @@ class Icmpv6Responder(
         packet.put(0.toByte()) // Code: 0
         packet.putShort(0) // Checksum (计算后填入)
         packet.put(0xC0.toByte()) // Flags: R=0, S=1, O=1
-        packet.put(0.toByte()) // Reserved
-        packet.putInt(0) // Reserved
+        // Reserved 是 **3 字节** (flags 1 + reserved 3 = 4): 旧实现写成 1 + int(4) = 5,
+        // 比 RFC 4861 多 2 字节 → 72B 的包写出 74B, 直接 BufferOverflow (NA 从未真正发出过)。
+        packet.put(0.toByte())
+        packet.putShort(0)
         packet.put(targetAddr) // Target Address
 
         // Target Link-layer Address Option (使用稳定本地管理 MAC)

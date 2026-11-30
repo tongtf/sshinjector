@@ -147,7 +147,7 @@ class TcpWindowGateTest {
         }
     }
 
-    @Test
+    @Test(timeout = 5000)
     fun `malformed SYN options terminate parsing without hanging packetLoop (D2)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
@@ -288,7 +288,7 @@ class TcpWindowGateTest {
      * `position(payloadStart + dataOffset)` / 选项解析越界抛异常 —— 本函数跑在 packetLoop
      * 单线程上, 一次异常 = 整条数据面停摆。正常内核不会造这种包, 但加固成本近似为零。
      */
-    @Test
+    @Test(timeout = 5000)
     fun `malformed TCP dataOffset is dropped before option parsing (F5)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
@@ -453,36 +453,48 @@ class TcpWindowGateTest {
             ((p[at + 2].toInt() and 0xFF) shl 8) or
             (p[at + 3].toInt() and 0xFF)
 
+    /**
+     * `pendingReturn` 的 FIFO 语义: SYN-ACK 之前所有回程都只能进缓存, 放行握手后必须
+     * **先 A 后 B** 写出, 不能被后到的数据抢在前面。
+     *
+     * 旧写法只注入一个 payload, "顺序断言"恒真 (任意顺序都只有一个块)。
+     * 现在注入两个不同字节块并在 SYN-ACK 前入队 —— 覆盖的正是"缓存 flush 与直写并发"这条路径。
+     */
     @Test
     fun `return payload arriving during flush is queued instead of overtaking older data`() {
         val server = FakeSocksServer()
+        // 压住 CONNECT 应答 → 握手不完成 (synAckWritten=false), 回程只能走 pendingReturn
+        server.stallConnectReply = true
         val plugin = FakeSocksPlugin(server.port)
         val tunPackets = CopyOnWriteArrayList<ByteArray>()
         val sm = newStateMachine(plugin, tunPackets)
         try {
             sendSyn(sm, clientIp, serverIp)
-            assertTrue(awaitUntil { tunPackets.any(::isSynAck) })
-            assertTrue(plugin.tunCallback != null)
-            assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
-            val isn = readIsn(tunPackets.first(::isSynAck), ipHeader = 20)
+            assertTrue("tun 回调必须在通道就绪前注册 (回程缓存入口)", awaitUntil { plugin.tunCallback != null })
 
-            // 零窗口 → 之后的回程必须排队 (等 flush), 而不是各自直写
-            sendAckWindow(sm, clientIp, serverIp, ack = isn + 1, window = 0)
-            val older = ByteArray(400) { 1 }
-            val (_, done) = injectAsync(plugin, older)
-            assertFalse("gated sender must not finish at zero window", done.await(400, TimeUnit.MILLISECONDS))
-
-            // 窗口放开: older 被送出
-            sendAckWindow(sm, clientIp, serverIp, ack = isn + 1, window = 5000)
-            assertTrue("queued payload must flush after window update", done.await(5, TimeUnit.SECONDS))
-
-            // 顺序断言: TUN 上 payload 的字节序列必须单调对应注入顺序,
-            // 不能出现"后到的数据先于先到的" (旧实现在锁外读 isNotEmpty 会乱序)
-            val seq: List<Byte> = tunPackets.flatMap { p -> payloadBytes(p, ipHeader = 20).toList() }
-            assertEquals("no payload may be lost or duplicated", older.size, seq.size)
+            val older = ByteArray(400) { 0xAA.toByte() }
+            val newer = ByteArray(400) { 0xBB.toByte() }
+            plugin.tunCallback!!.invoke(older, 0, older.size)
+            plugin.tunCallback!!.invoke(newer, 0, newer.size)
             assertTrue(
-                "return stream must stay in order",
-                seq.all { it == 1.toByte() },
+                "SYN-ACK 之前一个字节都不得写出 (只能排队)",
+                tunPackets.none(::hasTcpPayload),
+            )
+
+            // 放行 CONNECT 应答: 通道就绪 → SYN-ACK → 缓存的回程按 FIFO flush
+            server.releaseConnectReply()
+            assertTrue("握手完成后必须补发 SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
+            assertTrue(
+                "缓存的两块数据都必须送达 TUN",
+                awaitUntil { tcpPayloadSum(tunPackets, ipHeader = 20) >= older.size + newer.size },
+            )
+
+            val seq: List<Byte> = tunPackets.flatMap { p -> payloadBytes(p, ipHeader = 20).toList() }
+            assertEquals("no payload may be lost or duplicated", older.size + newer.size, seq.size)
+            assertTrue(
+                "先入队的 A(0xAA) 必须先于后入队的 B(0xBB) 写出 (实际 ${seq.size}B)",
+                seq.subList(0, older.size).all { it == 0xAA.toByte() } &&
+                    seq.subList(older.size, seq.size).all { it == 0xBB.toByte() },
             )
         } finally {
             server.close()
@@ -933,8 +945,18 @@ class TcpWindowGateTest {
         /**
          * 吞掉 CONNECT 应答 (不回 success): 让被测连接永远停在握手未就绪态。
          * 回程缓存溢出用例靠它保证数据必然走缓存路径 (synAckSeq < 0), 不依赖时序运气。
+         *
+         * 用例可用 [releaseConnectReply] 放行 (语义仍是"放行前不回 success"): 排队顺序用例要先
+         * 在 SYN-ACK 之前把回程数据灌进 pendingReturn, 再放行握手完成 flush。
          */
         @Volatile var stallConnectReply: Boolean = false
+
+        /** 让被 [stallConnectReply] 拦住的 CONNECT 应答继续 (幂等; close 也会放行以退出处理线程)。 */
+        private val connectReplyGate = CountDownLatch(1)
+
+        fun releaseConnectReply() {
+            connectReplyGate.countDown()
+        }
 
         /** 服务端实际收到的上游字节数 (SOCKS 解封装之后)。 */
         fun received(): Long = receivedBytes.get()
@@ -1003,11 +1025,10 @@ class TcpWindowGateTest {
                 }
                 connectLatch.countDown()
                 if (stallConnectReply) {
-                    // 保持连接但不回应: 被测侧停在握手未就绪 (synAckSeq < 0), 直到对端关闭
-                    while (inp.read() >= 0) {
-                        // drain: 不回 CONNECT 应答
-                    }
-                    return
+                    // 保持连接但先不回应 (被测侧停在握手未就绪); 测试放行后照常走下面的
+                    // success 应答 + 上行消费逻辑。有界等待: 用例不 release 时处理线程
+                    // 最多占用 10s 后自行退出, 不会把 JVM 挂死。
+                    connectReplyGate.await(10, TimeUnit.SECONDS)
                 }
                 out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                 out.flush()
@@ -1032,6 +1053,8 @@ class TcpWindowGateTest {
                 serverSocket.close()
             } catch (_: Exception) {
             }
+            // 放行被 stall 的 CONNECT 应答 (处理线程随后写失败/自然退出, 不留 10s 残留线程)
+            connectReplyGate.countDown()
         }
     }
 

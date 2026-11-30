@@ -17,8 +17,9 @@ import java.util.concurrent.TimeUnit
  * - [acquireLockBounded]: `withTimeoutOrNull { lock() }` 曾能在"已获得锁但超时边界触发"时
  *   返回 null → 锁被永久占住, 之后所有 connect/disconnect/rebuild 死锁。这里的核心断言是
  *   **返回 false 时一定没有泄漏的持有者**。
- * - [shouldCleanupFailureSession]: Failed 观察者的跳过条件必须与实际 disconnect 在同一临界区,
- *   否则重连重建出的新会话会被观察者拆掉 (TOCTOU)。
+ * - [shouldCleanupFailureSession]: Failed 观察者的跳过条件是**纯表达式** (本文件只覆盖布尔逻辑);
+ *   它与实际 disconnect 必须在同一 connectMutex 临界区内执行 —— 该临界区由 [SshVpnService]
+ *   的实现保证, JVM 单测无法覆盖 (不得声称本文件验证了 TOCTOU)。
  *
  * 纪律: 持锁的"另一协程"用守护线程 + 有界 [CountDownLatch.await] 承载 —— 本项目曾有
  * 无界等待挂死 CI 26 分钟的先例, 任何等待都必须有截止时间。
@@ -81,8 +82,8 @@ class SshVpnServiceLockTest {
                 )
                 mutex.unlock()
             }
-            // 恰好一个持有者: 第一次 tryLock 成功, 第二次必须失败 (持锁计数回到 0/-1 都会露馅;
-            // 多 unlock 一次也会直接抛 IllegalStateException)
+            // 恰好一个持有者: 第一次 tryLock 成功, 第二次必须失败
+            // (持锁计数回到 0/-1 都会露馅; 多 unlock 一次也会直接抛 IllegalStateException)
             assertTrue("no holder may remain after paired unlock", mutex.tryLock())
             assertFalse("exactly one holder after tryLock", mutex.tryLock())
             mutex.unlock()
@@ -93,7 +94,10 @@ class SshVpnServiceLockTest {
     fun `zero window still acquires a free lock but never blocks`() {
         runBlocking {
             val mutex = Mutex()
+            val startedAt = System.nanoTime()
             assertTrue("tryLock on a free mutex succeeds even with a zero window", acquireLockBounded(mutex, 0))
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+            assertTrue("zero window on a free mutex must not block (took ${elapsedMs}ms)", elapsedMs < 500)
             mutex.unlock()
         }
     }

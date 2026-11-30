@@ -181,14 +181,14 @@ class AutoTunerTest {
                 AppCategory.OTHER to 1L,
             )
         val quotas = AutoTuner.quotasFromUsage(conns, day.defaultQuotas(), day.preset())
-        if (quotas != null) {
-            for (category in AppCategory.entries) {
-                val minPct = ceilPct(day.defaultQuotas().getValue(category).minConns, day.preset().maxConnections)
-                assertTrue(
-                    "$category 份额 ${quotas[category]?.percent}% 低于保底所需 $minPct%",
-                    (quotas[category]?.percent ?: 0) >= minPct,
-                )
-            }
+        assertNotNull("极端分布也必须产出新配额 (全量重分配不允许放弃)", quotas)
+        val tuned = quotas!!
+        for (category in AppCategory.entries) {
+            val minPct = ceilPct(day.defaultQuotas().getValue(category).minConns, day.preset().maxConnections)
+            assertTrue(
+                "$category 份额 ${tuned[category]?.percent}% 低于保底所需 $minPct%",
+                (tuned[category]?.percent ?: 0) >= minPct,
+            )
         }
     }
 
@@ -201,13 +201,13 @@ class AutoTunerTest {
     fun `quota tuning preserves minConns values`() {
         val conns = AppCategory.entries.associateWith { 100L }
         val quotas = AutoTuner.quotasFromUsage(conns, day.defaultQuotas(), day.preset())
-        if (quotas != null) {
-            for (category in AppCategory.entries) {
-                assertEquals(
-                    day.defaultQuotas().getValue(category).minConns,
-                    quotas[category]?.minConns,
-                )
-            }
+        assertNotNull("均匀分布也必须能全量重分配", quotas)
+        val tuned = quotas!!
+        for (category in AppCategory.entries) {
+            assertEquals(
+                day.defaultQuotas().getValue(category).minConns,
+                tuned[category]?.minConns,
+            )
         }
     }
 

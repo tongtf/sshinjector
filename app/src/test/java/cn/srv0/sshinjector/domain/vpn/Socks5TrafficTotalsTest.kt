@@ -84,15 +84,18 @@ class Socks5TrafficTotalsTest {
                 // 再关隧道读端, 让 relay 线程也退出 (避免 @After 里残留线程)。
                 sock.close()
                 tunnelIn.close()
+                // 单连接场景: 会话总量**恰好**等于该连接搬过的字节数 (>= 会把重复计数/虚增放过)
                 assertTrue(
                     "关闭后必须把该连接的上/下行累加进会话总量: " +
                         "up=${server.totalUpBytes} down=${server.totalDownBytes} conns=${server.totalConnections} " +
                         "· ${server.diagnostics()}",
                     awaitUntil {
-                        server.totalUpBytes >= upPayload.size &&
-                            server.totalDownBytes >= downPayload.size
+                        server.totalUpBytes == upPayload.size.toLong() &&
+                            server.totalDownBytes == downPayload.size.toLong()
                     },
                 )
+                assertEquals("上行会话总量必须精确等于 payload", upPayload.size.toLong(), server.totalUpBytes)
+                assertEquals("下行会话总量必须精确等于 payload", downPayload.size.toLong(), server.totalDownBytes)
                 assertEquals("本会话只接过一条连接", 1L, server.totalConnections)
             } finally {
                 runCatching { sock.close() }
