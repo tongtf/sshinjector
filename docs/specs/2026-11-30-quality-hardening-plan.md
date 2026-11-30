@@ -126,3 +126,63 @@ Phase 5 持续性
 - StrictMode 在正常使用路径上零新增违规 (debug);
 - 真机 S46–S52 全过, 日志归档;
 - `AGENTS.md`/清单/代码三处一致, 无 "文档说了但代码没做" 的配置项 (`grep` 可证)。
+
+## 6. 修订提案 R1（待复核，2026-11-30）
+
+> 自审发现原规划有 8 处缺口，以下是待复核的修订，**复核通过前不执行**。
+
+### R1-1 StrictMode 必须可被"导出的应用内日志"验证
+构建机无 adb，`penaltyLog` 只进 logcat = 本仓无法验收。改为：违规同时经
+`VpnController.appLogThrottled` 写 DEBUG 行（`StrictMode 违规 N 条（磁盘读/写/网络）`），
+验收看导出日志，不看 logcat。
+
+### R1-2 迁移测试分两层
+- **CI 层（JVM）**: testImplementation 加 `org.xerial:sqlite-jdbc`，用内存 SQLite **真实执行**
+  5→6→7 的 DDL，再用 `PRAGMA table_info` 对比实体字段/默认值（漏列、默认值错能红）。
+- **发版前（手动）**: `MigrationTestHelper` 的 androidTest（CI 无设备，只作人工补充）。
+
+### R1-3 "配置字段消费者检查"降级为非阻断
+源码 grep 在 Kotlin 里易误报（注释/字符串），直接进 CI 会成为新问题。改为：
+① 先只告警一个月；② 结构手段优先——`ProfileLimits` 只保留有消费者的字段，新增字段必须在同一
+PR 里给出"消费点断言"（`ResourceProfileTest` 断言它影响估算或 diagnostics）。
+
+### R1-4 追溯矩阵（替代"≥720 条"）
+每条 P1/P2 → 用例类/用例名 的显式映射放在本文件 §7；验收标准改为
+"矩阵 100% 有对应用例 + 0 skipped"，不按条数。
+
+### R1-5 残余风险登记（必须写处置结论）
+| 项 | 影响 | 处置 |
+|---|---|---|
+| 假 IP acquire/sweep 微秒竞态 | 活连接映射被删 → 60s 内新 CONNECT 0x03 | 暂接受；监控 `假 IP 已摘除` 与裸 IP 关闭日志；若复现按"引用计数迁入 DnsInterceptor"排期 |
+| 关闭包 `writeBlocking` 在 packetLoop | TUN 写慢时 packetLoop 最长阻塞 10s | 接受（F6 语义优先）；监控快照 `TUN 写队列` 与关闭包失败计数 |
+| `downstreamBytes` 双锁撕裂 | 仅影响"零回程"归因 | 暂接受；若 armeabi-v7a 现场出现归因反转再改 AtomicLong |
+| 强制断开抢锁超时交错 | 极低概率"断开后显示连接异常" | 暂接受；监控 `forceReset` 前后状态日志 |
+
+### R1-6 CI 兜底门禁（三条便宜且稳定）
+1. 单测结果 XML: `tests > 0 && skipped == 0`（防"绿但没跑"）；
+2. `AppDatabase.version == app/schemas 目录最大编号`；
+3. `StringResourceParityTest` 覆盖拆分出的 `strings_*.xml`（当前只查 `values/strings.xml`）。
+
+### R1-7 抽取必须"输出等价"，且有止损线
+每步先录制固定输入的 action 序列 → 抽取后输出逐字段一致；**若某步需要改动既有断言 >2 条，
+停下重评**。`AutoTunePlanner` 排在最后且可裁剪（cut line）。
+
+### R1-8 时间盒 / 测试卫生 / 发版归属
+- 每阶段时间盒 = 估算 ×1.5，超出即停并重评；
+- 新测试用 fresh 实例，禁止依赖 `ResourceLimits` 单例 / `DnsInterceptor` companion 静态状态；
+- 加固作为 **1.3.5** 发布，release notes 标注"无行为变化"。
+
+### 修订后的阶段与验收
+```
+P0   基线 + StrictMode(写应用内日志) + 评审清单 + 审计模板          [0.5d]
+P0.5 残余风险登记表（R1-5）                                        [0.2d]
+P1   ReconnectScheduler → DisconnectStateMapping → (可选)AutoTunePlanner
+     每步输出等价；改动断言 >2 条则停                               [1~2d]
+P2   JVM sqlite-jdbc 真跑 DDL(CI) + MigrationTestHelper(手动)       [0.5d]
+P3   StrictMode 可修项清零 + store 并发测试 + 消费点断言(非阻断)     [1d]
+P4   S46–S52 + 阈值速查表同步 + 日志模板                            [0.5d]
+P5   发布纪律 + 1.3.5 发版说明                                      [持续]
+```
+验收: ① §7 矩阵 100% + 0 skipped；② 四门禁 + `assembleRelease` 全绿；
+③ 导出日志 StrictMode 只剩已归类项；④ 迁移 JVM 测试过 + 真机覆盖安装保留数据；
+⑤ 残余风险表每项有结论。
