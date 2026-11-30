@@ -197,10 +197,6 @@ class SettingsDataStore
             context.dataStore.data
                 .map { it[KEY_MULTI_EXIT_RULES].orEmpty() }
 
-        /** 资源档位名 (LITE/DAY/BULK/CUSTOM); 无键 = DAY。 */
-        val resourceTier: Flow<String> =
-            context.dataStore.data.map { it[KEY_RESOURCE_TIER] ?: "DAY" }
-
         /** 用户**显式选过**的档位; null = 没选过 (首次连接按设备能力自动推荐)。 */
         val resourceTierOrNull: Flow<String?> =
             context.dataStore.data.map { it[KEY_RESOURCE_TIER] }
