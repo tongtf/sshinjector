@@ -187,7 +187,7 @@ androidTest 的 nightly 任务建议用 `workflow_dispatch` + `reactivecircus/an
 ### 7.4 验证
 
 ```
-testDebugUnitTest   786 tests / 0 skipped / 0 failures   (审计前 729)
+testDebugUnitTest   801 tests / 0 skipped / 0 failures   (审计前 729)
 ktlintCheck         ✅
 detekt              ✅
 lintDebug           ✅
@@ -209,8 +209,22 @@ assembleRelease     ✅
 并发/竞态用例都做了"删掉 Mutex/关闭分支 → 用例红"的实测（RoutingRuleEditor、
 RoutingTableStore、Socks5TunnelPlugin 各一组）。当前 786 用例全绿，六道门禁通过。
 
-### 7.6 W3（未执行）
+### 7.6 W3 执行结果（2026-11-30，部分完成）
 
-覆盖度量（Kover/JaCoCo spike，先只报告不阻断）、nightly androidTest（模拟器跑
-Keystore/Room 迁移）、卫生门禁扩展（条件断言、测试方法内 sleep 的 allowlist）。
-ViewModel 纯逻辑分支（DomainStats/Log/MultiExit）留在 W3 一并做。
+已完成：
+
+| 项 | 产物 | 用例 |
+|---|---|---|
+| 统计页筛选/排序 | 从 ViewModel 抽出纯函数 `DomainStatsView.kt` + `DomainStatsViewTest` | 10 |
+| 复核页状态机 | `SuggestionReviewViewModelTest`：默认勾选/求交/只应用勾选/失败保留/撤销快照 | 5 |
+| 挂死上限 | `Socks5BackpressureTest` 主用例加 `@Test(timeout = 60_000)`（历史 26min 挂死） | 门禁 |
+
+仍未执行（需要独立 spike / 基础设施）：
+
+- **覆盖度量**：Kover 0.9.x 与 AGP 9 的兼容性需先验证；JaCoCo 需确认只统计 JVM 单测。
+  计划先"只报告不阻断"两周，再把 `domain/vpn` 设为阈值。
+- **nightly androidTest**：`workflow_dispatch` + 模拟器跑 Keystore/Room 迁移（三类用例）。
+- **卫生门禁扩展**：条件断言 / 测试方法内 `Thread.sleep` 的 allowlist（当前规则只覆盖
+  无争议的三类）。
+- 其余 ViewModel（Log / MultiExit）的纯逻辑已间接由 `RoutingApplyDecision`、
+  `SimpleRoutingPolicy`、`LogDomainParser` 覆盖，暂不再抽。

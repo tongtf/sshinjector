@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * 生产者随后 park 在单槽上 → 永久死锁 (CI 慢 runner 上可复现)。
  */
 class Socks5BackpressureTest {
-    @Test
+    @Test(timeout = 60_000) // 历史事故: 无界等待曾让 CI 挂 26min; 内部已有 30s 兜底, 这里再加硬上限
     fun `channel outgoing backpressure preserves order and no data loss`() =
         runBlocking {
             val lock = Any()
