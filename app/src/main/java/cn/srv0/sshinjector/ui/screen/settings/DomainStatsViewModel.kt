@@ -285,6 +285,11 @@ class DomainStatsViewModel
             viewModelScope.launch {
                 try {
                     val result = routingRuleEditor.upsertDomain(key, exitId)
+                    if (!result.changed) {
+                        // 文本没变 = 规则已指向同一出口, 不能弹"已保存 (可撤销)" (撤销会是空操作)
+                        _state.update { it.copy(routingCanUndo = false, routingMessage = MSG_ROUTING_UNCHANGED) }
+                        return@launch
+                    }
                     routingUndoText = result.previousText
                     val applied = if (result.enabled) MSG_ROUTING_APPLIED else MSG_ROUTING_APPLIED_DISABLED
                     _state.update {
@@ -542,7 +547,7 @@ class DomainStatsViewModel
                     rows = sorted,
                     appLabels = labels,
                     total = total,
-                    cap = DomainStatsStore.MAX_DOMAINS,
+                    cap = store.maxDomains,
                     trimmed = trimmed,
                     loading = loading,
                 )
@@ -708,6 +713,7 @@ class DomainStatsViewModel
             const val MSG_REMOTE_UNAVAILABLE = "remote_unavailable"
 
             /** 路由 (一键出口) 结果哨兵: 页面按它映射 Snackbar 文案 (含「撤销」是否出现)。 */
+            const val MSG_ROUTING_UNCHANGED = "routing_unchanged"
             const val MSG_ROUTING_APPLIED = "routing_applied"
             const val MSG_ROUTING_APPLIED_DISABLED = "routing_applied_disabled"
             const val MSG_ROUTING_FAILED = "routing_failed"

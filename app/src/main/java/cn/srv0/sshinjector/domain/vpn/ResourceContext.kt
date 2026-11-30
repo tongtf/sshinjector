@@ -21,5 +21,4 @@ class ResourceContext
         val arbiter: ResourceArbiter,
         val usage: AppUsageStore,
         val classifier: AppCategoryClassifier,
-        val uidRegistry: AppUidRegistry,
     )

@@ -603,8 +603,8 @@ class DnsInterceptor
         private fun resetAllFakeIpsLocked() {
             // LruStringMap 没有 clear(), 用新实例整体替换等价于清空; 逐条 removeByValue 在
             // 16384 条时是 O(n^2), 而重建发生在分配热路径上, 必须 O(1)。
-            ipToDomain = LruStringMap(MAX_IP_DOMAIN_MAP_SIZE)
-            domainToIp = LruStringMap(MAX_DOMAIN_IP_MAP_SIZE)
+            ipToDomain = LruStringMap(fakeMapCapacity)
+            domainToIp = LruStringMap(domainMapCapacity)
             pendingFakeIpRelease.clear()
             fakeIpCounter.set(FAKE_IP_BASE)
             fakeIpv6Counter.set(FAKE_IPV6_BASE)

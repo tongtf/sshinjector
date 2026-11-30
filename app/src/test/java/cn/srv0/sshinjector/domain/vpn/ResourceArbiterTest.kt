@@ -73,6 +73,28 @@ class ResourceArbiterTest {
     }
 
     @Test
+    fun `per-app cap rejects only that uid`() {
+        val (limits, arbiter) = arbiter()
+        limits.setAppCaps(mapOf(1001 to 2))
+        assertTrue(arbiter.tryAcquire(AppCategory.BROWSER, 1001))
+        assertTrue(arbiter.tryAcquire(AppCategory.BROWSER, 1001))
+        assertFalse("同一 uid 超过 cap 必须被拒", arbiter.tryAcquire(AppCategory.BROWSER, 1001))
+        assertTrue("其它 uid 不受影响", arbiter.tryAcquire(AppCategory.BROWSER, 1002))
+        arbiter.release(AppCategory.BROWSER, 1001)
+        assertTrue("释放后名额归还", arbiter.tryAcquire(AppCategory.BROWSER, 1001))
+    }
+
+    @Test
+    fun `forced max from watchdog tightens the global cap`() {
+        val (limits, arbiter) = arbiter()
+        repeat(3) { assertTrue(arbiter.tryAcquire(AppCategory.BROWSER, 2000 + it)) }
+        limits.setForcedMax(3)
+        assertFalse("看门狗收紧后不得再放行", arbiter.tryAcquire(AppCategory.BROWSER, 2003))
+        limits.setForcedMax(0)
+        assertTrue("恢复后重新放行", arbiter.tryAcquire(AppCategory.BROWSER, 2004))
+    }
+
+    @Test
     fun `release is paired and never goes negative`() {
         val (_, arbiter) = arbiter()
         assertTrue(arbiter.tryAcquire(AppCategory.SOCIAL, uid = 7))

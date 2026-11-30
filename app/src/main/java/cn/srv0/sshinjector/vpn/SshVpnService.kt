@@ -85,6 +85,10 @@ class SshVpnService : VpnService() {
     private var notificationManager: NotificationManager? = null
     private var whitelistObserverJob: kotlinx.coroutines.Job? = null
     private var connectivityManager: ConnectivityManager? = null
+
+    /** 重连在途时到达的"切换服务器"请求: 由 [autoReconnect] 收尾时消费, 避免静默丢弃。 */
+    @Volatile private var pendingSwitch: ServerConfig? = null
+
     private var reconnectJob: Job? = null
 
     private val reconnectLock = Any()
@@ -143,7 +147,10 @@ class SshVpnService : VpnService() {
                     triggerHealthProbeNow()
                     if (jschSshClient.hasUnhealthySession()) {
                         Log.d("SshVpnService", "ACTION_USER_PRESENT: ssh unhealthy, reconnecting")
-                        scope.launch { autoReconnect() }
+                        // 与网络切换同一套闸门: 连接中/已在重连时不再叠一次重连 (会拆掉刚建好的会话)
+                        scope.launch {
+                            if (canReconnectOnNetworkChange()) autoReconnect()
+                        }
                     }
                 } catch (e: Exception) {
                     Log.e("SshVpnService", "ACTION_USER_PRESENT handler failed", e)
@@ -567,9 +574,20 @@ class SshVpnService : VpnService() {
         }
         val from = currentServer?.name ?: "当前会话"
         vpnController.addLog("切换服务器 · $from → ${target.name}", LogLevel.INFO)
-        autoReconnect(mergeGlobalSettings(target))
+        val merged = mergeGlobalSettings(target)
+        if (isReconnecting) {
+            // 重连在途 (网络切换/池失败) 时 CAS 会静默失败; 排队等它收尾, 不丢用户操作
+            pendingSwitch = merged
+            vpnController.addLog("切换服务器已排队 · 等待当前重连完成 (${target.name})", LogLevel.INFO)
+            return
+        }
+        performSwitch(merged)
+    }
+
+    private suspend fun performSwitch(target: ServerConfig) {
+        val from = currentServer?.name ?: "当前会话"
+        autoReconnect(target)
         // 只有真的切过去了才写持久化: 否则会出现"DB 指向新服务器、隧道还在旧服务器"
-        // (autoReconnect 被在途重连的 CAS 拒掉时尤其明显)。
         if (vpnController.isVpnRunning() && currentServer?.id == target.id) {
             serverRepository.setActiveServer(target.id)
             settingsDataStore.setLastServerId(target.id)
@@ -959,6 +977,7 @@ class SshVpnService : VpnService() {
         // 残留的 2s 去抖重连会把刚建好的新会话拆掉; 池失败标志残留在补跑任务被取消时
         // 会让 Failed 观察者永远跳过清理 → isRunning 卡住, 下次 connect 被拒。
         cancelPendingReconnect()
+        pendingSwitch = null
         poolFailReconnectPending = false
 
         if (userInitiated) {
@@ -1137,7 +1156,8 @@ class SshVpnService : VpnService() {
                         // 标记本次失败的收尾由重连负责 + 捕获配置: vpnState=Failed 的观察者
                         // (与本观察者触发顺序不确定) 据此跳过 disconnect, 不拆刚重建的会话
                         poolFailReconnectPending = true
-                        autoReconnect(currentServer)
+                        // 不阻塞 collect: 重连要持锁数秒, 期间 StateFlow 的其它状态会被合并且丢失
+                        scope.launch { autoReconnect(currentServer) }
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
@@ -1294,7 +1314,9 @@ class SshVpnService : VpnService() {
             }
         if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
 
-        // 去重放在最前: 注册瞬间的自触发 / 同一事件重复投递都不该进日志与重连
+        // **闸门在去重之前**: 被闸掉的事件不消费去重状态, 否则"这次切换"被记成已处理,
+        // 之后同一网络不再上报 → 卡在 Failed 时等不到恢复 (审计 P1)。
+        if (!canReconnectOnNetworkChange(allowFailed = true)) return
         if (!networkSwitch.shouldTrigger(id, isLost)) return
 
         Log.d(
@@ -1302,10 +1324,6 @@ class SshVpnService : VpnService() {
             "Network event: id=$id lost=$isLost running=${vpnController.isVpnRunning()}, " +
                 "reconnecting=$isReconnecting",
         )
-        if (!vpnController.isVpnRunning()) return
-        if (isReconnecting) return
-        // 只在"已连接"状态触发: Connecting/Disconnecting 期间重连会拆掉刚建的会话
-        if (serviceVpnState.value.status != DomainVpnState.VpnStatus.Connected) return
         VpnController.appLogThrottled(
             "网络切换 · 物理网络${if (isLost) "断开" else "可用"} — 2s 后自动重连",
             level = LogLevel.INFO,
@@ -1314,8 +1332,15 @@ class SshVpnService : VpnService() {
 
         // 切换窗口内降噪: 旧会话必然死, "SSH 会话未连接" 不应当成故障计入归因
         VpnController.noteNetworkSwitch()
-        // 网络丢失 → 尽快重连 (500ms 让新默认网络落定); 新网络可用 → 2s 去抖 (防双网抖动)
-        scheduleReconnect(if (isLost) NETWORK_LOST_RECONNECT_DELAY_MS else NETWORK_RECONNECT_DEBOUNCE_MS)
+        // 丢失: 若已有其它 VALIDATED 物理网络 (典型: Wi-Fi 掉、蜂窝在) → 500ms 快速重连;
+        // 否则等 2s 让新网络落定 (500ms 常常赶在新默认网络之前, 会白失败一次)。
+        val delayMs =
+            if (isLost && validatedNetworks.isNotEmpty()) {
+                NETWORK_LOST_RECONNECT_DELAY_MS
+            } else {
+                NETWORK_RECONNECT_DEBOUNCE_MS
+            }
+        scheduleReconnect(delayMs)
     }
 
     /**
@@ -1337,7 +1362,7 @@ class SshVpnService : VpnService() {
                     synchronized(reconnectLock) {
                         if (reconnectDeadline == deadline) reconnectDeadline = 0
                     }
-                    if (canReconnectOnNetworkChange()) {
+                    if (canReconnectOnNetworkChange(allowFailed = true)) {
                         Log.d("SshVpnService", "Triggering auto reconnect after debounce")
                         autoReconnect()
                     }
@@ -1354,12 +1379,22 @@ class SshVpnService : VpnService() {
         }
     }
 
-    /** 去抖结束后再复核一次: 期间可能已被用户断开、或另一条路径已在重连。 */
-    private fun canReconnectOnNetworkChange(): Boolean =
-        vpnController.isVpnRunning() &&
-            !isReconnecting &&
-            serviceVpnState.value.status == DomainVpnState.VpnStatus.Connected &&
-            currentServer != null
+    /**
+     * 网络切换能否触发重连。
+     *
+     * @param allowFailed true = Failed 也允许 (新网络出现是"失败后唯一的自动恢复机会";
+     *   否则快速重连失败一次就永久停在 Failed, 审计 P1)
+     */
+    private fun canReconnectOnNetworkChange(allowFailed: Boolean = false): Boolean {
+        if (isReconnecting) return false
+        if (currentServer == null) return false
+        val status = serviceVpnState.value.status
+        return when {
+            vpnController.isVpnRunning() && status == DomainVpnState.VpnStatus.Connected -> true
+            allowFailed && status == DomainVpnState.VpnStatus.Failed -> true
+            else -> false
+        }
+    }
 
     /**
      * 自动重连 (网络切换去抖 / SSH 池失败 / 解锁): 断旧 + 重建是一个原子临界区,
@@ -1435,6 +1470,11 @@ class SshVpnService : VpnService() {
         } finally {
             reconnecting.set(false)
             poolFailReconnectPending = false
+            // 重连在途期间排队的切换请求: 出锁后立即补跑 (不丢用户操作)
+            pendingSwitch?.let { queued ->
+                pendingSwitch = null
+                scope.launch { performSwitch(queued) }
+            }
         }
     }
 

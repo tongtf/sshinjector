@@ -497,11 +497,10 @@ SOFTWARE.</string>
     <string name="resource_tier_day">日常</string>
     <string name="resource_tier_bulk">大流量</string>
     <string name="resource_tier_custom">自定义</string>
-    <string name="resource_summary">目标 PSS %1$d MB · 并发 %2$d · 后台带宽 %3$d%%</string>
+    <string name="resource_summary">目标 PSS %1$d MB · 并发 %2$d</string>
     <string name="resource_estimate">最坏估算 PSS %1$d MB（Java %2$d MB）</string>
     <string name="resource_next_connect_hint">连接级参数（缓冲/窗口/线程）下次连接生效；配额与缓存立即生效</string>
     <string name="resource_conn_limit">连接上限</string>
-    <string name="resource_bg_rate">后台带宽占比（%）</string>
     <string name="resource_category_section">分类配额（份额可借用，保底不可借）</string>
     <string name="resource_category_browser">浏览器</string>
     <string name="resource_category_video">视频/直播</string>
@@ -538,4 +537,12 @@ SOFTWARE.</string>
     <string name="resource_advanced_show">高级设置（档位 / 分类 / 应用）</string>
     <string name="resource_advanced_hide">收起高级设置</string>
     <string name="resource_app_auto_badge">自动</string>
+    <string name="resource_category_manual">分类配额已手动固定，自动优化不再调整</string>
+    <string name="resource_category_reset">恢复自动优化</string>
+    <string name="routing_discard_title">放弃未保存的修改？</string>
+    <string name="routing_discard_message">当前规则还没有保存，返回会丢失这些修改。</string>
+    <string name="routing_discard_confirm">放弃修改</string>
+    <string name="domain_stats_clear_confirm">清空后本会话的统计将不可恢复，确定吗？</string>
+    <string name="routing_unchanged">规则已指向该出口，无需修改 (%1$s)</string>
+    <string name="routing_save_failed">保存失败，请重试</string>
 </resources>

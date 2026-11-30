@@ -276,8 +276,22 @@ class MultiExitRulesViewModel
                     current.text
                 }
             viewModelScope.launch {
-                // 与统计页/日志页共用同一把编辑锁: 并发一键路由不会互相覆盖
-                routingRuleEditor.replaceText(savedText)
+                // 与统计页/日志页共用同一把编辑锁: 并发一键路由不会互相覆盖。
+                // DataStore 写失败 (磁盘满/文件损坏) 不能崩进程, 给一条可判读的失败提示。
+                val result =
+                    try {
+                        routingRuleEditor.replaceText(savedText)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        mutableState.update { it.copy(message = MSG_SAVE_FAILED) }
+                        return@launch
+                    }
+                if (!result.changed) {
+                    // 文本无变化: 仍然提示已保存会让人以为"点了没反应"是 bug; 用中性命中文案
+                    mutableState.update { it.copy(message = MSG_SAVED) }
+                    return@launch
+                }
                 // 落库期间用户可能继续输入: 只把 savedText 记成**本次落库的内容**,
                 // text 保留最新输入 (老实现用启动时捕获的 current 整体回写会把新文本吞掉)。
                 mutableState.update { latest ->
@@ -404,6 +418,7 @@ class MultiExitRulesViewModel
 
         companion object {
             /** 保存成功。 */
+            const val MSG_SAVE_FAILED = "routing_save_failed"
             const val MSG_SAVED = "routing_saved"
 
             /** 当前文本无法用简单模式表达 (切模式被拒 / banner 同源)。 */

@@ -46,6 +46,7 @@ import cn.srv0.sshinjector.domain.model.AppCategory
 import cn.srv0.sshinjector.domain.model.ResourceTier
 import cn.srv0.sshinjector.domain.vpn.AppRecommendation
 import cn.srv0.sshinjector.domain.vpn.AppUsageSummary
+import cn.srv0.sshinjector.domain.vpn.CategoryQuotaMath
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.viewmodel.AppLimitUi
 import cn.srv0.sshinjector.ui.viewmodel.InstalledAppUi
@@ -110,7 +111,6 @@ fun ResourceProfileScreen(
                                 R.string.resource_summary,
                                 state.limits.targetPssMb,
                                 state.limits.maxConnections,
-                                state.limits.backgroundRatePercent,
                             ),
                             fontWeight = FontWeight.Medium,
                         )
@@ -156,7 +156,7 @@ fun ResourceProfileScreen(
             items(state.usage.take(MAX_USAGE_ROWS)) { summary ->
                 UsageRow(
                     summary = summary,
-                    label = viewModel.labelOf(summary.uid),
+                    label = state.uidLabels[summary.uid] ?: "uid ${summary.uid}",
                     currentCap = state.appCaps[summary.uid] ?: 0,
                     recommendation = state.recommendations.firstOrNull { it.uid == summary.uid },
                     onApply = viewModel::applyRecommendation,
@@ -181,18 +181,9 @@ fun ResourceProfileScreen(
                         LabeledSlider(
                             label = stringResource(R.string.resource_conn_limit),
                             value = state.customMaxConns,
-                            range = 24..256,
+                            range = 32..176,
                             step = 8,
                             onChange = viewModel::setCustomConnections,
-                        )
-                    }
-                    item {
-                        LabeledSlider(
-                            label = stringResource(R.string.resource_bg_rate),
-                            value = state.customBackgroundRate,
-                            range = 0..100,
-                            step = 5,
-                            onChange = viewModel::setCustomBackgroundRate,
                         )
                     }
                 }
@@ -207,8 +198,32 @@ fun ResourceProfileScreen(
                     CategoryRow(
                         category = category,
                         percent = state.quotas[category]?.percent ?: 0,
+                        maxPercent =
+                            CategoryQuotaMath.maxPercentFor(
+                                state.quotas,
+                                category,
+                                state.limits.maxConnections,
+                            ),
                         onChange = { viewModel.setCategoryPercent(category, it) },
                     )
+                }
+                if (state.categoryManual) {
+                    item {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                stringResource(R.string.resource_category_manual),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(onClick = viewModel::resetCategoryQuotas) {
+                                Text(stringResource(R.string.resource_category_reset))
+                            }
+                        }
+                    }
                 }
 
                 item {
@@ -251,8 +266,8 @@ fun ResourceProfileScreen(
         AppLimitDialog(
             limit = limit,
             onDismiss = { editing = null },
-            onSave = { category, maxConns ->
-                viewModel.setAppLimit(limit.uid, category, maxConns)
+            onSave = { category, maxConns, clearCap, clearCategory ->
+                viewModel.setAppLimit(limit.uid, category, maxConns, clearCap, clearCategory)
                 editing = null
             },
             onDelete = {
@@ -329,7 +344,7 @@ private fun AppLimitRow(
 private fun AppLimitDialog(
     limit: AppLimitUi,
     onDismiss: () -> Unit,
-    onSave: (AppCategory?, Int) -> Unit,
+    onSave: (AppCategory?, Int, Boolean, Boolean) -> Unit,
     onDelete: () -> Unit,
 ) {
     var category by remember { mutableStateOf(limit.category) }
@@ -377,7 +392,12 @@ private fun AppLimitDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(category, conns.toIntOrNull() ?: -1) }) {
+            TextButton(
+                onClick = {
+                    // 留空 = 明确清除上限; 「跟随自动分类」= 明确清除分类覆盖 (与"未改动"区分)
+                    onSave(category, conns.toIntOrNull() ?: -1, conns.isBlank(), category == null)
+                },
+            ) {
                 Text(stringResource(R.string.resource_app_save))
             }
         },
@@ -504,6 +524,7 @@ private fun LabeledSlider(
 private fun CategoryRow(
     category: AppCategory,
     percent: Int,
+    maxPercent: Int,
     onChange: (Int) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
@@ -512,10 +533,10 @@ private fun CategoryRow(
             Text("$percent%", style = MaterialTheme.typography.bodyMedium)
         }
         Slider(
-            value = percent.toFloat(),
+            value = percent.coerceIn(5, maxPercent).toFloat(),
             onValueChange = { onChange(it.toInt()) },
-            valueRange = 0f..100f,
-            steps = 19,
+            valueRange = 5f..maxPercent.toFloat(),
+            steps = ((maxPercent - 5) / 5 - 1).coerceAtLeast(0),
         )
     }
 }

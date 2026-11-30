@@ -83,7 +83,7 @@ class AutoTunerTest {
     @Test
     fun `app cap is created for heavy users only`() {
         val light = summary(uid = 1, conns = 100, peak = 3, bytes = 5L * 1024 * 1024)
-        val heavy = summary(uid = 2, conns = 100, peak = 12, bytes = 5L * 1024 * 1024)
+        val heavy = summary(uid = 2, conns = 100, peak = 20, bytes = 5L * 1024 * 1024)
         val changes =
             AutoTuner.appCapChanges(
                 summaries = listOf(light, heavy),
@@ -91,11 +91,12 @@ class AutoTunerTest {
                 manualUids = emptySet(),
                 categoryOf = { AppCategory.BROWSER },
                 limits = day.preset(),
+                quotas = day.defaultQuotas(),
             )
         assertEquals(1, changes.size)
         assertEquals(2, changes[0].uid)
         assertEquals(AutoReason.PEAK, changes[0].reason)
-        assertEquals(14, changes[0].maxConns)
+        assertEquals(22, changes[0].maxConns)
     }
 
     @Test
@@ -108,6 +109,7 @@ class AutoTunerTest {
                 manualUids = setOf(3),
                 categoryOf = { AppCategory.BROWSER },
                 limits = day.preset(),
+                quotas = day.defaultQuotas(),
             )
         assertTrue("manual uid must be skipped entirely", changes.isEmpty())
     }
@@ -122,6 +124,7 @@ class AutoTunerTest {
                 manualUids = emptySet(),
                 categoryOf = { AppCategory.BROWSER },
                 limits = day.preset(),
+                quotas = day.defaultQuotas(),
             )
         assertEquals(1, changes.size)
         assertEquals(false, changes[0].create)
@@ -132,7 +135,14 @@ class AutoTunerTest {
     fun `insufficient samples never produce caps`() {
         val few = summary(uid = 5, conns = 5, peak = 20, bytes = 1024, days = 1)
         val changes =
-            AutoTuner.appCapChanges(listOf(few), emptyMap(), emptySet(), { AppCategory.BROWSER }, day.preset())
+            AutoTuner.appCapChanges(
+                listOf(few),
+                emptyMap(),
+                emptySet(),
+                { AppCategory.BROWSER },
+                day.preset(),
+                day.defaultQuotas(),
+            )
         assertTrue(changes.isEmpty())
     }
 

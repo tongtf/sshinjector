@@ -476,11 +476,10 @@
     <string name="resource_tier_day">Daily</string>
     <string name="resource_tier_bulk">Bulk</string>
     <string name="resource_tier_custom">Custom</string>
-    <string name="resource_summary">PSS target %1$d MB · connections %2$d · background bandwidth %3$d%%</string>
+    <string name="resource_summary">PSS target %1$d MB · connections %2$d</string>
     <string name="resource_estimate">Worst case %1$d MB PSS (Java %2$d MB)</string>
     <string name="resource_next_connect_hint">Connection-level settings apply on next connect; quotas and caches apply immediately</string>
     <string name="resource_conn_limit">Connection limit</string>
-    <string name="resource_bg_rate">Background bandwidth share (%)</string>
     <string name="resource_category_section">Category quotas (share is borrowable, floors are reserved)</string>
     <string name="resource_category_browser">Browsers</string>
     <string name="resource_category_video">Video / live</string>
@@ -517,4 +516,12 @@
     <string name="resource_advanced_show">Advanced (profile / categories / apps)</string>
     <string name="resource_advanced_hide">Hide advanced settings</string>
     <string name="resource_app_auto_badge">auto</string>
+    <string name="resource_category_manual">Category quotas pinned manually; auto optimize will not change them</string>
+    <string name="resource_category_reset">Restore auto optimize</string>
+    <string name="routing_discard_title">Discard unsaved changes?</string>
+    <string name="routing_discard_message">Your rule changes have not been saved and will be lost.</string>
+    <string name="routing_discard_confirm">Discard</string>
+    <string name="domain_stats_clear_confirm">Session statistics cannot be restored after clearing. Continue?</string>
+    <string name="routing_unchanged">Rule already points to this exit, nothing changed (%1$s)</string>
+    <string name="routing_save_failed">Save failed, please retry</string>
 </resources>

@@ -33,10 +33,17 @@ class ResourceArbiter
             uid: Int,
         ): Boolean =
             synchronized(lock) {
-                val globalCap = limits.limits.maxConnections
+                val globalCap =
+                    limits.forcedMaxConnections
+                        .takeIf { it > 0 }
+                        ?.let { minOf(it, limits.limits.maxConnections) }
+                        ?: limits.limits.maxConnections
                 val total = activeByCategory.values.sum()
                 val catActive = activeByCategory[category] ?: 0
                 if (total >= globalCap) return false
+                // 单应用上限 (应用单独限制 / 自动优化): 与分类配额同样只拒这一个 uid 的新连接
+                val appCap = limits.appCaps[uid] ?: 0
+                if (appCap > 0 && (activeByUid[uid] ?: 0) >= appCap) return false
 
                 val quota = limits.quotas[category] ?: DEFAULT_QUOTA
                 val share = shareOf(quota, globalCap)
@@ -78,26 +85,10 @@ class ResourceArbiter
 
         fun activeOfUid(uid: Int): Int = synchronized(lock) { activeByUid[uid] ?: 0 }
 
-        /** 已达分类上限 (用于日志/快照判读)。 */
-        fun isCategoryFull(category: AppCategory): Boolean =
-            synchronized(lock) {
-                val globalCap = limits.limits.maxConnections
-                val total = activeByCategory.values.sum()
-                val catActive = activeByCategory[category] ?: 0
-                val share = shareOf(limits.quotas[category] ?: DEFAULT_QUOTA, globalCap)
-                total >= globalCap || (catActive >= share && total >= globalCap - unmetFloorsLocked(category))
-            }
-
         fun diagnostics(): String =
             synchronized(lock) {
                 AppCategory.entries.joinToString(" · ") { "${it.name.lowercase()} ${activeByCategory[it] ?: 0}" } +
                     " · 合计 ${activeByCategory.values.sum()}/${limits.limits.maxConnections}"
-            }
-
-        private fun unmetFloorsLocked(exclude: AppCategory): Int =
-            limits.quotas.entries.sumOf { (other, quota) ->
-                if (other == exclude) return@sumOf 0
-                (quota.minConns - (activeByCategory[other] ?: 0)).coerceAtLeast(0)
             }
 
         private fun shareOf(

@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.usecase
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -430,6 +431,9 @@ class VpnController
             /** 30s = 300 × 100ms: 看门狗与用量刷盘的节拍。 */
             private const val WATCHDOG_TICKS = 300
 
+            /** 自定义档连接下限 (低于它分类保底无法自洽)。 */
+            private const val CUSTOM_MIN_CONNS = 32
+
             /** 自动优化使用的统计窗口 (天)。 */
             private const val AUTO_WINDOW_DAYS = 7
 
@@ -518,7 +522,12 @@ class VpnController
             internal fun isFakeIp(ip: InetAddress): Boolean = VpnNetwork.isFakeIp(ip)
 
             /** 最近一次网络切换的时间戳 (0 = 本进程还没切换过)。 */
+            @Volatile private var sessionMultiExitEnabled = false
+
             @Volatile private var networkSwitchAtMs: Long = 0
+
+            /** onTrimMemory 请求的缓存裁剪 (主线程只置位, 巡检线程执行)。 */
+            @Volatile private var trimRequested = false
 
             /**
              * 网络切换窗口 (诊断分级用): 切换后 20s 内, "SSH 会话未连接" 这类必然现象降 INFO,
@@ -543,7 +552,7 @@ class VpnController
          * 启动 VPN 连接
          * 正确顺序: 隧道连接 → DNS 设置 → 数据包处理
          */
-        @Suppress("LongMethod") // 会话装配单链路 (连隧道→DNS→TUN→健康); 拆分需传递全部局部上下文
+        @Suppress("LongMethod", "ThrowsCount") // 会话装配单链路; 每条失败分支都必须原样抛出给服务层归因
         suspend fun connect(
             server: ServerConfig,
             password: String? = null,
@@ -583,8 +592,17 @@ class VpnController
                 // 0. 载入资源档位 (P0) 并按档位建立全出口共享连接预算。
                 //    档位参数在**连接时**一次性下发: 连接级参数只对新连接生效, 全局上限立即生效。
                 applyResourceProfile()
-                autoOptimize()
                 connectionBudgetHolder.startSession(resource.limits.limits.maxConnections)
+                // 自动优化要读 Room/写 DataStore, **不能**挡在建连之前 (会拖慢建连/重连);
+                // 它只影响新连接, 放在会话启动后异步跑即可。
+                launch {
+                    try {
+                        autoOptimize()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                }
                 // DNS 会话边界: 清空在途查询/缓存/待投递应答 (跨会话投递会污染新 TUN)
                 dnsInterceptor.resetSessionState()
                 // 域名统计是**会话级**: 新会话从零开始; 断开后数据保留供页面/导出查看
@@ -616,8 +634,11 @@ class VpnController
                 val routing = routingTableStore.refresh()
                 // D-5 (2026-11-25 决策): 只判规则文本, 不看出口可用性。出口没起来时也要提升成假 IP
                 // 把连接拉进隧道, 由 TCP 阶段的 selectExit 回退主出口; 否则真实 IP 不进 TUN, 规则静默失效。
+                // 会话级开关: 中途打开多出口时不改变 DNS 提升 (附加出口要等下次连接才启动,
+                // 否则规则命中的域名被拉进 TUN 却找不到出口 → failover=off 时直接 RST)
+                sessionMultiExitEnabled = routing.enabled
                 val promotesDomain: (String) -> Boolean = { domain ->
-                    DomainExitPromotion.shouldPromote(routingTableStore.current(), domain)
+                    sessionMultiExitEnabled && DomainExitPromotion.shouldPromote(routingTableStore.current(), domain)
                 }
                 dnsInterceptor.setExitDomainRulePredicate(promotesDomain)
                 if (routing.enabled) startAdditionalExits(routing)
@@ -881,7 +902,13 @@ class VpnController
 
             addLog(if (forReconnect) "正在切换网络 (重建连接)…" else "正在断开 VPN 连接...", LogLevel.INFO)
             isRunning = false
-            updateState { it.copy(status = VpnState.VpnStatus.Disconnecting) }
+            // 重建路径发 Connecting 而不是 Disconnecting: 否则状态卡/通知会在整段重建窗口显示"断开中"
+            updateState {
+                it.copy(
+                    status =
+                        if (forReconnect) VpnState.VpnStatus.Connecting else VpnState.VpnStatus.Disconnecting,
+                )
+            }
 
             // 取消所有子协程
             coroutineContext.cancelChildren()
@@ -899,7 +926,13 @@ class VpnController
             emitDataPlaneSnapshot(force = true)
 
             // 清空 TCP 连接表, 跨会话残留不复用 (F6-4)
-            packetProcessor.resetTcpState()
+            try {
+                packetProcessor.resetTcpState()
+            } catch (e: Exception) {
+                Log.w("VpnController", "resetTcpState failed: ${e.message}")
+            }
+            // 与 disconnect 对齐: resetTcpState 把连接用量记进内存, 这里必须落盘 (forceReset 会绕过整条链)
+            withContext(NonCancellable) { resource.usage.flush() }
 
             // 断开 SSH 连接
             // 停止所有隧道插件
@@ -930,6 +963,12 @@ class VpnController
             }
             addLog("TUN 数据流已关闭", LogLevel.DEBUG)
 
+            // 用量统计: resetTcpState 已把本会话连接逐条 recordClose 进内存, 这里必须刷一次
+            // (否则 <30s 的会话一条都不落库); NonCancellable 防止 cancelChildren 之后的清理被取消。
+            withContext(NonCancellable) {
+                resource.usage.flush()
+            }
+            sessionMultiExitEnabled = false
             // 清理状态
             vpnInterface = null
             inputStream = null
@@ -1620,6 +1659,10 @@ class VpnController
                         )
                     }
                     emitDataPlaneSnapshot(force = false)
+                    if (trimRequested) {
+                        trimRequested = false
+                        trimCaches()
+                    }
                     // 30s: 内存看门狗 (PSS 采样 + 缓存裁剪); 60s: 用量刷盘 (P2)
                     if (slowTicks >= WATCHDOG_TICKS) {
                         slowTicks = 0
@@ -1752,7 +1795,9 @@ class VpnController
          */
         private suspend fun applyResourceProfile() {
             try {
-                val tier = ResourceTier.fromName(settingsDataStore.resourceTier.first())
+                val tier =
+                    settingsDataStore.resourceTierOrNull.first()?.let(ResourceTier::fromName)
+                        ?: recommendedTierForDevice()
                 val base = tier.preset()
                 val limits =
                     if (tier == ResourceTier.CUSTOM) {
@@ -1760,19 +1805,15 @@ class VpnController
                             maxConnections =
                                 settingsDataStore.customMaxConnections
                                     .first()
-                                    ?.coerceIn(24, 256)
+                                    ?.coerceIn(CUSTOM_MIN_CONNS, SshIoDispatcher.MAX_THREADS)
                                     ?: base.maxConnections,
-                            backgroundRatePercent =
-                                settingsDataStore.customBackgroundRate
-                                    .first()
-                                    ?.coerceIn(0, 100)
-                                    ?: base.backgroundRatePercent,
                         )
                     } else {
                         base
                     }
                 val quotas = parseQuotas(settingsDataStore.categoryPercents.first(), limits, tier)
                 resource.limits.apply(tier, limits, quotas)
+                resource.limits.setForcedMax(0)
                 resource.usage.refreshLimits()
                 domainStats.maxDomains = limits.domainStatsMax
                 dnsInterceptor.applyMapLimits(limits.fakeIpMapMax, limits.realIpMapMax, limits.dnsCacheMax)
@@ -1783,6 +1824,13 @@ class VpnController
             } catch (e: Exception) {
                 // 档位读取失败不能阻断连接: 回退默认档 (DAY) 并留一条可判读的日志
                 resource.limits.apply(ResourceTier.DAY)
+                resource.limits.setForcedMax(0)
+                domainStats.maxDomains = ResourceTier.DAY.preset().domainStatsMax
+                dnsInterceptor.applyMapLimits(
+                    ResourceTier.DAY.preset().fakeIpMapMax,
+                    ResourceTier.DAY.preset().realIpMapMax,
+                    ResourceTier.DAY.preset().dnsCacheMax,
+                )
                 appLogThrottled(
                     "资源档位读取失败 · ${e.message} — 已回退默认档",
                     level = LogLevel.WARNING,
@@ -1790,6 +1838,18 @@ class VpnController
                 )
             }
         }
+
+        /** 首次连接 (用户没选过档位): 低内存机型自动用 LITE, 其余 DAY。 */
+        private fun recommendedTierForDevice(): ResourceTier =
+            try {
+                val am = context.getSystemService(ActivityManager::class.java)
+                ResourceTier.recommendFor(
+                    isLowRamDevice = am?.isLowRamDevice == true,
+                    memoryClassMb = am?.largeMemoryClass ?: 512,
+                )
+            } catch (_: Exception) {
+                ResourceTier.DAY
+            }
 
         private fun parseQuotas(
             csv: String,
@@ -1829,8 +1889,14 @@ class VpnController
                     resource.limits.appCategories[uid] ?: resource.classifier.classify(uid)
                 }
 
+                val categoryManual = settingsDataStore.categoryPercentsManual.first()
                 val conns = summaries.groupingBy { categoryOf(it.uid) }.fold(0L) { acc, item -> acc + item.conns }
-                val quotas = AutoTuner.quotasFromUsage(conns, resource.limits.quotas, resource.limits.limits)
+                val quotas =
+                    if (categoryManual) {
+                        null // 用户手动固定了分类配额, 自动优化不再碰
+                    } else {
+                        AutoTuner.quotasFromUsage(conns, resource.limits.quotas, resource.limits.limits)
+                    }
                 if (quotas != null) {
                     settingsDataStore.setCategoryPercents(
                         AppCategory.entries.joinToString(",") { quotas[it]?.percent?.toString() ?: "0" },
@@ -1845,20 +1911,26 @@ class VpnController
                         manualUids = resource.limits.manualAppUids,
                         categoryOf = categoryOf,
                         limits = resource.limits.limits,
+                        quotas = resource.limits.quotas,
                     )
                 caps.forEach { change ->
-                    resource.usage.setAppLimit(
-                        uid = change.uid,
-                        category = null,
-                        maxConns = if (change.create) change.maxConns else -1,
-                        source = AppLimitEntity.SOURCE_AUTO,
-                    )
+                    if (change.create) {
+                        resource.usage.setAppLimit(
+                            uid = change.uid,
+                            category = null,
+                            maxConns = change.maxConns,
+                            source = AppLimitEntity.SOURCE_AUTO,
+                        )
+                    } else {
+                        resource.usage.clearAppCap(change.uid, source = AppLimitEntity.SOURCE_AUTO)
+                    }
                 }
 
                 var recategorized = 0
                 for (summary in summaries) {
                     val unknown =
-                        !resource.limits.appCategories.containsKey(summary.uid) &&
+                        summary.uid !in resource.limits.manualAppUids &&
+                            !resource.limits.appCategories.containsKey(summary.uid) &&
                             resource.classifier.classify(summary.uid) == AppCategory.OTHER
                     if (unknown) {
                         val guess = AutoTuner.categoryForUnknown(summary)
@@ -1922,6 +1994,8 @@ class VpnController
                     if (!watchdogTightened) {
                         watchdogTightened = true
                         trimCaches()
+                        // 收紧到"当前活跃数": 现有连接不拆, 只拒新连接 (arbiter 取 min 后生效)
+                        resource.limits.setForcedMax(resource.arbiter.activeTotal().coerceAtLeast(1))
                         appLogThrottled(
                             "内存逼近档位上限 · PSS ${pssMb}MB / ${target}MB — 已裁剪缓存并收紧新连接",
                             level = LogLevel.WARNING,
@@ -1931,6 +2005,7 @@ class VpnController
                 }
                 pssMb < target * 80 / 100 && watchdogTightened -> {
                     watchdogTightened = false
+                    resource.limits.setForcedMax(0)
                     appLogThrottled(
                         "内存已回落 · PSS ${pssMb}MB / ${target}MB — 恢复档位上限",
                         level = LogLevel.INFO,
@@ -1948,7 +2023,8 @@ class VpnController
          */
         @Suppress("DEPRECATION") // onTrimMemory 的级别常量在 API 34 标记 deprecated, 但仍是最通用的判据
         fun handleMemoryPressure(level: Int) {
-            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) trimCaches()
+            // 只置标志: onTrimMemory 在主线程, 真正的淘汰 (O(n) 扫描 + 排序) 交给 100ms 巡检
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) trimRequested = true
         }
 
         /** 裁剪可选缓存 (看门狗/onTrimMemory 共用): 只降低"可丢"的数据, 不动连接。 */

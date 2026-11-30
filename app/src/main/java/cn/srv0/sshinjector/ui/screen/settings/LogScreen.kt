@@ -114,6 +114,7 @@ fun LogScreen(
     val routingAppliedTemplate = stringResource(R.string.log_routing_applied)
     val routingDisabledTemplate = stringResource(R.string.log_routing_applied_disabled)
     val routingFailedTemplate = stringResource(R.string.log_routing_failed)
+    val routingUnchangedTemplate = stringResource(R.string.routing_unchanged)
     val routingUndoLabel = stringResource(R.string.log_routing_undo)
     val routingMainExitLabel = stringResource(R.string.log_routing_main_exit)
 
@@ -134,6 +135,7 @@ fun LogScreen(
                 LogRoutingOutcome.APPLIED -> routingAppliedTemplate.format(message.domain)
                 LogRoutingOutcome.APPLIED_DISABLED -> routingDisabledTemplate.format(message.domain)
                 LogRoutingOutcome.FAILED -> routingFailedTemplate.format(message.domain)
+                LogRoutingOutcome.UNCHANGED -> routingUnchangedTemplate.format(message.domain)
             }
         val result =
             snackbarHostState.showSnackbar(

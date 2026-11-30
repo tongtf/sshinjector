@@ -49,10 +49,10 @@ class SettingsDataStore
             private val KEY_RESOURCE_TIER = stringPreferencesKey("resource_tier")
             private val KEY_CATEGORY_PERCENTS = stringPreferencesKey("category_percents")
             private val KEY_CUSTOM_MAX_CONNS = intPreferencesKey("custom_max_conns")
-            private val KEY_CUSTOM_BACKGROUND_RATE = intPreferencesKey("custom_background_rate")
 
             /** 自动优化总开关 (默认开): 分类配额/单应用上限/未知应用分类都由系统按用量自动调整。 */
             private val KEY_AUTO_OPTIMIZE = booleanPreferencesKey("resource_auto_optimize")
+            private val KEY_CATEGORY_PERCENTS_MANUAL = booleanPreferencesKey("category_percents_manual")
 
             // 以下三键是"统计生成"的名单 (P1), 与用户手写规则**分键存放**:
             // 这样"移出"永远是精确删行/删元素, 绝不会误删用户手写规则 (设计 §8.0 纪律 ①)。
@@ -201,6 +201,10 @@ class SettingsDataStore
         val resourceTier: Flow<String> =
             context.dataStore.data.map { it[KEY_RESOURCE_TIER] ?: "DAY" }
 
+        /** 用户**显式选过**的档位; null = 没选过 (首次连接按设备能力自动推荐)。 */
+        val resourceTierOrNull: Flow<String?> =
+            context.dataStore.data.map { it[KEY_RESOURCE_TIER] }
+
         /** 分类配额百分比 CSV (AppCategory 顺序); 空 = 用档位默认。 */
         val categoryPercents: Flow<String> =
             context.dataStore.data.map { it[KEY_CATEGORY_PERCENTS].orEmpty() }
@@ -209,13 +213,16 @@ class SettingsDataStore
         val customMaxConnections: Flow<Int?> =
             context.dataStore.data.map { it[KEY_CUSTOM_MAX_CONNS] }
 
-        /** 自定义档的后台带宽百分比; null = 跟 DAY。 */
-        val customBackgroundRate: Flow<Int?> =
-            context.dataStore.data.map { it[KEY_CUSTOM_BACKGROUND_RATE] }
-
         /** 自动优化总开关 (无键 = 开)。 */
         val autoOptimize: Flow<Boolean> =
             context.dataStore.data.map { it[KEY_AUTO_OPTIMIZE] ?: true }
+
+        /**
+         * 分类配额是否被用户手动固定 (任一滑块改动即置位)。
+         * 置位后自动优化**不再调整分类配额**, 直到用户点「恢复自动」。
+         */
+        val categoryPercentsManual: Flow<Boolean> =
+            context.dataStore.data.map { it[KEY_CATEGORY_PERCENTS_MANUAL] ?: false }
 
         /** 附加出口降级时是否回退 default (无键 = true)。 */
         val multiExitFailoverEnabled: Flow<Boolean> =
@@ -271,6 +278,18 @@ class SettingsDataStore
             context.dataStore.edit { it[KEY_AUTO_OPTIMIZE] = enabled }
         }
 
+        suspend fun setCategoryPercentsManual(manual: Boolean) {
+            context.dataStore.edit { it[KEY_CATEGORY_PERCENTS_MANUAL] = manual }
+        }
+
+        /** 恢复自动: 清掉手动固定标志与手动 CSV, 下一次连接由自动优化重新分配。 */
+        suspend fun clearCategoryPercents() {
+            context.dataStore.edit {
+                it.remove(KEY_CATEGORY_PERCENTS_MANUAL)
+                it.remove(KEY_CATEGORY_PERCENTS)
+            }
+        }
+
         suspend fun setResourceTier(tier: String) {
             context.dataStore.edit { it[KEY_RESOURCE_TIER] = tier }
         }
@@ -282,12 +301,6 @@ class SettingsDataStore
         suspend fun setCustomMaxConnections(value: Int?) {
             context.dataStore.edit {
                 if (value == null) it.remove(KEY_CUSTOM_MAX_CONNS) else it[KEY_CUSTOM_MAX_CONNS] = value
-            }
-        }
-
-        suspend fun setCustomBackgroundRate(value: Int?) {
-            context.dataStore.edit {
-                if (value == null) it.remove(KEY_CUSTOM_BACKGROUND_RATE) else it[KEY_CUSTOM_BACKGROUND_RATE] = value
             }
         }
 

@@ -44,6 +44,12 @@ class RoutingRuleEditor
             exitId: String,
         ): ApplyResult = edit { text -> RoutingRuleText.upsertDomain(text, domain, exitId) }
 
+        /**
+         * 行级/整段改写入口 (出口改名、删除出口时批量改规则)。
+         * **所有对 `multi_exit_rules` 的写都必须经过这里** —— 直接 `setMultiExitRules` 会绕过互斥锁。
+         */
+        suspend fun editText(transform: (String) -> String): ApplyResult = edit(transform)
+
         /** 整段替换 (导入/简单模式保存); 返回应用前文本供撤销。 */
         suspend fun replaceText(text: String): ApplyResult = edit { _ -> text }
 

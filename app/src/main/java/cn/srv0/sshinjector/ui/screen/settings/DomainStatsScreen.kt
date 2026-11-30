@@ -97,6 +97,7 @@ fun DomainStatsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf<String?>(null) }
+    var confirmClear by remember { mutableStateOf(false) }
     val snackbarHost = remember { SnackbarHostState() }
 
     // 一次性结果文案在组合作用域解析 (lint: 不允许用 LocalContext 查资源)
@@ -112,6 +113,7 @@ fun DomainStatsScreen(
     val routingAppliedDisabled = stringResource(R.string.domain_routing_applied_disabled)
     val routingFailed = stringResource(R.string.domain_routing_failed)
     val routingFailedApply = stringResource(R.string.domain_routing_failed_apply)
+    val routingUnchanged = stringResource(R.string.routing_unchanged)
     val routingUndo = stringResource(R.string.domain_routing_undo)
 
     LaunchedEffect(state.routingMessage) {
@@ -122,6 +124,7 @@ fun DomainStatsScreen(
                 DomainStatsViewModel.MSG_ROUTING_APPLIED_DISABLED -> routingAppliedDisabled
                 DomainStatsViewModel.MSG_ROUTING_FAILED -> routingFailed
                 DomainStatsViewModel.MSG_ROUTING_FAILED_APPLY -> routingFailedApply
+                DomainStatsViewModel.MSG_ROUTING_UNCHANGED -> routingUnchanged
                 else -> null
             }
         if (text == null) {
@@ -178,6 +181,27 @@ fun DomainStatsScreen(
         AppUidProbeDialog(text = probeText, onDismiss = { viewModel.consumeAppUidProbe() })
     }
 
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text(stringResource(R.string.domain_stats_clear)) },
+            text = { Text(stringResource(R.string.domain_stats_clear_confirm)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClear = false
+                        viewModel.clear()
+                    },
+                ) { Text(stringResource(android.R.string.ok)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -205,7 +229,7 @@ fun DomainStatsScreen(
                     IconButton(
                         onClick = {
                             expanded = null
-                            viewModel.clear()
+                            confirmClear = true
                         },
                     ) {
                         Icon(

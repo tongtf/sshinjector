@@ -109,14 +109,8 @@ data class ProfileLimits(
     val dnsCacheMax: Int,
     /** 应用内日志页条数上限。 */
     val logUiMax: Int,
-    /** 日志 replay 缓存条数上限。 */
-    val logReplayMax: Int,
     /** TunWriter 队列容量 (条目)。 */
     val tunQueueMax: Int,
-    /** 后台应用可用的全局带宽百分比 (0 = 不限)。 */
-    val backgroundRatePercent: Int,
-    /** 空闲回收阈值 (只在前台/推送豁免之外生效; 0 = 不主动回收)。 */
-    val idleReapMs: Long,
     /** 看门狗目标 PSS (MB)。 */
     val targetPssMb: Int,
 ) {
@@ -124,18 +118,20 @@ data class ProfileLimits(
      * 单连接最坏 Java 缓冲 (字节): 管道 + 回程缓存 + 上行缓存 + 回程读缓冲 + 发送队列。
      * 只用于预算展示与看门狗预估, **不是**实际预分配 (管道按需增长)。
      */
-    fun worstBytesPerConnection(): Long =
-        sshPipeBytes.toLong() +
-            pendingReturnBytes +
-            pendingUpstreamBytes +
-            relayBufferBytes +
-            sshSendQueue.toLong() * 1460L +
-            2048L
+    fun worstBytesPerConnection(): Long {
+        // 上行队列受客户端接收窗口约束: 槽数 × 每槽最大块 只是上界, 实际不会超过通告窗口。
+        val uplinkBound = minOf(sshSendQueue.toLong() * relayBufferBytes, 65535L shl windowScale)
+        // 两个阶段互斥 (此前/建连中 vs 稳态), 取较大者而不是相加 —— 相加会高估一倍以上,
+        // 而"最坏估算 ≤ 目标 PSS"的测试必须反映真实可达上界。
+        val steady = sshPipeBytes.toLong() + relayBufferBytes + uplinkBound
+        val startup = pendingReturnBytes + pendingUpstreamBytes + sshPipeBytes.toLong()
+        return maxOf(steady, startup) + 2048L
+    }
 
     /** 全局缓存/日志结构的最坏占用 (MB, 粗略: 0.2KB/条 + DNS 缓存 2KB/条)。 */
     fun worstGlobalCachesMb(): Int {
-        val entries = domainStatsMax + fakeIpMapMax * 2L + realIpMapMax + logUiMax + logReplayMax + tunQueueMax
-        val bytes = entries * 200L + dnsCacheMax * 2048L
+        val entries = domainStatsMax + fakeIpMapMax * 2L + realIpMapMax + logUiMax + tunQueueMax
+        val bytes = entries * 200L + dnsCacheMax * 2048L + tunQueueMax.toLong() * RETURN_BATCH_BYTES
         return (bytes / BYTES_PER_MB).toInt()
     }
 
@@ -173,66 +169,63 @@ data class ProfileLimits(
     companion object {
         private const val BYTES_PER_MB = 1024L * 1024L
 
+        /** TunWriter 队列里一条 = 一批回程段 (RETURN_BATCH_PACKETS=64 × ~1460B)。 */
+        private const val RETURN_BATCH_BYTES = 64L * 1460L
+
         val LITE_LIMITS =
             ProfileLimits(
                 maxConnections = 48,
-                sshPipeBytes = 128 * 1024,
+                // 1MB 是"JSch 单读线程 + 慢消费者"的历史安全值 (32KB 会把整条会话冻死);
+                // 低档也不能低于它 —— 省下的 0.9MB/连接不值得换一次会话级冻结
+                sshPipeBytes = 1 shl 20,
                 windowScale = 2,
                 pendingReturnBytes = 256 * 1024,
                 pendingUpstreamBytes = 128 * 1024,
                 relayBufferBytes = 16 * 1024,
-                sshSendQueue = 16,
+                // 128 段是实测下限: 64 段时下行一堵就出现上行重传风暴 (1 分钟 16MB 上行 / 0.4MB 下行)
+                sshSendQueue = 128,
                 domainStatsMax = 4000,
                 fakeIpMapMax = 4096,
                 realIpMapMax = 2048,
                 dnsCacheMax = 128,
                 logUiMax = 600,
-                logReplayMax = 300,
                 tunQueueMax = 128,
-                backgroundRatePercent = 40,
-                idleReapMs = 120_000L,
-                targetPssMb = 250,
+                targetPssMb = 300,
             )
 
         val DAY_LIMITS =
             ProfileLimits(
                 maxConnections = 96,
-                sshPipeBytes = 256 * 1024,
+                sshPipeBytes = 1 shl 20,
                 windowScale = 3,
                 pendingReturnBytes = 512 * 1024,
                 pendingUpstreamBytes = 256 * 1024,
                 relayBufferBytes = 32 * 1024,
-                sshSendQueue = 32,
+                sshSendQueue = 128,
                 domainStatsMax = 8000,
                 fakeIpMapMax = 8192,
                 realIpMapMax = 4096,
                 dnsCacheMax = 256,
                 logUiMax = 1000,
-                logReplayMax = 300,
                 tunQueueMax = 128,
-                backgroundRatePercent = 20,
-                idleReapMs = 180_000L,
                 targetPssMb = 400,
             )
 
         val BULK_LIMITS =
             ProfileLimits(
                 maxConnections = 144,
-                sshPipeBytes = 512 * 1024,
+                sshPipeBytes = 1 shl 20,
                 windowScale = 3,
                 pendingReturnBytes = 512 * 1024,
-                pendingUpstreamBytes = 512 * 1024,
+                pendingUpstreamBytes = 256 * 1024,
                 relayBufferBytes = 64 * 1024,
-                sshSendQueue = 64,
+                sshSendQueue = 128,
                 domainStatsMax = 20000,
                 fakeIpMapMax = 16384,
                 realIpMapMax = 8192,
                 dnsCacheMax = 512,
                 logUiMax = 2000,
-                logReplayMax = 500,
                 tunQueueMax = 256,
-                backgroundRatePercent = 10,
-                idleReapMs = 0L,
                 targetPssMb = 500,
             )
 

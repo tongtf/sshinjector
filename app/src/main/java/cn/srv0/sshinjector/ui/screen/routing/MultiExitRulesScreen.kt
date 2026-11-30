@@ -54,7 +54,9 @@ import cn.srv0.sshinjector.domain.vpn.routing.RuleIssue
 import cn.srv0.sshinjector.domain.vpn.routing.SimpleRoutingPolicyCodec
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.screen.whitelist.InstalledApp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,6 +85,11 @@ fun MultiExitRulesScreen(
     var testResult by remember { mutableStateOf<RoutingProbe.Evaluation?>(null) }
     var showAppPicker by remember { mutableStateOf(false) }
     var showDomainDialog by remember { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
+    val requestBack = {
+        if (state.dirty) showDiscardDialog = true else onBack()
+    }
+    androidx.activity.compose.BackHandler(enabled = state.dirty) { showDiscardDialog = true }
 
     // 一次性提示: ViewModel 只存**资源键名**, 文案在这里解析 (i18n 硬要求: 不许硬编码中文)
     val savedLabel = stringResource(R.string.routing_saved)
@@ -92,6 +99,7 @@ fun MultiExitRulesScreen(
     val importFailedLabel = stringResource(R.string.routing_import_failed)
     val exportOkLabel = stringResource(R.string.routing_export_ok)
     val exportFailedLabel = stringResource(R.string.routing_export_failed)
+    val saveFailedLabel = stringResource(R.string.routing_save_failed)
 
     LaunchedEffect(state.message) {
         val code = state.message ?: return@LaunchedEffect
@@ -101,6 +109,7 @@ fun MultiExitRulesScreen(
                 MultiExitRulesViewModel.MSG_SIMPLE_UNSUPPORTED -> unsupportedLabel
                 MultiExitRulesViewModel.MSG_DOMAIN_INVALID -> domainInvalidLabel
                 MultiExitRulesViewModel.MSG_IMPORT_OK -> importOkLabel
+                MultiExitRulesViewModel.MSG_SAVE_FAILED -> saveFailedLabel
                 else -> null
             }
         if (text != null) Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
@@ -112,27 +121,58 @@ fun MultiExitRulesScreen(
     val exportLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
-            val ok =
-                runCatching {
-                    val text = viewModel.exportText()
-                    context.contentResolver.openOutputStream(uri)?.use { stream ->
-                        stream.write(text.toByteArray(Charsets.UTF_8))
-                    } ?: error("openOutputStream returned null")
-                }.isSuccess
-            Toast.makeText(context, if (ok) exportOkLabel else exportFailedLabel, Toast.LENGTH_SHORT).show()
+            // SAF 可能是云盘/远程 provider: 读写必须离开主线程 (审计 P2)
+            scope.launch {
+                val ok =
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            val text = viewModel.exportText()
+                            context.contentResolver.openOutputStream(uri)?.use { stream ->
+                                stream.write(text.toByteArray(Charsets.UTF_8))
+                            } ?: error("openOutputStream returned null")
+                        }.isSuccess
+                    }
+                Toast.makeText(context, if (ok) exportOkLabel else exportFailedLabel, Toast.LENGTH_SHORT).show()
+            }
         }
 
     // 导入: 上限 64KB, 超出视为失败 (规则文本正常只有几 KB, 大文件一定是选错了)
     val importLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
-            val text = runCatching { readTextLimited(context, uri, MAX_IMPORT_BYTES) }.getOrNull()
-            if (text == null) {
-                Toast.makeText(context, importFailedLabel, Toast.LENGTH_SHORT).show()
-            } else {
-                viewModel.applyImportedText(text)
+            scope.launch {
+                val text =
+                    withContext(Dispatchers.IO) {
+                        runCatching { readTextLimited(context, uri, MAX_IMPORT_BYTES) }.getOrNull()
+                    }
+                if (text == null) {
+                    Toast.makeText(context, importFailedLabel, Toast.LENGTH_SHORT).show()
+                } else {
+                    viewModel.applyImportedText(text)
+                }
             }
         }
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text(stringResource(R.string.routing_discard_title)) },
+            text = { Text(stringResource(R.string.routing_discard_message)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDiscardDialog = false
+                        onBack()
+                    },
+                ) { Text(stringResource(R.string.routing_discard_confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardDialog = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
 
     val appNames = remember(state.apps) { state.apps.associate { it.packageName to it.name } }
 
@@ -140,7 +180,7 @@ fun MultiExitRulesScreen(
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.multi_exit_rules)) },
-                navigationIcon = { BackNavIcon(onBack) },
+                navigationIcon = { BackNavIcon(requestBack) },
                 actions = {
                     TextButton(onClick = { viewModel.save() }, enabled = state.canSave) {
                         Text(stringResource(R.string.multi_exit_save))

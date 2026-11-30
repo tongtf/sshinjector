@@ -72,6 +72,18 @@ class ResourceLimits
             lastAutoSummary = summary
         }
 
+        /**
+         * 看门狗收紧的临时连接上限 (0 = 不限制)。**只由 [ResourceArbiter] 在准入时取 min** ——
+         * 不去重建 `ConnectionBudget` (它每会话固定, 重建会丢 permit 计数)。
+         */
+        @Volatile
+        var forcedMaxConnections: Int = 0
+            private set
+
+        fun setForcedMax(limit: Int) {
+            forcedMaxConnections = limit.coerceAtLeast(0)
+        }
+
         /** 应用一档配置; [quotas] 为空时用档位默认。 */
         fun apply(
             tier: ResourceTier,
@@ -87,14 +99,12 @@ class ResourceLimits
         }
 
         /** 快照里用的短摘要: 目标 PSS 已由 `内存 PSS x/target` 表达, 这里不重复。 */
-        fun snapshotText(): String =
-            "档位 ${state.tier.name.lowercase()} · 并发 ${state.limits.maxConnections} · " +
-                "后台带宽 ${state.limits.backgroundRatePercent}%"
+        fun snapshotText(): String = "档位 ${state.tier.name.lowercase()} · 并发 ${state.limits.maxConnections}"
 
         /** 当前配置的一句话摘要 (连接日志用)。 */
         fun summary(): String =
             "档位 ${state.tier.name.lowercase()} · 并发 ${state.limits.maxConnections} · " +
-                "目标 PSS ${state.limits.targetPssMb}MB · 后台带宽 ${state.limits.backgroundRatePercent}%"
+                "目标 PSS ${state.limits.targetPssMb}MB"
 
         private data class State(
             val tier: ResourceTier,

@@ -4,6 +4,8 @@ import cn.srv0.sshinjector.data.local.dao.AppUsageDao
 import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
 import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
 import cn.srv0.sshinjector.domain.model.AppCategory
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
@@ -47,6 +49,9 @@ class AppUsageStore
             var activeMs: Long = 0,
         )
 
+        /** 所有 limits 写/flush 串行化: setAppLimit 是"读旧行 → 合并 → upsert", 并发会互相覆盖。 */
+        private val writeLock = Mutex()
+
         private val pending = ConcurrentHashMap<Int, Acc>()
         private val peakByUid = ConcurrentHashMap<Int, Int>()
 
@@ -84,7 +89,11 @@ class AppUsageStore
             val now = System.currentTimeMillis()
             val rows = HashMap<Int, Acc>(pending.size)
             pending.keys.toList().forEach { uid ->
-                pending.remove(uid)?.let { rows[uid] = it }
+                // 与 recordClose 的 synchronized(acc) 对齐: 先取快照再 identity remove,
+                // 避免"取走后迟到的 += 落在已取走的对象上"导致这条连接用量永久丢失
+                val acc = pending[uid] ?: return@forEach
+                val snapshot = synchronized(acc) { Acc(acc.up, acc.down, acc.conns, acc.activeMs) }
+                if (pending.remove(uid, acc)) rows[uid] = snapshot
             }
             val peaks = HashMap<Int, Int>(peakByUid.size)
             peakByUid.keys.toList().forEach { uid ->
@@ -97,40 +106,48 @@ class AppUsageStore
          * 把内存累计刷进 Room。失败只记日志 (统计不是功能可用性的一部分, 不能影响隧道)。
          * 90 天保留策略每天执行一次。
          */
-        suspend fun flush() {
-            val (rows, peaks, now) = drain()
-            if (rows.isEmpty() && peaks.isEmpty()) return
-            val day = todayKey()
-            val uids = rows.keys + peaks.keys
-            uids.forEach { uid ->
-                val acc = rows[uid]
-                val peak = peaks[uid] ?: 0
-                if (acc == null && peak <= 0) return@forEach
-                dao.add(
-                    uid = uid,
-                    day = day,
-                    up = acc?.up ?: 0,
-                    down = acc?.down ?: 0,
-                    conns = acc?.conns ?: 0,
-                    peak = peak,
-                    activeMs = acc?.activeMs ?: 0,
-                    pkg = null,
-                    now = now,
-                )
+        suspend fun flush() =
+            writeLock.withLock {
+                flushLocked()
             }
+
+        private suspend fun flushLocked() {
+            val day = todayKey()
+            // 保留/有界清理**不能**被"本窗口没有新用量"跳过: 否则连续几天没连接时表会长期超限
             if (day != lastRetentionDay) {
-                lastRetentionDay = day
-                // 用日期运算算截止日: yyyyMMdd 是整数, 直接减天数会在跨月时算错 (20260131 - 89)
                 val cutoff = dayKey(LocalDate.now().minusDays(RETENTION_DAYS.toLong() - 1))
                 dao.deleteBefore(cutoff)
-                // 兜底: 应用数 × 天数仍可能超过上限 (长期使用/多用户), 超了就从最旧的一天整天删,
-                // 保证统计表**有界**而不是"永远不会无限增长"这种口头承诺。
                 var rows = dao.countAll()
                 var guard = 0
                 while (rows > MAX_ROWS && guard < MAX_TRIM_DAYS_PER_CYCLE) {
                     if (dao.deleteOldestDay() <= 0) break
                     rows = dao.countAll()
                     guard++
+                }
+                lastRetentionDay = day // 清理成功后才置位, 失败下次重试
+            }
+            val (rows, peaks, now) = drain()
+            if (rows.isEmpty() && peaks.isEmpty()) return
+            val uids = rows.keys + peaks.keys
+            uids.forEach { uid ->
+                val acc = rows[uid]
+                val peak = peaks[uid] ?: 0
+                if (acc == null && peak <= 0) return@forEach
+                try {
+                    dao.add(
+                        uid = uid,
+                        day = day,
+                        up = acc?.up ?: 0,
+                        down = acc?.down ?: 0,
+                        conns = acc?.conns ?: 0,
+                        peak = peak,
+                        activeMs = acc?.activeMs ?: 0,
+                        pkg = null,
+                        now = now,
+                    )
+                } catch (_: Exception) {
+                    // 写失败不能丢数据: 回填内存, 下一次 30s 巡检再试 (统计不是功能可用性的一部分)
+                    requeue(uid, acc, peak)
                 }
             }
         }
@@ -145,16 +162,15 @@ class AppUsageStore
                 .sortedByDescending { it.totalBytes }
         }
 
-        /** 今日快照 (设置页展示用, 不落盘)。 */
-        fun pendingSummary(): Map<Int, Long> =
-            pending.entries.associate { (uid, acc) ->
-                uid to synchronized(acc) { acc.up + acc.down }
-            }
-
         suspend fun loadLimits(): List<AppLimitEntity> = dao.limits()
 
         /** 读 DB 覆盖并下发到 [ResourceLimits] (连接时 + 改完调用)。 */
-        suspend fun refreshLimits() {
+        suspend fun refreshLimits() =
+            writeLock.withLock {
+                refreshLimitsLocked()
+            }
+
+        private suspend fun refreshLimitsLocked() {
             val rows = dao.limits()
             limits.setAppCaps(
                 rows.filter { it.maxConns > 0 }.associate { it.uid to it.maxConns },
@@ -170,23 +186,42 @@ class AppUsageStore
         }
 
         /**
-         * 手动设置单应用限制 (P3 的手动入口)。
+         * 写一条单应用覆盖 (合并语义)。
          *
-         * @param category null = 跟随自动分类
-         * @param maxConns <= 0 = 跟随分类配额
+         * @param clearCap true = 明确清除上限 (与"未指定"区分: `maxConns<=0` 只是不改)
+         * @param clearCategory true = 明确清除分类覆盖 (回到自动分类)
+         * 二者都为空 → 删除整行。
          */
+        @Suppress("LongParameterList") // 写一个覆盖行: uid/分类/上限/来源/两个 clear 标志
         suspend fun setAppLimit(
             uid: Int,
             category: AppCategory?,
             maxConns: Int,
             source: String = AppLimitEntity.SOURCE_MANUAL,
-        ) {
-            if (uid < 0) return
+            clearCap: Boolean = false,
+            clearCategory: Boolean = false,
+        ) = writeLock.withLock {
+            if (uid < 0) return@withLock
             val existing = dao.limits().firstOrNull { it.uid == uid }
-            // 合并语义: 只改分类 (maxConns<=0) 或只改上限 (category=null) 时保留另一半,
-            // 否则"自动分类"会把用户设的上限清掉、"自动上限"会把用户指定的分类清掉。
-            val mergedCategory = category?.name ?: existing?.category
-            val mergedMax = if (maxConns > 0) maxConns else (existing?.maxConns ?: -1).coerceAtLeast(-1)
+            // 自动优化不得把手动行降级成 AUTO (重点: 只设了上限、分类跟随的手动行)
+            val effectiveSource =
+                if (existing?.source == AppLimitEntity.SOURCE_MANUAL && source == AppLimitEntity.SOURCE_AUTO) {
+                    AppLimitEntity.SOURCE_MANUAL
+                } else {
+                    source
+                }
+            val mergedCategory =
+                when {
+                    clearCategory -> null
+                    category != null -> category.name
+                    else -> existing?.category
+                }
+            val mergedMax =
+                when {
+                    clearCap -> -1
+                    maxConns > 0 -> maxConns
+                    else -> (existing?.maxConns ?: -1).coerceAtLeast(-1)
+                }
             if (mergedCategory == null && mergedMax <= 0) {
                 dao.deleteLimits(listOf(uid))
             } else {
@@ -196,29 +231,54 @@ class AppUsageStore
                             uid = uid,
                             category = mergedCategory,
                             maxConns = mergedMax,
-                            source = source,
+                            source = effectiveSource,
                             updatedAt = System.currentTimeMillis(),
                         ),
                     ),
                 )
             }
-            refreshLimits()
+            refreshLimitsLocked()
         }
 
+        /** 只清上限、保留分类覆盖 (UI 的「清除上限」/ 自动撤销)。 */
+        suspend fun clearAppCap(
+            uid: Int,
+            source: String = AppLimitEntity.SOURCE_MANUAL,
+        ) {
+            setAppLimit(uid = uid, category = null, maxConns = -1, source = source, clearCap = true)
+        }
+
+        /** 旧入口: 只改上限, 保留分类 (推荐值应用)。 */
         suspend fun setLimit(
             uid: Int,
             maxConns: Int,
         ) {
-            dao.upsertLimits(
-                listOf(AppLimitEntity(uid = uid, maxConns = maxConns, updatedAt = System.currentTimeMillis())),
-            )
-            refreshLimits()
+            setAppLimit(uid = uid, category = null, maxConns = maxConns)
         }
 
-        suspend fun clearLimits(uids: List<Int>) {
-            if (uids.isEmpty()) return
-            dao.deleteLimits(uids)
-            refreshLimits()
+        suspend fun clearLimits(uids: List<Int>) =
+            writeLock.withLock {
+                if (uids.isEmpty()) return@withLock
+                dao.deleteLimits(uids)
+                refreshLimitsLocked()
+            }
+
+        /** 写失败回填 (只在 writeLock 内调用; recordClose 可能并发新建条目, 用 compute 合并)。 */
+        private fun requeue(
+            uid: Int,
+            acc: Acc?,
+            peak: Int,
+        ) {
+            if (acc != null) {
+                val target = pending.computeIfAbsent(uid) { Acc() }
+                synchronized(target) {
+                    target.up += acc.up
+                    target.down += acc.down
+                    target.conns += acc.conns
+                    target.activeMs += acc.activeMs
+                }
+            }
+            if (peak > 0) peakByUid.merge(uid, peak) { a, b -> if (a >= b) a else b }
         }
 
         private fun aggregate(
@@ -251,8 +311,5 @@ class AppUsageStore
             fun todayKey(): Int = dayKey(LocalDate.now())
 
             private fun dayKey(date: LocalDate): Int = date.format(DAY_FORMAT).toInt()
-
-            /** 仅供单测/UI 展示。 */
-            fun retentionDays(): Int = RETENTION_DAYS
         }
     }

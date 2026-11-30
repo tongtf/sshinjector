@@ -1065,6 +1065,15 @@ private class Socks5Connection(
                         }
                     }
                 }
+                // 会话在两次迭代之间掉线时 while 条件直接为 false 退出 —— 既没有 read==-1
+                // 也没有异常, 若不管这条连接会一直挂到 300s 超时 (且不发 FIN/RST)。
+                // remove-and-invoke 保证与 EOF/close 路径恰好一次。
+                if (state == SocksState.Relaying) {
+                    reportEmptyChannelCloseIfNeeded(tunnel)
+                    val eof = if (tunnel.transportAlive) TargetEof.LOCAL_ABORT else TargetEof.SESSION_LOST
+                    pendingTargetEofCallbacksRef?.remove(tunCallbackKey)?.invoke(eof)
+                    this@Socks5Connection.closeWhenReturnFlushed()
+                }
             } catch (e: Exception) {
                 Log.e("Socks5Connection", "[conn=$id] relayFromTarget error: ${e.message}", e)
                 VpnController.appLogThrottled(

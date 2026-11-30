@@ -81,7 +81,7 @@ open class SshIoDispatcher
             private const val CORE_THREADS = 16
 
             // Bulk 档连接上限 144 + 24 条建连/回程余量; 线程懒创建 + 空闲 60s 回收
-            private const val MAX_THREADS = 176
+            const val MAX_THREADS = 176
 
             private const val SSH_THREAD_STACK_BYTES = 256L * 1024L
             private const val KEEP_ALIVE_SECONDS = 60L

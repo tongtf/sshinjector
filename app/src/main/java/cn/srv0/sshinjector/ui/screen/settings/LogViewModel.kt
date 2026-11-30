@@ -53,6 +53,9 @@ enum class LogRoutingOutcome {
     APPLIED,
     APPLIED_DISABLED,
     FAILED,
+
+    /** 规则文本无变化 (已指向同一出口): 不置撤销, 只给中性提示。 */
+    UNCHANGED,
 }
 
 /**
@@ -82,6 +85,7 @@ class LogViewModel
         private val routingRuleEditor: RoutingRuleEditor,
         proxyExitRepository: ProxyExitRepository,
         settingsDataStore: SettingsDataStore,
+        private val limits: cn.srv0.sshinjector.domain.vpn.ResourceLimits,
     ) : ViewModel() {
         private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
         val entries = _entries.asStateFlow()
@@ -118,7 +122,8 @@ class LogViewModel
                     val domain = LogDomainParser.domainOf(line.message)
                     _entries.update { list ->
                         val next = list + LogEntry(line.timestamp, line.level, line.message, domain)
-                        if (next.size > MAX_ENTRIES) next.takeLast(MAX_ENTRIES) else next
+                        val cap = limits.limits.logUiMax
+                        if (next.size > cap) next.takeLast(cap) else next
                     }
                 }
             }
@@ -151,10 +156,16 @@ class LogViewModel
             viewModelScope.launch {
                 try {
                     val result = routingRuleEditor.upsertDomain(target, exit)
+                    _routingEnabled.value = result.enabled
+                    if (!result.changed) {
+                        previousRulesText = null
+                        _routingCanUndo.value = false
+                        emitRoutingMessage(LogRoutingOutcome.UNCHANGED, target)
+                        return@launch
+                    }
                     previousRulesText = result.previousText
                     lastAppliedDomain = target
                     _routingCanUndo.value = true
-                    _routingEnabled.value = result.enabled
                     emitRoutingMessage(
                         if (result.enabled) LogRoutingOutcome.APPLIED else LogRoutingOutcome.APPLIED_DISABLED,
                         target,
@@ -246,9 +257,5 @@ class LogViewModel
         ) {
             messageToken += 1
             _routingMessage.value = LogRoutingMessage(messageToken, outcome, domain)
-        }
-
-        companion object {
-            private const val MAX_ENTRIES = 2000
         }
     }

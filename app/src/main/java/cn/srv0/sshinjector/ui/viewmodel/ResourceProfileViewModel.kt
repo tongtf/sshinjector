@@ -10,7 +10,9 @@ import cn.srv0.sshinjector.domain.model.ProfileLimits
 import cn.srv0.sshinjector.domain.model.ResourceTier
 import cn.srv0.sshinjector.domain.vpn.AppUsageStore
 import cn.srv0.sshinjector.domain.vpn.AppUsageSummary
+import cn.srv0.sshinjector.domain.vpn.CategoryQuotaMath
 import cn.srv0.sshinjector.domain.vpn.ResourceLimits
+import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
 import cn.srv0.sshinjector.domain.vpn.UsageRecommendation
 import cn.srv0.sshinjector.ui.screen.settings.AppUidLabels
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -48,7 +50,6 @@ data class ResourceUiState(
     val limits: ProfileLimits = ResourceTier.DAY.preset(),
     val quotas: Map<AppCategory, CategoryQuota> = ResourceTier.DAY.defaultQuotas(),
     val customMaxConns: Int = ResourceTier.DAY.preset().maxConnections,
-    val customBackgroundRate: Int = ResourceTier.DAY.preset().backgroundRatePercent,
     val usage: List<AppUsageSummary> = emptyList(),
     val appCaps: Map<Int, Int> = emptyMap(),
     val recommendations: List<cn.srv0.sshinjector.domain.vpn.AppRecommendation> = emptyList(),
@@ -56,6 +57,8 @@ data class ResourceUiState(
     val installedApps: List<InstalledAppUi> = emptyList(),
     val autoOptimize: Boolean = true,
     val autoSummary: String = "",
+    val categoryManual: Boolean = false,
+    val uidLabels: Map<Int, String> = emptyMap(),
     val busy: Boolean = false,
 )
 
@@ -92,10 +95,9 @@ class ResourceProfileViewModel
             viewModelScope.launch {
                 val base = tier.preset()
                 val customMax = settings.customMaxConnections.first() ?: base.maxConnections
-                val customBg = settings.customBackgroundRate.first() ?: base.backgroundRatePercent
                 val applied =
                     if (tier == ResourceTier.CUSTOM) {
-                        base.copy(maxConnections = customMax, backgroundRatePercent = customBg)
+                        base.copy(maxConnections = customMax)
                     } else {
                         base
                     }
@@ -108,7 +110,6 @@ class ResourceProfileViewModel
                         limits = applied,
                         quotas = quotas,
                         customMaxConns = customMax,
-                        customBackgroundRate = customBg,
                     )
                 refresh()
             }
@@ -116,24 +117,13 @@ class ResourceProfileViewModel
 
         fun setCustomConnections(value: Int) {
             viewModelScope.launch {
-                val v = value.coerceIn(24, 256)
+                val v = value.coerceIn(CUSTOM_MIN, SshIoDispatcher.MAX_THREADS)
                 settings.setCustomMaxConnections(v)
                 val current = _state.value
                 val applied = current.limits.copy(maxConnections = v)
                 val quotas = quotasFor(current.tier, applied)
                 limits.apply(current.tier, applied, quotas)
                 _state.value = current.copy(limits = applied, quotas = quotas, customMaxConns = v)
-            }
-        }
-
-        fun setCustomBackgroundRate(value: Int) {
-            viewModelScope.launch {
-                val v = value.coerceIn(0, 100)
-                settings.setCustomBackgroundRate(v)
-                val current = _state.value
-                val applied = current.limits.copy(backgroundRatePercent = v)
-                limits.apply(current.tier, applied, current.quotas)
-                _state.value = current.copy(limits = applied, customBackgroundRate = v)
             }
         }
 
@@ -147,16 +137,35 @@ class ResourceProfileViewModel
         ) {
             viewModelScope.launch {
                 val current = _state.value
-                val next = normalize(current.quotas, category, percent.coerceIn(MIN_PERCENT, 90))
+                val next =
+                    CategoryQuotaMath.normalize(
+                        current = current.quotas,
+                        target = category,
+                        requested = percent,
+                        maxConnections = current.limits.maxConnections,
+                    )
                 val quotas =
                     current.quotas.mapValues { (cat, quota) ->
                         quota.copy(percent = next[cat] ?: quota.percent)
                     }
+                // 任何滑块改动 = 用户手动固定分类配额, 自动优化从此不再调整 (审计 P1)
                 settings.setCategoryPercents(
                     AppCategory.entries.joinToString(",") { quotas[it]?.percent?.toString() ?: "0" },
                 )
+                settings.setCategoryPercentsManual(true)
                 limits.applyQuotas(quotas)
-                _state.value = current.copy(quotas = quotas)
+                _state.value = current.copy(quotas = quotas, categoryManual = true)
+            }
+        }
+
+        /** 恢复自动: 清掉手动固定, 回到当前档位的默认分类配额 (下次自动优化可再调)。 */
+        fun resetCategoryQuotas() {
+            viewModelScope.launch {
+                settings.clearCategoryPercents()
+                val current = _state.value
+                val quotas = current.tier.defaultQuotas()
+                limits.applyQuotas(quotas)
+                _state.value = current.copy(quotas = quotas, categoryManual = false)
             }
         }
 
@@ -172,7 +181,8 @@ class ResourceProfileViewModel
 
         fun clearLimit(uid: Int) {
             viewModelScope.launch {
-                usageStore.clearLimits(listOf(uid))
+                // 只清上限: 分类覆盖留给用户单独管理 (整行删除只在编辑框的「删除限制」)
+                usageStore.clearAppCap(uid)
                 refresh()
             }
         }
@@ -182,9 +192,17 @@ class ResourceProfileViewModel
             uid: Int,
             category: AppCategory?,
             maxConns: Int,
+            clearCap: Boolean = false,
+            clearCategory: Boolean = false,
         ) {
             viewModelScope.launch {
-                usageStore.setAppLimit(uid, category, maxConns)
+                usageStore.setAppLimit(
+                    uid = uid,
+                    category = category,
+                    maxConns = maxConns,
+                    clearCap = clearCap,
+                    clearCategory = clearCategory,
+                )
                 refresh()
             }
         }
@@ -231,16 +249,14 @@ class ResourceProfileViewModel
 
         private suspend fun refresh() {
             _state.value = _state.value.copy(busy = true)
-            val tier = ResourceTier.fromName(settings.resourceTier.first())
+            val tier =
+                settings.resourceTierOrNull.first()?.let(ResourceTier::fromName)
+                    ?: recommendedTierForDevice()
             val base = tier.preset()
             val customMax = settings.customMaxConnections.first()
-            val customBg = settings.customBackgroundRate.first()
             val limitsNow =
                 if (tier == ResourceTier.CUSTOM) {
-                    base.copy(
-                        maxConnections = customMax ?: base.maxConnections,
-                        backgroundRatePercent = customBg ?: base.backgroundRatePercent,
-                    )
+                    base.copy(maxConnections = customMax ?: base.maxConnections)
                 } else {
                     base
                 }
@@ -249,30 +265,41 @@ class ResourceProfileViewModel
             val usage = withContext(Dispatchers.Default) { usageStore.summaries(USAGE_DAYS) }
             val caps = limits.appCaps
             val recs = UsageRecommendation.recommend(usage, caps)
+            val limitRows = usageStore.loadLimits()
+            // PackageManager 是 binder IPC: 统一在 Default 线程预解析, 组合期只查 map
+            val uidLabels =
+                withContext(Dispatchers.Default) {
+                    (usage.map { it.uid } + limitRows.map { it.uid })
+                        .distinct()
+                        .associateWith { labels.label(it) }
+                }
             val appLimits =
-                usageStore.loadLimits().map { row ->
+                limitRows.map { row ->
                     AppLimitUi(
                         uid = row.uid,
-                        label = labels.label(row.uid),
+                        label = uidLabels[row.uid] ?: "uid ${row.uid}",
                         category = row.category?.let { AppCategory.fromName(it) },
                         autoCategory = classifier.classify(row.uid),
                         maxConns = row.maxConns,
                         source = row.source,
                     )
                 }
+            val manual = settings.categoryPercentsManual.first()
             _state.value =
                 ResourceUiState(
+                    installedApps = _state.value.installedApps,
                     tier = tier,
                     limits = limitsNow,
                     quotas = quotas,
                     customMaxConns = customMax ?: limitsNow.maxConnections,
-                    customBackgroundRate = customBg ?: limitsNow.backgroundRatePercent,
                     usage = usage,
                     appCaps = caps,
                     recommendations = recs,
                     appLimits = appLimits,
                     autoOptimize = settings.autoOptimize.first(),
                     autoSummary = limits.lastAutoSummary,
+                    categoryManual = manual,
+                    uidLabels = uidLabels,
                     busy = false,
                 )
         }
@@ -298,29 +325,20 @@ class ResourceProfileViewModel
             return if (limits.validateQuotas(quotas) == null) quotas else defaults
         }
 
-        private fun normalize(
-            quotas: Map<AppCategory, CategoryQuota>,
-            target: AppCategory,
-            newPercent: Int,
-        ): Map<AppCategory, Int> {
-            val others = AppCategory.entries.filter { it != target }
-            val remaining = (100 - newPercent).coerceAtLeast(others.size * MIN_PERCENT)
-            val oldSum = others.sumOf { quotas[it]?.percent ?: MIN_PERCENT }.coerceAtLeast(1)
-            val raw =
-                others
-                    .associateWith { cat ->
-                        val old = quotas[cat]?.percent ?: MIN_PERCENT
-                        (remaining * old.toDouble() / oldSum).toInt().coerceAtLeast(MIN_PERCENT)
-                    }.toMutableMap()
-            // 舍入误差补给"最大的那个", 保证总和恰好 100
-            val sum = raw.values.sum() + newPercent
-            val biggest = raw.maxByOrNull { it.value }?.key
-            if (biggest != null) raw[biggest] = raw.getValue(biggest) + (100 - sum)
-            return raw + (target to newPercent)
-        }
+        /** 首次连接 (用户没选过档位) 与 VpnController 用同一套设备推荐, 页面与实际生效一致。 */
+        private fun recommendedTierForDevice(): ResourceTier =
+            try {
+                val am = context.getSystemService(android.app.ActivityManager::class.java)
+                ResourceTier.recommendFor(
+                    isLowRamDevice = am?.isLowRamDevice == true,
+                    memoryClassMb = am?.largeMemoryClass ?: 512,
+                )
+            } catch (_: Exception) {
+                ResourceTier.DAY
+            }
 
         private companion object {
             const val USAGE_DAYS = 7
-            const val MIN_PERCENT = 5
+            const val CUSTOM_MIN = 32
         }
     }

@@ -92,12 +92,14 @@ object AutoTuner {
      * @param manualUids 用户手动锁定过的 uid (不自动改)
      * @param categoryOf uid → 分类 (配额份额用于判断"是不是大户")
      */
+    @Suppress("LongParameterList") // 纯函数入参: 摘要/现状/锁定集合/分类函数/档位/配额
     fun appCapChanges(
         summaries: List<AppUsageSummary>,
         currentCaps: Map<Int, Int>,
         manualUids: Set<Int>,
         categoryOf: (Int) -> AppCategory,
         limits: ProfileLimits,
+        quotas: Map<AppCategory, CategoryQuota>,
     ): List<AutoCapChange> {
         val out = ArrayList<AutoCapChange>()
         for (summary in summaries) {
@@ -110,7 +112,9 @@ object AutoTuner {
             } else {
                 val current = currentCaps[summary.uid] ?: 0
                 if (current <= 0) {
-                    if (summary.peakConns >= AUTO_CAP_PEAK_THRESHOLD && isBigUser(summary, categoryOf, limits)) {
+                    if (summary.peakConns >= AUTO_CAP_PEAK_THRESHOLD &&
+                        isBigUser(summary, categoryOf, limits, quotas)
+                    ) {
                         out +=
                             AutoCapChange(
                                 uid = summary.uid,
@@ -153,10 +157,11 @@ object AutoTuner {
         summary: AppUsageSummary,
         categoryOf: (Int) -> AppCategory,
         limits: ProfileLimits,
+        quotas: Map<AppCategory, CategoryQuota>,
     ): Boolean {
         val category = categoryOf(summary.uid)
-        val quota = AppCategory.entries.size.let { 100 / it } // 兜底: 平均份额
-        val share = (limits.maxConnections * (quota) / 100).coerceAtLeast(1)
+        val percent = quotas[category]?.percent ?: (100 / AppCategory.entries.size)
+        val share = (limits.maxConnections * percent / 100).coerceAtLeast(1)
         return summary.peakConns * 2 >= share
     }
 

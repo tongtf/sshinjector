@@ -1288,8 +1288,6 @@ class TcpStateMachine(
         // relay 协程, 因此此时注册可保证协程查询 callback 时必然命中。
         val localPort = (sock.socket().localSocketAddress as? InetSocketAddress)?.port ?: 0
         conn.socksLocalPort = localPort
-        // 端口 → uid 注册 (P1): 分类仲裁与统计共用; uid 未就绪时先登记 NO_UID, 回调里补写
-        resource?.uidRegistry?.register(localPort, conn.appUid)
         var directRelay = false
         if (localPort > 0) {
             try {
@@ -2433,7 +2431,8 @@ class TcpStateMachine(
             // 句柄一定会完成 (未命中给 NO_UID): 这里必须挡掉 -1, 绝不能写进统计条目
             if (uid < 0) return@onComplete
             conn.appUid = uid
-            if (conn.socksLocalPort > 0) resource?.uidRegistry?.register(conn.socksLocalPort, uid)
+            // 分类在反查线程上做 (PackageManager 是 binder IPC), 建连路径只读缓存
+            conn.appCategory = resource?.classifier?.classify(uid)
             if (conn.state == TcpConnection.TcpState.Closed) {
                 domainStats.attachAppUid(statsKey(conn), uid)
             }
@@ -2533,7 +2532,6 @@ class TcpStateMachine(
             downBytes = conn.downstreamBytes,
             lifetimeMs = System.currentTimeMillis() - conn.createdAt,
         )
-        if (conn.socksLocalPort > 0) resource?.uidRegistry?.remove(conn.socksLocalPort)
         // F6: 通知浏览器使其立即 abort 而非挂死; 移除条目后同五元组新 SYN 自动重建。
         // graceful=true (远端正常 EOF) 发 FIN+ACK 而非 RST: 对端是正常收尾的应用,
         // RST 会让它看到 connection reset; 出错/拒绝/陈旧/断线清理仍走 RST 立即 abort。
@@ -2610,8 +2608,10 @@ class TcpStateMachine(
         val ctx = resource ?: return true
         val uid = conn.appUid
         if (uid < 0) return true
-        // 用户手动指定的分类优先于自动分类 (应用单独限制)
-        val category = ctx.limits.appCategories[uid] ?: ctx.classifier.classify(uid)
+        // 用户手动指定的分类优先; 自动分类结果在 uid 回调线程**预先算好** (conn.appCategory),
+        // 这里只读内存 —— 不能在 conn 监视器里做 PackageManager IPC (packetLoop 会撞同一把锁)。
+        val category = ctx.limits.appCategories[uid] ?: conn.appCategory
+        if (category == null) return true // 分类尚未完成: 只受全局预算约束, 不赌 OTHER 5%
         conn.appCategory = category
         if (!ctx.arbiter.tryAcquire(category, uid)) {
             VpnController.appLogThrottled(

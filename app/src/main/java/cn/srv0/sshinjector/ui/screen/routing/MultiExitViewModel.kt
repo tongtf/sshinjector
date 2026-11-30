@@ -14,6 +14,7 @@ import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.domain.vpn.exit.ExitHealth
 import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
 import cn.srv0.sshinjector.domain.vpn.routing.ExitRuleText
+import cn.srv0.sshinjector.domain.vpn.routing.RoutingRuleEditor
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -83,6 +84,7 @@ class MultiExitViewModel
         private val routingTableStore: RoutingTableStore,
         private val vpnController: VpnController,
         private val tunnelManager: TunnelManager,
+        private val routingRuleEditor: RoutingRuleEditor,
         whitelistDao: WhitelistDao,
     ) : ViewModel() {
         private val mutableState = MutableStateFlow(MultiExitUiState())
@@ -263,11 +265,15 @@ class MultiExitViewModel
             }
         }
 
-        /** 规则文本的读-改-写 (只在内容真的变化时写回, 避免无谓的 DataStore 发射)。 */
+        /** 规则文本的读-改-写: 走 [RoutingRuleEditor.editText] 的互斥锁, 避免与规则页/统计页互相覆盖。 */
         private suspend fun rewriteRules(transform: (String) -> String) {
-            val current = settingsDataStore.multiExitRules.first()
-            val updated = transform(current)
-            if (updated != current) settingsDataStore.setMultiExitRules(updated)
+            try {
+                routingRuleEditor.editText(transform)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 写失败不能崩: 规则保持原样, 出口改名/删除本身已完成
+            }
         }
 
         /**

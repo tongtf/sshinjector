@@ -680,7 +680,6 @@ class TcpWindowGateTest {
                 arbiter = arbiter,
                 usage = mock(),
                 classifier = classifier,
-                uidRegistry = AppUidRegistry(),
             )
         val sm = newStateMachineWithResources(plugin, tunPackets, resource, uid = 10_001)
         try {

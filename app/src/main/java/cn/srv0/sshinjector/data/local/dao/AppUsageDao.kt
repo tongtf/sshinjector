@@ -5,7 +5,6 @@ import androidx.room.Query
 import androidx.room.Upsert
 import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
 import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
-import kotlinx.coroutines.flow.Flow
 
 /**
  * 应用用量 (P2) 与应用覆盖 (P3) 的 DAO。
@@ -45,9 +44,6 @@ interface AppUsageDao {
     @Query("SELECT * FROM app_usage_daily WHERE day >= :fromDay ORDER BY day DESC")
     suspend fun since(fromDay: Int): List<AppUsageEntity>
 
-    @Query("SELECT * FROM app_usage_daily ORDER BY day DESC LIMIT :limit")
-    suspend fun latest(limit: Int): List<AppUsageEntity>
-
     @Query("DELETE FROM app_usage_daily WHERE day < :beforeDay")
     suspend fun deleteBefore(beforeDay: Int): Int
 
@@ -57,9 +53,6 @@ interface AppUsageDao {
     /** 删除最旧的一整天 (返回删除行数; 0 = 表已空)。 */
     @Query("DELETE FROM app_usage_daily WHERE day = (SELECT MIN(day) FROM app_usage_daily)")
     suspend fun deleteOldestDay(): Int
-
-    @Query("SELECT * FROM app_limits")
-    fun limitsFlow(): Flow<List<AppLimitEntity>>
 
     @Query("SELECT * FROM app_limits")
     suspend fun limits(): List<AppLimitEntity>
