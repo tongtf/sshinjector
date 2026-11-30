@@ -1062,7 +1062,9 @@ class JschSshClient
                                 Log.w(TAG, "Session pool-$index: not connected, attempting reconnect")
                                 VpnController.appLogThrottled(
                                     "SSH 会话 pool-$index 未连接, 尝试重连",
-                                    level = LogLevel.WARNING,
+                                    // 网络切换窗口内这是必然结果 (报告在切换后 20s 内), 降 INFO 避免污染故障归因
+                                    level =
+                                        if (VpnController.isNetworkSwitchWindow()) LogLevel.INFO else LogLevel.WARNING,
                                     throttleKey = "SSH 会话未连接",
                                 )
                                 pooled.healthy = false

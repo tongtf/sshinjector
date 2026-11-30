@@ -87,6 +87,11 @@ class SshVpnService : VpnService() {
     private var connectivityManager: ConnectivityManager? = null
     private var reconnectJob: Job? = null
 
+    private val reconnectLock = Any()
+
+    /** 已排定的重连时刻 (0 = 无); 用于"只提前不推后"的去抖合并。 */
+    @Volatile private var reconnectDeadline = 0L
+
     // 重连互斥标志: compareAndSet 原子占位 (旧版 @Volatile check-then-set 有竞态,
     // 池失败/网络切换/解锁三个触发源可同时通过检查), 读取仍走 isReconnecting 属性
     private val reconnecting = AtomicBoolean(false)
@@ -421,7 +426,7 @@ class SshVpnService : VpnService() {
         } catch (_: Exception) {
         }
         whitelistObserverJob?.cancel()
-        reconnectJob?.cancel()
+        cancelPendingReconnect()
         poolFailRetryJob?.cancel()
         scope.cancel()
         // 系统销毁服务时（非用户主动断开）仍持有 VPN/SSH 会话,
@@ -953,8 +958,7 @@ class SshVpnService : VpnService() {
         stopHealthMonitor()
         // 残留的 2s 去抖重连会把刚建好的新会话拆掉; 池失败标志残留在补跑任务被取消时
         // 会让 Failed 观察者永远跳过清理 → isRunning 卡住, 下次 connect 被拒。
-        reconnectJob?.cancel()
-        reconnectJob = null
+        cancelPendingReconnect()
         poolFailReconnectPending = false
 
         if (userInitiated) {
@@ -1034,7 +1038,7 @@ class SshVpnService : VpnService() {
         whitelistObserverJob = null
         poolFailRetryJob?.cancel()
         poolFailRetryJob = null
-        reconnectJob?.cancel()
+        cancelPendingReconnect()
         // I-4: 与 disconnectInternal 对齐 —— 残留的池失败标志会让 Failed 观察者永远跳过清理
         // (`shouldCleanupFailureSession` 见 pending=true 就认为"收尾由重连负责"), 而重连任务
         // 已被上面取消 → isRunning 卡住, 下次 connect 被拒。
@@ -1308,15 +1312,46 @@ class SshVpnService : VpnService() {
             throttleKey = "网络切换重连",
         )
 
-        reconnectJob?.cancel()
-        reconnectJob =
-            scope.launch {
-                delay(NETWORK_RECONNECT_DEBOUNCE_MS)
-                if (canReconnectOnNetworkChange()) {
-                    Log.d("SshVpnService", "Triggering auto reconnect after debounce")
-                    autoReconnect()
+        // 切换窗口内降噪: 旧会话必然死, "SSH 会话未连接" 不应当成故障计入归因
+        VpnController.noteNetworkSwitch()
+        // 网络丢失 → 尽快重连 (500ms 让新默认网络落定); 新网络可用 → 2s 去抖 (防双网抖动)
+        scheduleReconnect(if (isLost) NETWORK_LOST_RECONNECT_DELAY_MS else NETWORK_RECONNECT_DEBOUNCE_MS)
+    }
+
+    /**
+     * 调度一次去抖重连。**只允许把计划提前, 不允许推后**:
+     * "Wi-Fi 掉线(onLost, 0.5s) + 蜂窝可用(onAvailable, 2s)" 接连到达时,
+     * 后者不能把已经排好的快速重连推到 2s 之后。
+     */
+    private fun scheduleReconnect(delayMs: Long) {
+        val deadline = System.currentTimeMillis() + delayMs
+        synchronized(reconnectLock) {
+            val current = reconnectDeadline
+            if (current > 0 && current <= deadline) return
+            reconnectDeadline = deadline
+            reconnectJob?.cancel()
+            reconnectJob =
+                scope.launch {
+                    val wait = deadline - System.currentTimeMillis()
+                    if (wait > 0) delay(wait)
+                    synchronized(reconnectLock) {
+                        if (reconnectDeadline == deadline) reconnectDeadline = 0
+                    }
+                    if (canReconnectOnNetworkChange()) {
+                        Log.d("SshVpnService", "Triggering auto reconnect after debounce")
+                        autoReconnect()
+                    }
                 }
-            }
+        }
+    }
+
+    /** 取消未执行的重连并把截止时间清零 (断开/重建/服务销毁必须调用, 否则会把新会话拆掉)。 */
+    private fun cancelPendingReconnect() {
+        synchronized(reconnectLock) {
+            reconnectDeadline = 0
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
     }
 
     /** 去抖结束后再复核一次: 期间可能已被用户断开、或另一条路径已在重连。 */
@@ -1358,9 +1393,9 @@ class SshVpnService : VpnService() {
                     DomainVpnState(status = DomainVpnState.VpnStatus.Connecting, server = cfg)
 
                 try {
-                    // 1. 关闭旧隧道与接口
+                    // 1. 关闭旧隧道与接口 (forReconnect: 不落 Disconnected、不打"完全断开"与故障归因)
                     if (vpnController.isVpnRunning()) {
-                        vpnController.disconnect()
+                        vpnController.disconnect(forReconnect = true)
                     }
                     try {
                         vpnInterface?.close()
@@ -1412,6 +1447,9 @@ class SshVpnService : VpnService() {
         private const val CHANNEL_ID = "vpn_service_channel"
         private const val NOTIFICATION_ID = 1
         private const val NETWORK_RECONNECT_DEBOUNCE_MS = 2000L
+
+        /** 网络丢失后的快速重连延迟: 给系统切到新默认网络留 500ms。 */
+        private const val NETWORK_LOST_RECONNECT_DELAY_MS = 500L
         private const val POOL_FAIL_RECONNECT_BACKOFF_MS = 10_000L
         private const val HEALTH_PROBE_INTERVAL_MS = 15_000L
         private const val MAX_EXIT_IP_FETCH_ATTEMPTS = 2

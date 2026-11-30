@@ -517,6 +517,24 @@ class VpnController
              */
             internal fun isFakeIp(ip: InetAddress): Boolean = VpnNetwork.isFakeIp(ip)
 
+            /** 最近一次网络切换的时间戳 (0 = 本进程还没切换过)。 */
+            @Volatile private var networkSwitchAtMs: Long = 0
+
+            /**
+             * 网络切换窗口 (诊断分级用): 切换后 20s 内, "SSH 会话未连接" 这类必然现象降 INFO,
+             * 不计入 `故障归因`; 窗口结束仍连不上才恢复 WARNING。自过期, 不依赖调用方清标志。
+             */
+            fun noteNetworkSwitch() {
+                networkSwitchAtMs = System.currentTimeMillis()
+            }
+
+            private const val NETWORK_SWITCH_WINDOW_MS = 20_000L
+
+            fun isNetworkSwitchWindow(windowMs: Long = NETWORK_SWITCH_WINDOW_MS): Boolean {
+                val at = networkSwitchAtMs
+                return at > 0 && System.currentTimeMillis() - at < windowMs
+            }
+
             /** 假 IP 的字符串形式 (是假 IP 才返回, 否则 null); 供引用计数表做 key。 */
             internal fun fakeIpOrNull(ip: InetAddress): String? = ip.hostAddress?.takeIf { isFakeIp(ip) }
         }
@@ -843,18 +861,25 @@ class VpnController
         }
 
         /**
-         * 断开 VPN 连接
+         * 断开 VPN 连接。
+         *
+         * @param forReconnect true = 网络切换/池失败触发的重建: 不把状态打成 Disconnected,
+         *   不打印"完全断开"与故障归因汇总 —— 否则 UI 会闪一下"已断开", 归因里也会把
+         *   一次正常切换的池死亡算成故障。
          */
-        suspend fun disconnect() {
+        suspend fun disconnect(forReconnect: Boolean = false) {
             // F12-j: 释放对 VpnService 的 lambda 引用 (早退路径也必须清)
             setProtectFunction(null)
             setProtectTcpFunction(null)
             dnsInterceptor.setProtectFunction(null)
-            // 建连早期失败走不到下面完整清理段: 先补一次汇总 (幂等, 重复调用不会重复打)
-            AppMetrics.summaryOnce().takeIf { it.isNotEmpty() }?.let { addLog(it, LogLevel.INFO) }
+            // 建连早期失败走不到下面完整清理段: 先补一次汇总 (幂等, 重复调用不会重复打)。
+            // 重建路径不打: 一次正常网络切换的池死亡不是"故障", 打出来只会误导归因。
+            if (!forReconnect) {
+                AppMetrics.summaryOnce().takeIf { it.isNotEmpty() }?.let { addLog(it, LogLevel.INFO) }
+            }
             if (!isRunning) return
 
-            addLog("正在断开 VPN 连接...", LogLevel.INFO)
+            addLog(if (forReconnect) "正在切换网络 (重建连接)…" else "正在断开 VPN 连接...", LogLevel.INFO)
             isRunning = false
             updateState { it.copy(status = VpnState.VpnStatus.Disconnecting) }
 
@@ -911,16 +936,21 @@ class VpnController
             outputStream = null
             currentServer = null
 
-            updateState {
-                it.copy(
-                    status = VpnState.VpnStatus.Disconnected,
-                    server = null,
-                )
+            if (forReconnect) {
+                // 重建路径: 状态交由 autoReconnect 直接置 Connecting, 这里不落 Disconnected
+                addLog("旧会话已清理, 准备重连", LogLevel.INFO)
+            } else {
+                updateState {
+                    it.copy(
+                        status = VpnState.VpnStatus.Disconnected,
+                        server = null,
+                    )
+                }
+                // 会话结束前打一次最终归因: 导出的日志末尾就能看到"这次会话哪类故障占主导",
+                // 不用在几百行里数 (无 adb 现场的唯一判据)
+                AppMetrics.summaryOnce().takeIf { it.isNotEmpty() }?.let { addLog(it, LogLevel.INFO) }
+                addLog("VPN 连接已完全断开", LogLevel.INFO)
             }
-            // 会话结束前打一次最终归因: 导出的日志末尾就能看到"这次会话哪类故障占主导",
-            // 不用在几百行里数 (无 adb 现场的唯一判据)
-            AppMetrics.summaryOnce().takeIf { it.isNotEmpty() }?.let { addLog(it, LogLevel.INFO) }
-            addLog("VPN 连接已完全断开", LogLevel.INFO)
         }
 
         /** 当前服务器配置的基础排除路由 (IP 字面量 CIDR, 无法解析的条目跳过)。 */
