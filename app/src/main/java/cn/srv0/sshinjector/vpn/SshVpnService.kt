@@ -33,6 +33,7 @@ import cn.srv0.sshinjector.domain.vpn.DNS_MODE_REMOTE
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_SYSTEM
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.domain.vpn.HealthTracker
+import cn.srv0.sshinjector.domain.vpn.NetworkSwitchDecider
 import cn.srv0.sshinjector.domain.vpn.VpnNetwork
 import cn.srv0.sshinjector.domain.vpn.connectIntent
 import cn.srv0.sshinjector.domain.vpn.effectiveWhitelist
@@ -57,6 +58,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import cn.srv0.sshinjector.domain.model.VpnState as DomainVpnState
@@ -94,13 +96,10 @@ class SshVpnService : VpnService() {
     // 观察者据此跳过 disconnect — 否则两个协程竞态, disconnect 拆掉刚重建的会话
     @Volatile private var poolFailReconnectPending = false
 
-    @Volatile private var lastNetworkId: Long = -1
-
-    // F11: 上次观测到的默认网络 id — onLost 时 activeNetwork 可能已切换,
-    // 用它兜住"默认网络自己丢失"的事件
-    @Volatile private var lastActiveNetworkId: Long = -1
-
-    @Volatile private var lastEventWasLost = false
+    // 物理网络切换判定 (纯逻辑, 可单测): 只做 (网络 id, 事件类型) 去重。
+    // **不要**再用 activeNetwork 过滤 —— VPN 起来后它就是本 VPN 的 TUN, 会把
+    // "打开 Wi-Fi (新增默认, 蜂窝仍在)" 这类只有新增的切换全部丢掉 (真机回归)。
+    private val networkSwitch = NetworkSwitchDecider()
 
     @Volatile private var lastPoolFailReconnectAt = 0L
 
@@ -1199,16 +1198,18 @@ class SshVpnService : VpnService() {
                 NetworkRequest
                     .Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    // 只看物理网络: VPN 起来后系统默认网络是 TUN, 用 NOT_VPN 让回调跟踪
+                    // "承载 VPN 的那条物理网络" (VPN 应用跟踪 underlay 的标准做法)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
                     .build()
+            // 注意: 该 SDK 的 registerDefaultNetworkCallback **没有** request 重载, 用
+            // registerNetworkCallback(NOT_VPN) + "VALIDATED 才算数"来近似"物理网络切换":
+            // 打开 Wi-Fi 时蜂窝仍在, 旧实现只按 activeNetwork 过滤会把这条事件整条丢掉。
             connectivityManager?.registerNetworkCallback(request, networkCallback)
-            // F11: 注册时对已存在的网络会立即回调 onAvailable — 预置去重键与默认网络 id,
-            // 抑制首个自触发事件
-            val initialId = currentActiveNetworkId()
-            lastActiveNetworkId = initialId
-            lastNetworkId = initialId
-            lastEventWasLost = false
+            // 注册瞬间会对当前网络回调一次 onAvailable — 预置去重键抑制自触发
+            networkSwitch.reset(currentPhysicalNetworkId())
         } catch (e: Exception) {
             Log.e("SshVpnService", "Failed to register network callback: ${e.message}")
             VpnController.appLogThrottled(
@@ -1219,19 +1220,56 @@ class SshVpnService : VpnService() {
         }
     }
 
-    private fun currentActiveNetworkId(): Long =
+    /** 当前物理网络 id; VPN 自身是默认网络时返回 -1 (这不是"物理网络切换")。 */
+    private fun currentPhysicalNetworkId(): Long =
         try {
-            connectivityManager?.activeNetwork?.networkHandle ?: -1L
+            val cm = connectivityManager ?: return -1L
+            val active = cm.activeNetwork ?: return -1L
+            val caps = cm.getNetworkCapabilities(active)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) -1L else active.networkHandle
         } catch (_: Exception) {
             -1L
         }
 
+    /** 已经上过一次事件 (VALIDATED) 的物理网络 id —— 能力变化会反复回调, 只认第一次。 */
+    private val validatedNetworks = ConcurrentHashMap.newKeySet<Long>()
+
     private val networkCallback =
         object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = handleNetworkEvent(network, isLost = false)
+            override fun onAvailable(network: Network) = handleNetworkBecameUsable(network)
 
-            override fun onLost(network: Network) = handleNetworkEvent(network, isLost = true)
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: NetworkCapabilities,
+            ) = handleNetworkBecameUsable(network)
+
+            override fun onLost(network: Network) {
+                val id = networkIdOf(network)
+                // 从未 VALIDATED 过的网络掉了不算切换 (打开又关掉的 Wi-Fi 不该触发重连)
+                if (validatedNetworks.remove(id)) handleNetworkEvent(network, isLost = true)
+            }
         }
+
+    private fun networkIdOf(network: Network?): Long =
+        try {
+            network?.networkHandle ?: -1L
+        } catch (_: Exception) {
+            -1L
+        }
+
+    /** 网络可用/能力变化: 只有拿到 VALIDATED 且首次出现才视为"切换"。 */
+    private fun handleNetworkBecameUsable(network: Network) {
+        val id = networkIdOf(network)
+        if (id <= 0) return
+        val caps =
+            try {
+                connectivityManager?.getNetworkCapabilities(network)
+            } catch (_: Exception) {
+                null
+            }
+        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) return
+        if (validatedNetworks.add(id)) handleNetworkEvent(network, isLost = false)
+    }
 
     /**
      * 处理网络事件。去重以 (网络id, 事件类型) 为键:
@@ -1242,13 +1280,8 @@ class SshVpnService : VpnService() {
         network: Network?,
         isLost: Boolean,
     ) {
-        val id =
-            try {
-                network?.networkHandle ?: -1L
-            } catch (_: Exception) {
-                -1L
-            }
-        // 跳过 VPN 自身的 TUN 网络
+        val id = networkIdOf(network)
+        // 防御: 个别 ROM 的回调仍会带出 VPN 网络
         val caps =
             try {
                 connectivityManager?.getNetworkCapabilities(network)
@@ -1256,34 +1289,42 @@ class SshVpnService : VpnService() {
                 null
             }
         if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+
+        // 去重放在最前: 注册瞬间的自触发 / 同一事件重复投递都不该进日志与重连
+        if (!networkSwitch.shouldTrigger(id, isLost)) return
+
         Log.d(
             "SshVpnService",
-            "Network event: id=$id lost=$isLost last=$lastNetworkId lastLost=$lastEventWasLost " +
-                "running=${vpnController.isVpnRunning()}, reconnecting=$isReconnecting",
+            "Network event: id=$id lost=$isLost running=${vpnController.isVpnRunning()}, " +
+                "reconnecting=$isReconnecting",
         )
-        // F11: 仅默认网络的事件才触发重连 — WiFi+蜂窝并存时, 副网络上下线不应全量重连。
-        // onLost 时 activeNetwork 可能已切换到新默认, 用 lastActiveNetworkId 兜住旧默认的丢失。
-        val activeId = currentActiveNetworkId()
-        if (id != activeId && id != lastActiveNetworkId) return
-        if (activeId != -1L) lastActiveNetworkId = activeId
-        // 同一网络 + 同一事件类型的重复事件不触发 (去抖已覆盖时序)
-        if (id == lastNetworkId && isLost == lastEventWasLost) return
-        lastNetworkId = id
-        lastEventWasLost = isLost
-        // 网络事件 → 立即补一次健康探测 (切换瞬间的可用性; 下面的重连成功后会重启监测循环)
-        if (vpnController.isVpnRunning()) triggerHealthProbeNow()
-        // 仅在 VPN 运行且未在重连时, 网络切换触发去抖重连
-        if (!vpnController.isVpnRunning() || isReconnecting) return
+        if (!vpnController.isVpnRunning()) return
+        if (isReconnecting) return
+        // 只在"已连接"状态触发: Connecting/Disconnecting 期间重连会拆掉刚建的会话
+        if (serviceVpnState.value.status != DomainVpnState.VpnStatus.Connected) return
+        VpnController.appLogThrottled(
+            "网络切换 · 物理网络${if (isLost) "断开" else "可用"} — 2s 后自动重连",
+            level = LogLevel.INFO,
+            throttleKey = "网络切换重连",
+        )
+
         reconnectJob?.cancel()
         reconnectJob =
             scope.launch {
                 delay(NETWORK_RECONNECT_DEBOUNCE_MS)
-                if (vpnController.isVpnRunning() && !isReconnecting && currentServer != null) {
+                if (canReconnectOnNetworkChange()) {
                     Log.d("SshVpnService", "Triggering auto reconnect after debounce")
                     autoReconnect()
                 }
             }
     }
+
+    /** 去抖结束后再复核一次: 期间可能已被用户断开、或另一条路径已在重连。 */
+    private fun canReconnectOnNetworkChange(): Boolean =
+        vpnController.isVpnRunning() &&
+            !isReconnecting &&
+            serviceVpnState.value.status == DomainVpnState.VpnStatus.Connected &&
+            currentServer != null
 
     /**
      * 自动重连 (网络切换去抖 / SSH 池失败 / 解锁): 断旧 + 重建是一个原子临界区,
