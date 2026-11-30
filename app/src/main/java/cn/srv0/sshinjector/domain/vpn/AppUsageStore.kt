@@ -161,6 +161,9 @@ class AppUsageStore
                     .mapNotNull { row -> row.category?.let { row.uid to AppCategory.fromName(it) } }
                     .toMap(),
             )
+            limits.setManualAppUids(
+                rows.filter { it.source == AppLimitEntity.SOURCE_MANUAL }.map { it.uid }.toSet(),
+            )
         }
 
         /**
@@ -173,17 +176,24 @@ class AppUsageStore
             uid: Int,
             category: AppCategory?,
             maxConns: Int,
+            source: String = AppLimitEntity.SOURCE_MANUAL,
         ) {
             if (uid < 0) return
-            if (category == null && maxConns <= 0) {
+            val existing = dao.limits().firstOrNull { it.uid == uid }
+            // 合并语义: 只改分类 (maxConns<=0) 或只改上限 (category=null) 时保留另一半,
+            // 否则"自动分类"会把用户设的上限清掉、"自动上限"会把用户指定的分类清掉。
+            val mergedCategory = category?.name ?: existing?.category
+            val mergedMax = if (maxConns > 0) maxConns else (existing?.maxConns ?: -1).coerceAtLeast(-1)
+            if (mergedCategory == null && mergedMax <= 0) {
                 dao.deleteLimits(listOf(uid))
             } else {
                 dao.upsertLimits(
                     listOf(
                         AppLimitEntity(
                             uid = uid,
-                            category = category?.name,
-                            maxConns = maxConns.coerceAtLeast(-1),
+                            category = mergedCategory,
+                            maxConns = mergedMax,
+                            source = source,
                             updatedAt = System.currentTimeMillis(),
                         ),
                     ),

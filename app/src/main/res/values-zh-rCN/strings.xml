@@ -512,4 +512,11 @@
     <string name="resource_app_save">保存</string>
     <string name="resource_app_delete">删除限制</string>
     <string name="resource_app_follow_quota">跟随分类配额</string>
+
+    <string name="resource_auto_optimize">自动优化</string>
+    <string name="resource_auto_desc">按最近 7 天用量自动调整分类配额、应用上限与未知应用分类；手动设置的值不会被覆盖</string>
+    <string name="resource_auto_applied">已自动优化：%1$s</string>
+    <string name="resource_advanced_show">高级设置（档位 / 分类 / 应用）</string>
+    <string name="resource_advanced_hide">收起高级设置</string>
+    <string name="resource_app_auto_badge">自动</string>
 </resources>

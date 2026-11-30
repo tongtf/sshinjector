@@ -41,5 +41,12 @@ data class AppLimitEntity(
     @ColumnInfo(name = "uid") val uid: Int,
     @ColumnInfo(name = "category") val category: String? = null,
     @ColumnInfo(name = "maxConns") val maxConns: Int = -1,
+    /** MANUAL = 用户手动设置 (自动优化不得覆盖), AUTO = 自动优化写入。 */
+    @ColumnInfo(name = "source") val source: String = SOURCE_MANUAL,
     @ColumnInfo(name = "updatedAt") val updatedAt: Long = 0,
-)
+) {
+    companion object {
+        const val SOURCE_MANUAL = "MANUAL"
+        const val SOURCE_AUTO = "AUTO"
+    }
+}

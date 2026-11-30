@@ -512,4 +512,11 @@
     <string name="resource_app_save">Save</string>
     <string name="resource_app_delete">Delete limit</string>
     <string name="resource_app_follow_quota">Follows category quota</string>
+
+    <string name="resource_auto_optimize">Auto optimize</string>
+    <string name="resource_auto_desc">Adjusts category quotas, app caps and unknown-app categories from the last 7 days; manual values are never overwritten</string>
+    <string name="resource_auto_applied">Auto-tuned: %1$s</string>
+    <string name="resource_advanced_show">Advanced (profile / categories / apps)</string>
+    <string name="resource_advanced_hide">Hide advanced settings</string>
+    <string name="resource_app_auto_badge">auto</string>
 </resources>

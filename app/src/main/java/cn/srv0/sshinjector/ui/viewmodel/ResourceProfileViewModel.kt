@@ -31,6 +31,8 @@ data class AppLimitUi(
     val category: AppCategory?,
     val autoCategory: AppCategory,
     val maxConns: Int,
+    /** MANUAL = 用户锁定; AUTO = 系统自动优化写入 (点开编辑即接管为 MANUAL)。 */
+    val source: String = "MANUAL",
 )
 
 /** 应用选择器的一行。 */
@@ -52,6 +54,8 @@ data class ResourceUiState(
     val recommendations: List<cn.srv0.sshinjector.domain.vpn.AppRecommendation> = emptyList(),
     val appLimits: List<AppLimitUi> = emptyList(),
     val installedApps: List<InstalledAppUi> = emptyList(),
+    val autoOptimize: Boolean = true,
+    val autoSummary: String = "",
     val busy: Boolean = false,
     val message: String? = null,
 )
@@ -198,6 +202,14 @@ class ResourceProfileViewModel
             }
         }
 
+        /** 自动优化总开关 (默认开): 关闭后所有分类/上限只按用户设置。 */
+        fun setAutoOptimize(enabled: Boolean) {
+            viewModelScope.launch {
+                settings.setAutoOptimize(enabled)
+                _state.value = _state.value.copy(autoOptimize = enabled)
+            }
+        }
+
         /** 懒加载已安装应用 (仅 LAUNCHER 可见的), 供"添加应用"选择。 */
         fun loadInstalledApps() {
             if (_state.value.installedApps.isNotEmpty()) return
@@ -258,6 +270,7 @@ class ResourceProfileViewModel
                         category = row.category?.let { AppCategory.fromName(it) },
                         autoCategory = classifier.classify(row.uid),
                         maxConns = row.maxConns,
+                        source = row.source,
                     )
                 }
             _state.value =
@@ -271,6 +284,8 @@ class ResourceProfileViewModel
                     appCaps = caps,
                     recommendations = recs,
                     appLimits = appLimits,
+                    autoOptimize = settings.autoOptimize.first(),
+                    autoSummary = limits.lastAutoSummary,
                     busy = false,
                     message = _state.value.message,
                 )

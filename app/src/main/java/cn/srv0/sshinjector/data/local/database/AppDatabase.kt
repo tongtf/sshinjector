@@ -26,7 +26,7 @@ import cn.srv0.sshinjector.data.local.entity.WhitelistAppEntity
         AppUsageEntity::class,
         AppLimitEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = true,
 )
 @TypeConverters(
@@ -104,6 +104,13 @@ abstract class AppDatabase : RoomDatabase() {
                 }
             }
 
+        private val MIGRATION_6_7 =
+            object : Migration(6, 7) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL("ALTER TABLE `app_limits` ADD COLUMN `source` TEXT NOT NULL DEFAULT 'MANUAL'")
+                }
+            }
+
         fun getInstance(context: Context): AppDatabase =
             instance ?: synchronized(this) {
                 val created =
@@ -116,6 +123,7 @@ abstract class AppDatabase : RoomDatabase() {
                         .addMigrations(MIGRATION_3_4)
                         .addMigrations(MIGRATION_4_5)
                         .addMigrations(MIGRATION_5_6)
+                        .addMigrations(MIGRATION_6_7)
                         .build()
                 instance = created
                 created

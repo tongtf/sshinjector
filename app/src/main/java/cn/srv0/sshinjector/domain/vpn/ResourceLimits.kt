@@ -54,6 +54,24 @@ class ResourceLimits
             appCategories = categories
         }
 
+        /** 用户手动锁定过上限的 uid (自动优化不得覆盖/撤销)。 */
+        @Volatile
+        var manualAppUids: Set<Int> = emptySet()
+            private set
+
+        fun setManualAppUids(uids: Set<Int>) {
+            manualAppUids = uids
+        }
+
+        /** 最近一次自动优化的结果摘要 (设置页展示, 空 = 本会话还没有数据)。 */
+        @Volatile
+        var lastAutoSummary: String = ""
+            private set
+
+        fun setAutoSummary(summary: String) {
+            lastAutoSummary = summary
+        }
+
         /** 应用一档配置; [quotas] 为空时用档位默认。 */
         fun apply(
             tier: ResourceTier,

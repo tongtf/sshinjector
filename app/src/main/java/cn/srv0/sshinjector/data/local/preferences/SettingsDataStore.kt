@@ -51,6 +51,9 @@ class SettingsDataStore
             private val KEY_CUSTOM_MAX_CONNS = intPreferencesKey("custom_max_conns")
             private val KEY_CUSTOM_BACKGROUND_RATE = intPreferencesKey("custom_background_rate")
 
+            /** 自动优化总开关 (默认开): 分类配额/单应用上限/未知应用分类都由系统按用量自动调整。 */
+            private val KEY_AUTO_OPTIMIZE = booleanPreferencesKey("resource_auto_optimize")
+
             // 以下三键是"统计生成"的名单 (P1), 与用户手写规则**分键存放**:
             // 这样"移出"永远是精确删行/删元素, 绝不会误删用户手写规则 (设计 §8.0 纪律 ①)。
             private val KEY_ADBLOCK_RULES_FROM_STATS = stringPreferencesKey("ad_block_rules_from_stats")
@@ -210,6 +213,10 @@ class SettingsDataStore
         val customBackgroundRate: Flow<Int?> =
             context.dataStore.data.map { it[KEY_CUSTOM_BACKGROUND_RATE] }
 
+        /** 自动优化总开关 (无键 = 开)。 */
+        val autoOptimize: Flow<Boolean> =
+            context.dataStore.data.map { it[KEY_AUTO_OPTIMIZE] ?: true }
+
         /** 附加出口降级时是否回退 default (无键 = true)。 */
         val multiExitFailoverEnabled: Flow<Boolean> =
             context.dataStore.data
@@ -258,6 +265,10 @@ class SettingsDataStore
 
         suspend fun setEnableIPv6(enabled: Boolean) {
             context.dataStore.edit { it[KEY_ENABLE_IPV6] = enabled }
+        }
+
+        suspend fun setAutoOptimize(enabled: Boolean) {
+            context.dataStore.edit { it[KEY_AUTO_OPTIMIZE] = enabled }
         }
 
         suspend fun setResourceTier(tier: String) {

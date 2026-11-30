@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import android.os.Debug
 import android.util.Log
 import cn.srv0.sshinjector.data.local.DomainListManager
+import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
 import cn.srv0.sshinjector.domain.model.AppCategory
 import cn.srv0.sshinjector.domain.model.CategoryQuota
 import cn.srv0.sshinjector.domain.model.ConnectStage
@@ -20,6 +21,7 @@ import cn.srv0.sshinjector.domain.model.connectFailureState
 import cn.srv0.sshinjector.domain.obs.AppMetrics
 import cn.srv0.sshinjector.domain.vpn.AdBlocker
 import cn.srv0.sshinjector.domain.vpn.AppIdentity
+import cn.srv0.sshinjector.domain.vpn.AutoTuner
 import cn.srv0.sshinjector.domain.vpn.CidrRoute
 import cn.srv0.sshinjector.domain.vpn.ConnectionBudgetHolder
 import cn.srv0.sshinjector.domain.vpn.ConnectivityProber
@@ -428,6 +430,9 @@ class VpnController
             /** 30s = 300 × 100ms: 看门狗与用量刷盘的节拍。 */
             private const val WATCHDOG_TICKS = 300
 
+            /** 自动优化使用的统计窗口 (天)。 */
+            private const val AUTO_WINDOW_DAYS = 7
+
             /** 最小合法 IP 包长度 (IPv4 头 20 / IPv6 头 40); 小于此视为无法解析的残留字节。 */
             private const val MIN_IP_PACKET_BYTES = 20
 
@@ -560,6 +565,7 @@ class VpnController
                 // 0. 载入资源档位 (P0) 并按档位建立全出口共享连接预算。
                 //    档位参数在**连接时**一次性下发: 连接级参数只对新连接生效, 全局上限立即生效。
                 applyResourceProfile()
+                autoOptimize()
                 connectionBudgetHolder.startSession(resource.limits.limits.maxConnections)
                 // DNS 会话边界: 清空在途查询/缓存/待投递应答 (跨会话投递会污染新 TUN)
                 dnsInterceptor.resetSessionState()
@@ -1770,6 +1776,96 @@ class VpnController
                         category to (defaults[category] ?: CategoryQuota(0, 0)).copy(percent = percents[index])
                     }.toMap()
             return if (limits.validateQuotas(quotas) == null) quotas else defaults
+        }
+
+        /**
+         * 自动优化 (P0-P3 的智能化层): 连接时按最近 7 天用量调一次,
+         * **用户手动设置的值一律不碰** (`source=MANUAL` 的 uid 由 `manualAppUids` 排除)。
+         *
+         * 做三件事, 全部只在"有统计样本"时发生:
+         * 1. 分类配额按实际连接占比重新分配 (70% 观测 + 30% 现状, 变化 <5 个百分点不落库);
+         * 2. 峰值 ≥8 的大户自动设单应用上限 (峰值+2); 自动上限长期用不到一半则撤销;
+         * 3. 自动分类为 OTHER 但流量形状明显的应用, 自动归到 下载/浏览器/社交通讯。
+         *
+         * 失败只记日志, 不影响连接 —— 自动优化的定位是"锦上添花", 不能成为新故障源。
+         */
+        private suspend fun autoOptimize() {
+            if (!settingsDataStore.autoOptimize.first()) return
+            try {
+                val summaries = resource.usage.summaries(AUTO_WINDOW_DAYS)
+                if (summaries.isEmpty()) return
+                val categoryOf: (Int) -> AppCategory = { uid ->
+                    resource.limits.appCategories[uid] ?: resource.classifier.classify(uid)
+                }
+
+                val conns = summaries.groupingBy { categoryOf(it.uid) }.fold(0L) { acc, item -> acc + item.conns }
+                val quotas = AutoTuner.quotasFromUsage(conns, resource.limits.quotas, resource.limits.limits)
+                if (quotas != null) {
+                    settingsDataStore.setCategoryPercents(
+                        AppCategory.entries.joinToString(",") { quotas[it]?.percent?.toString() ?: "0" },
+                    )
+                    resource.limits.applyQuotas(quotas)
+                }
+
+                val caps =
+                    AutoTuner.appCapChanges(
+                        summaries = summaries,
+                        currentCaps = resource.limits.appCaps,
+                        manualUids = resource.limits.manualAppUids,
+                        categoryOf = categoryOf,
+                        limits = resource.limits.limits,
+                    )
+                caps.forEach { change ->
+                    resource.usage.setAppLimit(
+                        uid = change.uid,
+                        category = null,
+                        maxConns = if (change.create) change.maxConns else -1,
+                        source = AppLimitEntity.SOURCE_AUTO,
+                    )
+                }
+
+                var recategorized = 0
+                for (summary in summaries) {
+                    val unknown =
+                        !resource.limits.appCategories.containsKey(summary.uid) &&
+                            resource.classifier.classify(summary.uid) == AppCategory.OTHER
+                    if (unknown) {
+                        val guess = AutoTuner.categoryForUnknown(summary)
+                        if (guess != null) {
+                            resource.usage.setAppLimit(
+                                uid = summary.uid,
+                                category = guess,
+                                maxConns = -1,
+                                source = AppLimitEntity.SOURCE_AUTO,
+                            )
+                            recategorized++
+                        }
+                    }
+                }
+
+                val summaryText =
+                    buildString {
+                        if (quotas != null) append("分类配额已按用量更新")
+                        if (caps.isNotEmpty()) {
+                            if (isNotEmpty()) append(" · ")
+                            append("应用上限调整 ${caps.size} 条")
+                        }
+                        if (recategorized > 0) {
+                            if (isNotEmpty()) append(" · ")
+                            append("自动归类 $recategorized 个应用")
+                        }
+                    }
+                if (summaryText.isNotEmpty()) {
+                    resource.limits.setAutoSummary(summaryText)
+                    addLog("自动优化 · $summaryText (${AUTO_WINDOW_DAYS} 天样本)", LogLevel.INFO)
+                }
+            } catch (e: Exception) {
+                appLogThrottled(
+                    "自动优化失败 · ${e.message} — 本次沿用现有配置",
+                    level = LogLevel.WARNING,
+                    throttleKey = "自动优化失败",
+                )
+            }
         }
 
         /**
