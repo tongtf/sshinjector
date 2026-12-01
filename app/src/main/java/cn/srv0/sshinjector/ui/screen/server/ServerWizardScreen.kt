@@ -269,12 +269,18 @@ private fun ServerInfoStep(
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
             )
+            Text(
+                stringResource(R.string.server_intro_desc),
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Spacer(modifier = Modifier.height(4.dp))
             OutlinedTextFieldRow(
                 stringResource(R.string.server_name),
                 stringResource(R.string.server_placeholder_name),
                 name,
                 onNameChange,
+                supportingText = stringResource(R.string.server_hint_name),
             )
             OutlinedTextFieldRow(
                 stringResource(R.string.server_host),
@@ -282,6 +288,7 @@ private fun ServerInfoStep(
                 host,
                 onHostChange,
                 singleLine = true,
+                supportingText = stringResource(R.string.server_hint_host),
             )
             OutlinedTextFieldRow(
                 stringResource(R.string.server_port),
@@ -290,6 +297,7 @@ private fun ServerInfoStep(
                 onPortChange,
                 singleLine = true,
                 numeric = true,
+                supportingText = stringResource(R.string.server_hint_port),
             )
             Spacer(modifier = Modifier.height(8.dp))
             Button(
@@ -344,6 +352,7 @@ private fun LoginCredentialsStep(
                 username,
                 onUsernameChange,
                 singleLine = true,
+                supportingText = stringResource(R.string.server_hint_login_user),
             )
             OutlinedTextFieldRow(
                 stringResource(R.string.wizard_login_password),
@@ -352,6 +361,7 @@ private fun LoginCredentialsStep(
                 onPasswordChange,
                 singleLine = true,
                 password = true,
+                supportingText = stringResource(R.string.server_hint_login_password),
             )
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

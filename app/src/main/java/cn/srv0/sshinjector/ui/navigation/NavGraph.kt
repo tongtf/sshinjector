@@ -56,6 +56,7 @@ fun AppNavGraph(
                 serverId = serverId,
                 onSave = { navController.popBackStack() },
                 onCancel = { navController.popBackStack() },
+                onNavigateToWizard = { navController.navigate("server/wizard") },
             )
         }
         composable("server/wizard") {

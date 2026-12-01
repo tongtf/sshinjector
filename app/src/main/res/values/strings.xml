@@ -576,4 +576,33 @@ SOFTWARE.</string>
     <string name="settings_value_range_invalid">请输入 %1$d–%2$d 之间的整数</string>
     <string name="dashboard_memory">内存 (Heap/Native)</string>
     <string name="whitelist_go_settings">去设置</string>
+    <string name="server_intro_title">填写服务器信息</string>
+    <string name="server_intro_desc">这些信息可在服务器提供商的 VPS 控制台找到；首次使用建议用「一键配置」自动完成。</string>
+    <string name="server_hint_name">仅用于列表显示，如「香港-1」「公司服务器」</string>
+    <string name="server_hint_host">服务器 IP 或域名，如 203.0.113.10 / vps.example.com</string>
+    <string name="server_hint_port">SSH 端口，默认 22；服务商改过端口时填实际值</string>
+    <string name="server_hint_username">登录服务器的 SSH 用户，如 root / ubuntu；不是向导创建的 sshproxy</string>
+    <string name="server_hint_key">选择登录私钥；没有可点「生成」。对应公钥需部署到服务器 ~/.ssh/authorized_keys</string>
+    <string name="server_hint_socks">本地代理端口，默认 1080；一般不用改</string>
+    <string name="server_hint_mtu">一般保持 1500；不确定就跟随服务器/默认</string>
+    <string name="server_hint_keepalive">SSH 心跳间隔，一般 30 秒；0 = 关闭心跳</string>
+    <string name="server_hint_set_default">设为默认：首页一键连接 / 开机自启会使用它</string>
+    <string name="server_hint_ipv6">服务器和网络支持 IPv6 时开启；不确定保持开启</string>
+    <string name="server_hint_login_password">服务器登录密码，仅用于本次配置，不会保存</string>
+    <string name="server_hint_login_user">需要 root 或 sudo 权限；不确定可先用 root</string>
+    <string name="server_use_wizard">改用一键配置（推荐）</string>
+    <string name="settings_probe_url_help">留空使用默认 NCSI 端点；需填写 http(s):// 完整地址</string>
+    <string name="domain_list_url_placeholder">https://example.com/domain-list.txt</string>
+    <string name="domain_list_url_help">填写返回域名列表的 URL；保存后从该地址拉取</string>
+    <string name="adblock_remote_url_help">填写广告规则文本的 URL；留空则只使用内置/自定义规则</string>
+    <string name="adblock_refresh_interval_help">自动拉取的间隔，单位：分钟</string>
+    <string name="key_content_label">私钥 / 公钥内容</string>
+    <string name="key_content_help">粘贴完整内容（含 BEGIN/END 行）；公钥为一行 ssh-... 文本</string>
+    <string name="resource_app_max_conns_help">1–999；留空 = 跟随分类配额</string>
+    <string name="resource_app_search_placeholder">应用名或包名</string>
+    <string name="multi_exit_name_help">小写字母/数字/_/-，≤32 字符；用于规则文本</string>
+    <string name="routing_rules_label">规则文本</string>
+    <string name="routing_rules_help">每行「目标 -> 出口」；default -> 出口 必须放在最后一行</string>
+    <string name="multi_exit_test_placeholder">如 example.com / 应用包名 / 203.0.113.0/24</string>
+    <string name="routing_domain_placeholder">example.com</string>
 </resources>

@@ -67,11 +67,13 @@ import cn.srv0.sshinjector.ui.component.rememberClickGuard
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
+@Suppress("CyclomaticComplexMethod") // 表单校验/提示组合的分支; 拆成多个 composable 反而更难读
 @Composable
 fun ServerEditScreen(
     serverId: Long,
     onSave: () -> Unit,
     onCancel: () -> Unit,
+    onNavigateToWizard: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: ServerEditViewModel = hiltViewModel(),
 ) {
@@ -250,6 +252,16 @@ fun ServerEditScreen(
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                     )
+                    Text(
+                        stringResource(R.string.server_intro_desc),
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (isNew) {
+                        OutlinedButton(onClick = onNavigateToWizard) {
+                            Text(stringResource(R.string.server_use_wizard))
+                        }
+                    }
                     Spacer(modifier = Modifier.height(8.dp))
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_name),
@@ -257,7 +269,7 @@ fun ServerEditScreen(
                         name,
                         { name = it },
                         isError = nameErrorText != null,
-                        supportingText = nameErrorText,
+                        supportingText = nameErrorText ?: stringResource(R.string.server_hint_name),
                     )
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_host),
@@ -266,7 +278,7 @@ fun ServerEditScreen(
                         { host = it },
                         singleLine = true,
                         isError = hostErrorText != null,
-                        supportingText = hostErrorText,
+                        supportingText = hostErrorText ?: stringResource(R.string.server_hint_host),
                     )
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_port),
@@ -276,7 +288,7 @@ fun ServerEditScreen(
                         singleLine = true,
                         numeric = true,
                         isError = portErrorText != null,
-                        supportingText = portErrorText,
+                        supportingText = portErrorText ?: stringResource(R.string.server_hint_port),
                     )
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_username),
@@ -285,7 +297,7 @@ fun ServerEditScreen(
                         { username = it },
                         singleLine = true,
                         isError = usernameErrorText != null,
-                        supportingText = usernameErrorText,
+                        supportingText = usernameErrorText ?: stringResource(R.string.server_hint_username),
                     )
                     KeyAliasSelector(
                         keyAlias,
@@ -310,6 +322,12 @@ fun ServerEditScreen(
                             stringResource(errorRes(keyAliasErr)),
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
+                        )
+                    } else {
+                        Text(
+                            stringResource(R.string.server_hint_key),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     if (!isNew) {
@@ -374,7 +392,7 @@ fun ServerEditScreen(
                         singleLine = true,
                         numeric = true,
                         isError = socksPortErrorText != null,
-                        supportingText = socksPortErrorText,
+                        supportingText = socksPortErrorText ?: stringResource(R.string.server_hint_socks),
                     )
                 }
             }
@@ -403,10 +421,20 @@ fun ServerEditScreen(
                         setAsDefault,
                         { setAsDefault = it },
                     )
+                    Text(
+                        stringResource(R.string.server_hint_set_default),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     SwitchRow(
                         stringResource(R.string.server_enable_ipv6),
                         enableIPv6,
                         { enableIPv6 = it },
+                    )
+                    Text(
+                        stringResource(R.string.server_hint_ipv6),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (globalSettings.enableIPv6 != null) {
                         GlobalOverrideHint("全局设置: 启用 IPv6 = ${globalSettings.enableIPv6}")
@@ -419,8 +447,11 @@ fun ServerEditScreen(
                         singleLine = true,
                         numeric = true,
                         isError = mtuErrorText != null,
-                        supportingText = mtuErrorText ?: globalSettings.mtu?.let { "全局设置: MTU = $it" },
+                        supportingText = mtuErrorText ?: stringResource(R.string.server_hint_mtu),
                     )
+                    if (globalSettings.mtu != null) {
+                        GlobalOverrideHint("全局设置: MTU = ${globalSettings.mtu}")
+                    }
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_keepalive),
                         "30",
@@ -429,8 +460,11 @@ fun ServerEditScreen(
                         singleLine = true,
                         numeric = true,
                         isError = keepAliveErrorText != null,
-                        supportingText = keepAliveErrorText ?: globalSettings.keepAlive?.let { "全局设置: 保活 = ${it}s" },
+                        supportingText = keepAliveErrorText ?: stringResource(R.string.server_hint_keepalive),
                     )
+                    if (globalSettings.keepAlive != null) {
+                        GlobalOverrideHint("全局设置: 保活 = ${globalSettings.keepAlive}s")
+                    }
                 }
             }
 

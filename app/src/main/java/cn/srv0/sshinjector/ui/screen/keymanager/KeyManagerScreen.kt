@@ -722,11 +722,13 @@ fun ImportKeyDialog(
                         Modifier
                             .fillMaxWidth()
                             .height(150.dp),
+                    label = { Text(stringResource(R.string.key_content_label)) },
                     placeholder = {
                         Text(
-                            if (isPublic) "ssh-rsa AAA..." else "...",
+                            if (isPublic) "ssh-rsa AAA..." else "-----BEGIN OPENSSH PRIVATE KEY-----",
                         )
                     },
+                    supportingText = { Text(stringResource(R.string.key_content_help)) },
                 )
                 if (!isPublic) {
                     Spacer(modifier = Modifier.height(12.dp))

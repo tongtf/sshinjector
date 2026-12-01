@@ -393,7 +393,9 @@ private fun AdvancedRulesEditor(
                 .fillMaxWidth()
                 .height(260.dp),
         textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+        label = { Text(stringResource(R.string.routing_rules_label)) },
         placeholder = { Text(stringResource(R.string.multi_exit_rules_placeholder)) },
+        supportingText = { Text(stringResource(R.string.routing_rules_help)) },
     )
 
     if (state.hasNetworkRule) {
@@ -447,6 +449,7 @@ private fun AdvancedRulesEditor(
             modifier = Modifier.weight(1f),
             singleLine = true,
             label = { Text(stringResource(R.string.multi_exit_test_hint)) },
+            placeholder = { Text(stringResource(R.string.multi_exit_test_placeholder)) },
         )
         Spacer(Modifier.width(8.dp))
         Button(onClick = onRunTest) { Text(stringResource(R.string.multi_exit_test_run)) }
@@ -582,6 +585,7 @@ private fun AddDomainDialog(
                     singleLine = true,
                     isError = invalid,
                     label = { Text(stringResource(R.string.routing_domain_hint)) },
+                    placeholder = { Text(stringResource(R.string.routing_domain_placeholder)) },
                 )
                 if (invalid) {
                     Text(
@@ -696,6 +700,7 @@ private fun AppPickerDialog(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text(stringResource(R.string.multi_exit_app_search)) },
+                    placeholder = { Text(stringResource(R.string.resource_app_search_placeholder)) },
                 )
                 if (sharedUids.isNotEmpty()) {
                     Text(

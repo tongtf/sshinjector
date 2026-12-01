@@ -421,7 +421,13 @@ private fun RenameExitDialog(
                     singleLine = true,
                     isError = name.isNotEmpty() && !nameOk,
                     supportingText = {
-                        if (name.isNotEmpty() && !nameOk) Text(nameInvalid)
+                        Text(
+                            if (name.isNotEmpty() && !nameOk) {
+                                nameInvalid
+                            } else {
+                                stringResource(R.string.multi_exit_name_help)
+                            },
+                        )
                     },
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -468,7 +474,13 @@ private fun AddExitDialog(
                     singleLine = true,
                     isError = name.isNotEmpty() && !nameOk,
                     supportingText = {
-                        if (name.isNotEmpty() && !nameOk) Text(nameInvalid)
+                        Text(
+                            if (name.isNotEmpty() && !nameOk) {
+                                nameInvalid
+                            } else {
+                                stringResource(R.string.multi_exit_name_help)
+                            },
+                        )
                     },
                 )
                 Spacer(Modifier.height(12.dp))

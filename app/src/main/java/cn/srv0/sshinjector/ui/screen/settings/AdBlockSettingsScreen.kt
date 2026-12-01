@@ -128,6 +128,7 @@ fun AdBlockSettingsScreen(
                         onValueChange = { urlInput = it },
                         singleLine = true,
                         label = { Text(stringResource(R.string.settings_ad_block_remote_hint)) },
+                        supportingText = { Text(stringResource(R.string.adblock_remote_url_help)) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(12.dp))
@@ -158,6 +159,7 @@ fun AdBlockSettingsScreen(
                         },
                         singleLine = true,
                         label = { Text(stringResource(R.string.settings_ad_block_refresh_interval_label)) },
+                        supportingText = { Text(stringResource(R.string.adblock_refresh_interval_help)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
                     )

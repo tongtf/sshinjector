@@ -279,7 +279,13 @@ fun SettingsScreen(
                     singleLine = true,
                     isError = probeError,
                     supportingText = {
-                        if (probeError) Text(stringResource(R.string.settings_probe_url_invalid))
+                        Text(
+                            if (probeError) {
+                                stringResource(R.string.settings_probe_url_invalid)
+                            } else {
+                                stringResource(R.string.settings_probe_url_help)
+                            },
+                        )
                     },
                     trailingIcon = {
                         if (probeDraft.trim() != (probeUrl ?: "")) {

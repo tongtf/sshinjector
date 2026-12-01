@@ -555,4 +555,33 @@
     <string name="settings_value_range_invalid">Введите целое число от %1$d до %2$d</string>
     <string name="dashboard_memory">Память (Heap/Native)</string>
     <string name="whitelist_go_settings">Открыть настройки</string>
+    <string name="server_intro_title">Данные сервера</string>
+    <string name="server_intro_desc">Эти данные есть в панели VPS-провайдера. Впервые? Используйте мастер настройки.</string>
+    <string name="server_hint_name">Только для списка, например «Гонконг-1», «Офис»</string>
+    <string name="server_hint_host">IP или домен сервера, например 203.0.113.10 / vps.example.com</string>
+    <string name="server_hint_port">SSH-порт, по умолчанию 22; укажите фактический, если меняли</string>
+    <string name="server_hint_username">SSH-пользователь, например root / ubuntu; не sshproxy из мастера</string>
+    <string name="server_hint_key">Выберите ключ; если нет — «Создать». Публичный ключ добавьте в ~/.ssh/authorized_keys</string>
+    <string name="server_hint_socks">Локальный порт прокси, по умолчанию 1080; обычно не меняют</string>
+    <string name="server_hint_mtu">Обычно 1500; если не уверены — как у сервера/по умолчанию</string>
+    <string name="server_hint_keepalive">Интервал keepalive, обычно 30 с; 0 = выключено</string>
+    <string name="server_hint_set_default">По умолчанию: используется для подключения с главной и автозапуска</string>
+    <string name="server_hint_ipv6">Включите, если сервер и сеть поддерживают IPv6; иначе оставьте включённым</string>
+    <string name="server_hint_login_password">Пароль сервера, только для этой настройки и не сохраняется</string>
+    <string name="server_hint_login_user">Нужны root или sudo; если не уверены — root</string>
+    <string name="server_use_wizard">Использовать мастер настройки (рекомендуется)</string>
+    <string name="settings_probe_url_help">Оставьте пустым для NCSI по умолчанию; нужен полный адрес http(s)://</string>
+    <string name="domain_list_url_placeholder">https://example.com/domain-list.txt</string>
+    <string name="domain_list_url_help">URL со списком доменов; сохраняется и загружается оттуда</string>
+    <string name="adblock_remote_url_help">URL текста правил блокировки; пусто = только встроенные/свои правила</string>
+    <string name="adblock_refresh_interval_help">Интервал автообновления в минутах</string>
+    <string name="key_content_label">Содержимое ключа (приватного/публичного)</string>
+    <string name="key_content_help">Вставьте полное содержимое с BEGIN/END; публичный ключ — одна строка ssh-...</string>
+    <string name="resource_app_max_conns_help">1–999; пусто = по квоте категории</string>
+    <string name="resource_app_search_placeholder">Имя или пакет приложения</string>
+    <string name="multi_exit_name_help">Строчные буквы/цифры/_/-, до 32 символов; используется в правилах</string>
+    <string name="routing_rules_label">Текст правил</string>
+    <string name="routing_rules_help">По одной строке «цель -> выход»; default -> выход должен быть последним</string>
+    <string name="multi_exit_test_placeholder">например example.com / пакет / 203.0.113.0/24</string>
+    <string name="routing_domain_placeholder">example.com</string>
 </resources>

@@ -104,6 +104,8 @@ fun DomainListSettingsScreen(
                                 ),
                             )
                         },
+                        placeholder = { Text(stringResource(R.string.domain_list_url_placeholder)) },
+                        supportingText = { Text(stringResource(R.string.domain_list_url_help)) },
                     )
                     Spacer(Modifier.height(12.dp))
                     Row(

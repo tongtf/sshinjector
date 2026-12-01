@@ -555,4 +555,33 @@
     <string name="settings_value_range_invalid">Enter an integer between %1$d and %2$d</string>
     <string name="dashboard_memory">Memory (Heap/Native)</string>
     <string name="whitelist_go_settings">Open settings</string>
+    <string name="server_intro_title">Server details</string>
+    <string name="server_intro_desc">Find these in your VPS provider console. First time? Use one-click setup instead.</string>
+    <string name="server_hint_name">Only shown in the list, e.g. Hong Kong-1, Office</string>
+    <string name="server_hint_host">Server IP or domain, e.g. 203.0.113.10 / vps.example.com</string>
+    <string name="server_hint_port">SSH port, default 22; use the actual port if changed</string>
+    <string name="server_hint_username">SSH login user, e.g. root / ubuntu; not the sshproxy account created by the wizard</string>
+    <string name="server_hint_key">Choose the login key; tap Generate if none. Deploy its public key to ~/.ssh/authorized_keys</string>
+    <string name="server_hint_socks">Local proxy port, default 1080; usually keep it</string>
+    <string name="server_hint_mtu">Usually 1500; keep server/default if unsure</string>
+    <string name="server_hint_keepalive">SSH keepalive, usually 30s; 0 = disabled</string>
+    <string name="server_hint_set_default">Default: used by Home connect and boot auto-connect</string>
+    <string name="server_hint_ipv6">Enable if your server/network supports IPv6; keep on if unsure</string>
+    <string name="server_hint_login_password">Server login password, used for this setup only and never stored</string>
+    <string name="server_hint_login_user">Requires root or sudo; root is fine if unsure</string>
+    <string name="server_use_wizard">Use one-click setup (recommended)</string>
+    <string name="settings_probe_url_help">Leave empty for the default NCSI endpoint; use a full http(s):// URL</string>
+    <string name="domain_list_url_placeholder">https://example.com/domain-list.txt</string>
+    <string name="domain_list_url_help">URL returning the domain list; saved and fetched from there</string>
+    <string name="adblock_remote_url_help">URL of the ad-block rules text; empty = built-in/custom rules only</string>
+    <string name="adblock_refresh_interval_help">Auto-refresh interval in minutes</string>
+    <string name="key_content_label">Private / public key content</string>
+    <string name="key_content_help">Paste the full content including BEGIN/END lines; a public key is one ssh-... line</string>
+    <string name="resource_app_max_conns_help">1–999; empty = follow category quota</string>
+    <string name="resource_app_search_placeholder">App name or package</string>
+    <string name="multi_exit_name_help">Lowercase letters/digits/_/-, max 32 chars; used in rules</string>
+    <string name="routing_rules_label">Rules text</string>
+    <string name="routing_rules_help">One “target -> exit” per line; default -> exit must be the last line</string>
+    <string name="multi_exit_test_placeholder">e.g. example.com / package / 203.0.113.0/24</string>
+    <string name="routing_domain_placeholder">example.com</string>
 </resources>

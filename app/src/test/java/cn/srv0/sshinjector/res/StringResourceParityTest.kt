@@ -68,6 +68,8 @@ class StringResourceParityTest {
             "settings_probe_url_hint",
             "settings_ad_block_remote_hint",
             "multi_exit_rules_placeholder",
+            "domain_list_url_placeholder",
+            "routing_domain_placeholder",
             "server_placeholder_host",
             "server_placeholder_port",
             "server_placeholder_username",

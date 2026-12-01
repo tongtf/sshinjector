@@ -387,6 +387,7 @@ private fun AppLimitDialog(
                     value = conns,
                     onValueChange = { conns = it.filter { ch -> ch.isDigit() }.take(3) },
                     label = { Text(stringResource(R.string.resource_app_max_conns)) },
+                    supportingText = { Text(stringResource(R.string.resource_app_max_conns_help)) },
                     singleLine = true,
                 )
             }
@@ -432,6 +433,7 @@ private fun AppPickerDialog(
                     value = query,
                     onValueChange = { query = it },
                     label = { Text(stringResource(R.string.resource_app_search)) },
+                    placeholder = { Text(stringResource(R.string.resource_app_search_placeholder)) },
                     singleLine = true,
                 )
                 LazyColumn(
