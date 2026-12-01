@@ -12,7 +12,7 @@
 
 <div align="center">
   <img src="https://img.shields.io/badge/Android-13%2B-green.svg?style=flat-square&logo=android" alt="Android 13+">
-  <img src="https://img.shields.io/badge/version-1.3.5-blue.svg?style=flat-square" alt="v1.3.5">
+  <img src="https://img.shields.io/badge/version-1.3.6-blue.svg?style=flat-square" alt="v1.3.6">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="MIT License">
 </div>
 
@@ -27,7 +27,7 @@
 
 > Пошаговая инструкция: **[docs/QUICKSTART.ru.md](docs/QUICKSTART.ru.md)**.
 
-1. **Установите**: скачайте `sshinjector-1.3.5-arm64-v8a-release.apk` из
+1. **Установите**: скачайте `sshinjector-1.3.6-arm64-v8a-release.apk` из
    [Releases](https://github.com/tongtf/sshinjector/releases) (для 32-битных — `armeabi-v7a`).
 2. **Добавьте сервер**: Настройки → Управление серверами → «+» → **Мастер настройки**.
    Укажите хост/SSH-порт и пользователя с root/sudo; приложение создаст ключ и настроит сервер.

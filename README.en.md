@@ -12,7 +12,7 @@
 
 <div align="center">
   <img src="https://img.shields.io/badge/Android-13%2B-green.svg?style=flat-square&logo=android" alt="Android 13+">
-  <img src="https://img.shields.io/badge/version-1.3.5-blue.svg?style=flat-square" alt="v1.3.5">
+  <img src="https://img.shields.io/badge/version-1.3.6-blue.svg?style=flat-square" alt="v1.3.6">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="MIT License">
 </div>
 
@@ -27,7 +27,7 @@
 
 > Step-by-step guide: **[docs/QUICKSTART.en.md](docs/QUICKSTART.en.md)**.
 
-1. **Install**: download `sshinjector-1.3.5-arm64-v8a-release.apk` from
+1. **Install**: download `sshinjector-1.3.6-arm64-v8a-release.apk` from
    [Releases](https://github.com/tongtf/sshinjector/releases) (use `armeabi-v7a` on 32-bit devices).
 2. **Add a server**: Settings → Server management → “+” → **One-click server setup**.
    Enter host/SSH port and a root/sudo account; the app generates a key and hardens the server.
