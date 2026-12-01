@@ -328,6 +328,10 @@ jobs:
             app/build/outputs/bundle/release/*.aab
       
       - name: Generate release notes
+        id: cliff
+        # git-cliff 偶发因 GitHub API/网络返回非零 (runner 上 exit 22) — 不能因此卡住发版,
+        # 下面用 git log 生成等价的 Conventional Commit 列表兜底。
+        continue-on-error: true
         uses: orhun/git-cliff-action@v4
         with:
           config: cliff.toml
@@ -335,7 +339,28 @@ jobs:
         env:
           OUTPUT: RELEASE_NOTES.md
           GITHUB_REPO: ${{ github.repository }}
-      
+
+      - name: Fallback release notes when git-cliff fails
+        run: |
+          if [ -s RELEASE_NOTES.md ]; then
+            echo "git-cliff produced release notes"
+            exit 0
+          fi
+          PREV=$(git tag --sort=-v:refname | grep -v "^${GITHUB_REF_NAME}$" | head -n1)
+          {
+            echo "# ${GITHUB_REF_NAME}"
+            echo
+            if [ -n "$PREV" ]; then
+              echo "Changes since $PREV:"
+              echo
+              git log "${PREV}..HEAD" --pretty=format:'- %s'
+            else
+              git log --pretty=format:'- %s' -20
+            fi
+            echo
+          } > RELEASE_NOTES.md
+          echo "fallback release notes generated (git-cliff outcome: ${{ steps.cliff.outcome }})"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
