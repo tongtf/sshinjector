@@ -584,4 +584,9 @@
     <string name="routing_rules_help">One “target -> exit” per line; default -> exit must be the last line</string>
     <string name="multi_exit_test_placeholder">e.g. example.com / package / 203.0.113.0/24</string>
     <string name="routing_domain_placeholder">example.com</string>
+    <string name="server_global_ipv6">Global setting: IPv6 = %1$s</string>
+    <string name="server_global_mtu">Global setting: MTU = %1$d</string>
+    <string name="server_global_keepalive">Global setting: keepalive = %1$ds</string>
+    <string name="server_enabled">Enabled</string>
+    <string name="server_disabled">Disabled</string>
 </resources>

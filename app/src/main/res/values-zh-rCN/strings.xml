@@ -584,4 +584,9 @@
     <string name="routing_rules_help">每行「目标 -> 出口」；default -> 出口 必须放在最后一行</string>
     <string name="multi_exit_test_placeholder">如 example.com / 应用包名 / 203.0.113.0/24</string>
     <string name="routing_domain_placeholder">example.com</string>
+    <string name="server_global_ipv6">全局设置: 启用 IPv6 = %1$s</string>
+    <string name="server_global_mtu">全局设置: MTU = %1$d</string>
+    <string name="server_global_keepalive">全局设置: 保活 = %1$ds</string>
+    <string name="server_enabled">已启用</string>
+    <string name="server_disabled">已禁用</string>
 </resources>

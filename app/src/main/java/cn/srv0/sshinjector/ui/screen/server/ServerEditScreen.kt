@@ -437,7 +437,18 @@ fun ServerEditScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (globalSettings.enableIPv6 != null) {
-                        GlobalOverrideHint("全局设置: 启用 IPv6 = ${globalSettings.enableIPv6}")
+                        GlobalOverrideHint(
+                            stringResource(
+                                R.string.server_global_ipv6,
+                                stringResource(
+                                    if (globalSettings.enableIPv6 == true) {
+                                        R.string.server_enabled
+                                    } else {
+                                        R.string.server_disabled
+                                    },
+                                ),
+                            ),
+                        )
                     }
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_mtu),
@@ -450,7 +461,9 @@ fun ServerEditScreen(
                         supportingText = mtuErrorText ?: stringResource(R.string.server_hint_mtu),
                     )
                     if (globalSettings.mtu != null) {
-                        GlobalOverrideHint("全局设置: MTU = ${globalSettings.mtu}")
+                        GlobalOverrideHint(
+                            stringResource(R.string.server_global_mtu, globalSettings.mtu ?: 0),
+                        )
                     }
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_keepalive),
@@ -463,7 +476,9 @@ fun ServerEditScreen(
                         supportingText = keepAliveErrorText ?: stringResource(R.string.server_hint_keepalive),
                     )
                     if (globalSettings.keepAlive != null) {
-                        GlobalOverrideHint("全局设置: 保活 = ${globalSettings.keepAlive}s")
+                        GlobalOverrideHint(
+                            stringResource(R.string.server_global_keepalive, globalSettings.keepAlive ?: 0),
+                        )
                     }
                 }
             }

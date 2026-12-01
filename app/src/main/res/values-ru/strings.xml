@@ -584,4 +584,9 @@
     <string name="routing_rules_help">По одной строке «цель -> выход»; default -> выход должен быть последним</string>
     <string name="multi_exit_test_placeholder">например example.com / пакет / 203.0.113.0/24</string>
     <string name="routing_domain_placeholder">example.com</string>
+    <string name="server_global_ipv6">Глобально: IPv6 = %1$s</string>
+    <string name="server_global_mtu">Глобально: MTU = %1$d</string>
+    <string name="server_global_keepalive">Глобально: keepalive = %1$ds</string>
+    <string name="server_enabled">Включено</string>
+    <string name="server_disabled">Отключено</string>
 </resources>
