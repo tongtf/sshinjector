@@ -71,6 +71,7 @@ class TcpStateMachine(
 
     companion object {
         private const val TAG = "PacketProcessor"
+        private const val DEFAULT_MTU = 1500
         private const val RELAY_BUFFER_SIZE = 65535
         private const val RELAY_IDLE_SLEEP_MIN_MS = 1L // 回程空闲退避起点 (非阻塞 read 返回 0 时)
 
@@ -78,11 +79,9 @@ class TcpStateMachine(
         // SshIoDispatcher 的一条线程 (上限 128): 空闲连接 × 125 次/秒是纯 CPU 浪费。
         // 50ms 仍有 20 次/秒的响应粒度, 且**有数据即复位到 MIN** —— 活跃路径零额外延迟。
         private const val RELAY_IDLE_SLEEP_MAX_MS = 50L
-        private const val MAX_TCP_SEGMENT = 1460
-        private const val MAX_TCP_SEGMENT_V6 = 1440 // MTU1500 - IPv6 头40 - TCP 头20
 
         /**
-         * 回程批量交接的段数上限 (64×1460 ≈ 93KB)。逐段交接 (每次一个 CountDownLatch)
+         * 回程批量交接的段数上限 (默认 64×1460 ≈ 93KB)。逐段交接 (每次一个 CountDownLatch)
          * 在 2.5G 带宽下会成为单核瓶颈; 批量把交接次数除以 64, 同时把跨连接排队控制在
          * 百 KB 量级 —— 不想让一条慢连接在写队列里攥着几 MB。
          */
@@ -175,6 +174,22 @@ class TcpStateMachine(
         private const val MAX_PENDING_UPSTREAM_BYTES = 512 * 1024L // 通道就绪前可缓存的上行数据上限 (≥ 通告窗口)
         private const val UPSTREAM_WAIT_LOG_THROTTLE_MS = 3_000L // "上行等待通道" 告警节流 (需比 10s 更密才可见)
         private const val NANOS_PER_MILLI = 1_000_000L // System.nanoTime → ms
+    }
+
+    /**
+     * 会话 MTU (来自合并后的 ServerConfig.mtu)。此前只有 VpnService.Builder.setMtu 用了该值,
+     * 而本状态机的分段/MSS 写死 1500 → 改小 MTU 后我们仍按 1460/1440 注入 TUN, 与接口 MTU
+     * 不一致。这里让它成为分段与 SYN-ACK MSS 的唯一来源, 默认 1500 保持既有行为。
+     */
+    @Volatile private var sessionMtu: Int = DEFAULT_MTU
+
+    fun setMtu(mtu: Int) {
+        sessionMtu = mtu.coerceIn(576, 1500)
+    }
+
+    private fun maxTcpSegment(isIPv6: Boolean): Int {
+        val overhead = if (isIPv6) 60 else 40 // IPv6 头40+TCP头20 / IPv4头20+TCP头20
+        return (sessionMtu - overhead).coerceAtLeast(if (isIPv6) 516 else 536)
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -1549,7 +1564,7 @@ class TcpStateMachine(
      * 每段发送前经 [awaitFlowCapacity] 按客户端通告窗口限流 (RFC 793 流控):
      * 窗口耗尽则阻塞本回程线程 (SSH 背压随之传导到远端发送方), 防止超窗注入被
      * 本机内核丢弃后无法重造 —— 本假 TCP 栈没有重传, 丢一包 = 连接永久卡死。
-     * IPv6 按 MTU1500 收缩到 1440 (1500-40-20), 避免 1520B 超 MTU 注入。
+     * 每段上限 = 会话 MTU - IP/TCP 头 (默认 IPv4 1460 / IPv6 1440), 避免超 MTU 注入。
      */
     private fun writeTcpPayloadToTun(
         conn: TcpConnection,
@@ -1592,7 +1607,7 @@ class TcpStateMachine(
         // 早于 CONNECT 应答)。SOCKS 路径下 relay 在 CONNECT 前就启动了, 所以这里必须缓存。
         if (queued) return
         var pos = offset
-        val maxSegment = if (conn.dstIpBytes.size == 16) MAX_TCP_SEGMENT_V6 else MAX_TCP_SEGMENT
+        val maxSegment = maxTcpSegment(conn.dstIpBytes.size == 16)
         val batch = ArrayList<ByteArray>(RETURN_BATCH_PACKETS)
         while (pos < end) {
             // 先写掉手里的包再进窗口等待: 这些段的 serverSeq 已推进、客户端却还没收到,
@@ -2135,7 +2150,7 @@ class TcpStateMachine(
                 window = ADVERTISED_WINDOW,
             )
             // 选项: [MSS] (+ [NOP WScale shift=ADVERTISED_WSCALE_SHIFT] 当客户端提供 WS)
-            val mss = if (isIPv6) MAX_TCP_SEGMENT_V6 else MAX_TCP_SEGMENT
+            val mss = maxTcpSegment(isIPv6)
             packet.put(0x02)
             packet.put(0x04)
             packet.putShort(mss.toShort())

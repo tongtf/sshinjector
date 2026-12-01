@@ -103,6 +103,11 @@ class PacketProcessor
             enableIPv6 = enable
         }
 
+        /** 会话 MTU: 由 VpnController 在 connect 时用合并后的全局/服务器设置下发。 */
+        fun setMtu(mtu: Int) {
+            tcpStateMachine.setMtu(mtu)
+        }
+
         /** 会话断开时清空 TCP 连接表, 防止跨会话残留 (F6-4) */
         fun resetTcpState() {
             tcpStateMachine.reset()

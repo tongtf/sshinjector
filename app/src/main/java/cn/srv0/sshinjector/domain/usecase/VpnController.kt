@@ -653,6 +653,7 @@ class VpnController
                 packetProcessor.setDnsInterceptor(dnsInterceptor)
                 // S5: IPv6 开关联动 — TUN 侧丢弃 v6 包 + DNS AAAA 回空应答
                 packetProcessor.setEnableIPv6(server.enableIPv6)
+                packetProcessor.setMtu(server.mtu)
                 dnsInterceptor.setEnableIPv6(server.enableIPv6)
                 val dnsModeValue = settingsDataStore.dnsMode.first()
                 this.transportMode = dnsTransportFor(dnsModeValue, whitelistPackages)

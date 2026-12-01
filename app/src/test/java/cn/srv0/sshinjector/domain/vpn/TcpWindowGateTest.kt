@@ -711,6 +711,25 @@ class TcpWindowGateTest {
         }
     }
 
+    @Test
+    fun `session mtu drives SYN-ACK MSS instead of hardcoded 1500`() {
+        val server = FakeSocksServer()
+        val plugin = FakeSocksPlugin(server.port)
+        val tunPackets = CopyOnWriteArrayList<ByteArray>()
+        val sm = newStateMachine(plugin, tunPackets)
+        try {
+            sm.setMtu(1400)
+            sendSyn(sm, clientIp, serverIp)
+            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
+            val synAck = tunPackets.first(::isSynAck)
+            // IPv4 头20 + TCP 头20 + MSS kind/len 2 => 值在偏移 42
+            val mss = be16(synAck, 20 + 20 + 2)
+            assertEquals("全局 MTU=1400 → MSS 必须 1360 (旧实现写死 1460)", 1360, mss)
+        } finally {
+            server.close()
+        }
+    }
+
     private companion object {
         const val SEG = 1000
     }
