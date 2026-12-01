@@ -647,4 +647,27 @@ SOFTWARE.</string>
     <string name="help_item_logs_body">设置 → 日志 → 复制/导出到 Download/，建议打开 DEBUG。反馈请附：状态步骤、发生时间、数据面快照、故障归因；多出口问题附规则文本。</string>
     <string name="help_item_key_title">私钥能导出吗？忘记口令怎么办？</string>
     <string name="help_item_key_body">生成的私钥保存在 Android Keystore，不能导出，只能导出公钥。导入的私钥可带口令（AES-GCM 加密）。忘记口令只能重新导入或生成新密钥，并把新公钥部署到服务器。</string>
+    <string name="tuning_signal_no_data">近 7 天用量样本不足，暂不推荐；继续正常使用几天再来分析</string>
+    <string name="tuning_signal_cap_up">峰值 %1$d 已接近连接上限 %2$d，建议调大</string>
+    <string name="tuning_signal_cap_down">峰值仅 %1$d / 上限 %2$d，当前容量偏大，可下调</string>
+    <string name="tuning_signal_keep">峰值与当前上限匹配，保持</string>
+    <string name="tuning_signal_tier_up">建议从 %1$s 升到 %2$s</string>
+    <string name="tuning_signal_tier_down">建议从 %1$s 降到 %2$s</string>
+    <string name="tuning_signal_caps_create">有 %1$d 个应用建议新建单应用上限</string>
+    <string name="tuning_signal_caps_revoke">有 %1$d 个自动上限长期用不到一半，建议撤销</string>
+    <string name="tuning_signal_quotas_manual">分类配额已手动固定，本次不自动改</string>
+    <string name="tuning_signal_auto_off">自动优化已关闭，建议开启</string>
+    <string name="tuning_button">一键分析历史用量</string>
+    <string name="tuning_title">调优建议（近 7 天）</string>
+    <string name="tuning_result">建议档位：%1$s · 连接上限：%2$d</string>
+    <string name="tuning_apply">应用全部建议</string>
+    <string name="tuning_undo">撤销本次应用</string>
+    <string name="tuning_direction_up">调大</string>
+    <string name="tuning_direction_down">调小</string>
+    <string name="tuning_direction_keep">保持</string>
+    <string name="tuning_direction_manual">已锁定</string>
+    <string name="tuning_applied">已应用 %1$d 项建议</string>
+    <string name="help_item_tuning_title">日志里哪些数字提示要调大/调小参数？</string>
+    <string name="help_item_tuning_body">数据面快照：背压丢段/上行缓存持续涨→增大 sshSendQueue 或窗口；回程缓存溢出→调大 pendingReturn；回程闸门阻塞→调大窗口缩放/回程缓存；TUN 写队列满/控制包丢弃→调大 TUN 队列；SSH 饱和回执&gt;0→线程池已到上限；域名统计接近上限/假 IP 映射占用高→调大对应映射表。手动改数值容易顾此失彼，用「资源与用量 → 一键分析历史用量」直接得到建议值并应用。</string>
+    <string name="tuning_signal_caps_raise">有 %1$d 个应用的单应用上限建议调高</string>
 </resources>

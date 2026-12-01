@@ -86,6 +86,7 @@ fun HelpScreen(
             HelpItem(R.string.help_item_quota_title, R.string.help_item_quota_body, HelpDestination.RESOURCE),
             HelpItem(R.string.help_item_logs_title, R.string.help_item_logs_body, HelpDestination.LOGS),
             HelpItem(R.string.help_item_key_title, R.string.help_item_key_body),
+            HelpItem(R.string.help_item_tuning_title, R.string.help_item_tuning_body, HelpDestination.RESOURCE),
         )
     val resolved = mutableListOf<ResolvedHelpItem>()
     for (item in items) {

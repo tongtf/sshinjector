@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -15,12 +16,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -40,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.domain.model.AppCategory
@@ -47,10 +51,13 @@ import cn.srv0.sshinjector.domain.model.ResourceTier
 import cn.srv0.sshinjector.domain.vpn.AppRecommendation
 import cn.srv0.sshinjector.domain.vpn.AppUsageSummary
 import cn.srv0.sshinjector.domain.vpn.CategoryQuotaMath
+import cn.srv0.sshinjector.domain.vpn.TuningDirection
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.theme.extendedColors
 import cn.srv0.sshinjector.ui.viewmodel.AppLimitUi
 import cn.srv0.sshinjector.ui.viewmodel.InstalledAppUi
 import cn.srv0.sshinjector.ui.viewmodel.ResourceProfileViewModel
+import cn.srv0.sshinjector.ui.viewmodel.ResourceUiState
 import java.util.Locale
 
 /**
@@ -137,6 +144,8 @@ fun ResourceProfileScreen(
                     }
                 }
             }
+
+            item { TuningCard(state = state, viewModel = viewModel) }
 
             item {
                 Text(
@@ -481,6 +490,99 @@ private fun TierRow(
         }
     }
 }
+
+@Composable
+@Suppress("SpreadOperator") // stringResource 的 vararg 签名只能展开;
+private fun TuningCard(
+    state: ResourceUiState,
+    viewModel: ResourceProfileViewModel,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors =
+            CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+            ),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = viewModel::analyze,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(stringResource(R.string.tuning_button))
+            }
+            state.analysis?.let { report ->
+                Text(
+                    stringResource(R.string.tuning_title),
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    stringResource(
+                        R.string.tuning_result,
+                        stringResource(tierLabel(report.suggestedTier)),
+                        report.suggestedMaxConns,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                report.signals.forEach { signal ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = stringResource(directionLabel(signal.direction)),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = directionColor(signal.direction),
+                        )
+                        Spacer(Modifier.padding(horizontal = 4.dp))
+                        val localizedArgs = mutableListOf<Any>()
+                        for (arg in signal.args) {
+                            localizedArgs +=
+                                if (arg is String && arg in ResourceTier.entries.map { it.name }) {
+                                    stringResource(tierLabel(ResourceTier.valueOf(arg)))
+                                } else {
+                                    arg
+                                }
+                        }
+                        Text(
+                            text = stringResource(signal.messageRes, *localizedArgs.toTypedArray()),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = viewModel::applyAnalysis) {
+                        Text(stringResource(R.string.tuning_apply))
+                    }
+                    if (state.analysisUndo != null) {
+                        OutlinedButton(onClick = viewModel::undoAnalysis) {
+                            Text(stringResource(R.string.tuning_undo))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun directionLabel(direction: TuningDirection): Int =
+    when (direction) {
+        TuningDirection.UP -> R.string.tuning_direction_up
+        TuningDirection.DOWN -> R.string.tuning_direction_down
+        TuningDirection.KEEP -> R.string.tuning_direction_keep
+        TuningDirection.MANUAL -> R.string.tuning_direction_manual
+    }
+
+@Composable
+private fun directionColor(direction: TuningDirection): androidx.compose.ui.graphics.Color =
+    when (direction) {
+        TuningDirection.UP -> MaterialTheme.extendedColors.statusOk
+        TuningDirection.DOWN -> MaterialTheme.extendedColors.statusWarning
+        TuningDirection.KEEP, TuningDirection.MANUAL -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
 
 private fun tierLabel(tier: ResourceTier): Int =
     when (tier) {

@@ -3,6 +3,7 @@ package cn.srv0.sshinjector.ui.viewmodel
 import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.AppCategory
 import cn.srv0.sshinjector.domain.model.CategoryQuota
@@ -13,6 +14,8 @@ import cn.srv0.sshinjector.domain.vpn.AppUsageSummary
 import cn.srv0.sshinjector.domain.vpn.CategoryQuotaMath
 import cn.srv0.sshinjector.domain.vpn.ResourceLimits
 import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
+import cn.srv0.sshinjector.domain.vpn.TuningAdvisor
+import cn.srv0.sshinjector.domain.vpn.TuningReport
 import cn.srv0.sshinjector.domain.vpn.UsageRecommendation
 import cn.srv0.sshinjector.ui.screen.settings.AppUidLabels
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -60,6 +63,19 @@ data class ResourceUiState(
     val categoryManual: Boolean = false,
     val uidLabels: Map<Int, String> = emptyMap(),
     val busy: Boolean = false,
+    val analysis: TuningReport? = null,
+    val analysisUndo: AnalysisUndo? = null,
+)
+
+/** 一键应用前的快照: 撤销必须原样恢复, 不做反向推算。 */
+data class AnalysisUndo(
+    val tier: String,
+    val customMax: Int?,
+    val quotaPercents: String?,
+    val manualQuotas: Boolean,
+    val autoOptimize: Boolean,
+    val previousCaps: Map<Int, Int>,
+    val affectedCaps: Set<Int>,
 )
 
 /**
@@ -219,6 +235,112 @@ class ResourceProfileViewModel
             viewModelScope.launch {
                 settings.setAutoOptimize(enabled)
                 _state.value = _state.value.copy(autoOptimize = enabled)
+            }
+        }
+
+        /** 一键分析近 7 天用量: 不读实时日志, 只用可持久化/可复核的历史数据。 */
+        fun analyze() {
+            viewModelScope.launch {
+                val am = context.getSystemService(android.app.ActivityManager::class.java)
+                val report =
+                    withContext(Dispatchers.Default) {
+                        val tier =
+                            settings.resourceTierOrNull.first()?.let(ResourceTier::fromName)
+                                ?: recommendedTierForDevice()
+                        val customMax = settings.customMaxConnections.first()
+                        val base = tier.preset()
+                        val limitsNow =
+                            if (tier == ResourceTier.CUSTOM) {
+                                base.copy(maxConnections = customMax ?: base.maxConnections)
+                            } else {
+                                base
+                            }
+                        val quotas = quotasFor(tier, limitsNow)
+                        val usage = usageStore.summaries(USAGE_DAYS)
+                        TuningAdvisor.advise(
+                            usage = usage,
+                            currentTier = tier,
+                            currentLimits = limitsNow,
+                            currentQuotas = quotas,
+                            currentCaps = limits.appCaps,
+                            manualAppUids = limits.manualAppUids,
+                            manualQuotas = settings.categoryPercentsManual.first(),
+                            autoOptimize = settings.autoOptimize.first(),
+                            lowRamDevice = am?.isLowRamDevice ?: false,
+                            memoryClassMb = am?.memoryClass ?: 256,
+                            categoryOf = { uid -> classifier.classify(uid) },
+                        )
+                    }
+                _state.value = _state.value.copy(analysis = report)
+            }
+        }
+
+        /** 应用建议: 全部写入走既有设置入口, 并留快照供撤销。 */
+        fun applyAnalysis() {
+            val report = _state.value.analysis ?: return
+            viewModelScope.launch {
+                val current = _state.value
+                val undo =
+                    AnalysisUndo(
+                        tier = current.tier.name,
+                        customMax = settings.customMaxConnections.first(),
+                        quotaPercents = settings.categoryPercents.first(),
+                        manualQuotas = current.categoryManual,
+                        autoOptimize = current.autoOptimize,
+                        previousCaps = limits.appCaps,
+                        affectedCaps =
+                            current.analysis
+                                ?.capChanges
+                                ?.keys
+                                .orEmpty(),
+                    )
+                settings.setResourceTier(report.suggestedTier.name)
+                if (report.suggestedTier == ResourceTier.CUSTOM) {
+                    settings.setCustomMaxConnections(report.suggestedMaxConns)
+                }
+                if (!current.categoryManual && report.suggestedQuotas != current.quotas) {
+                    settings.setCategoryPercents(
+                        AppCategory.entries.joinToString(",") {
+                            report.suggestedQuotas[it]?.percent?.toString() ?: "0"
+                        },
+                    )
+                }
+                limits.apply(report.suggestedTier, report.suggestedLimits, report.suggestedQuotas)
+                report.capChanges.forEach { (uid, cap) ->
+                    if (cap > 0) usageStore.setLimit(uid, cap) else usageStore.clearAppCap(uid)
+                }
+                if (report.signals.any { it.messageRes == R.string.tuning_signal_auto_off }) {
+                    settings.setAutoOptimize(true)
+                }
+                _state.value = current.copy(analysisUndo = undo)
+                refresh()
+            }
+        }
+
+        /** 撤销: 原样回写应用前快照。 */
+        fun undoAnalysis() {
+            val undo = _state.value.analysisUndo ?: return
+            viewModelScope.launch {
+                settings.setResourceTier(undo.tier)
+                settings.setCustomMaxConnections(undo.customMax)
+                undo.quotaPercents?.let { settings.setCategoryPercents(it) }
+                settings.setCategoryPercentsManual(undo.manualQuotas)
+                settings.setAutoOptimize(undo.autoOptimize)
+                val tier = ResourceTier.fromName(undo.tier)
+                val base = tier.preset()
+                val lim =
+                    if (tier == ResourceTier.CUSTOM) {
+                        base.copy(maxConnections = undo.customMax ?: base.maxConnections)
+                    } else {
+                        base
+                    }
+                limits.apply(tier, lim, quotasFor(tier, lim))
+                (undo.affectedCaps + undo.previousCaps.keys).distinct().forEach { uid ->
+                    val prev = undo.previousCaps[uid]
+                    if (prev == null) usageStore.clearAppCap(uid) else usageStore.setLimit(uid, prev)
+                }
+                _state.value = _state.value.copy(analysisUndo = null)
+                refresh()
             }
         }
 

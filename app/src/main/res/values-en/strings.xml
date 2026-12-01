@@ -626,4 +626,27 @@
     <string name="help_item_logs_body">Settings → Logs → copy/export to Download/; enable DEBUG first. Attach the status step, time, data-plane snapshot and failure summary; for multi-exit issues also include the rules text.</string>
     <string name="help_item_key_title">Can I export the private key? What if I forget the passphrase?</string>
     <string name="help_item_key_body">Generated private keys stay in Android Keystore and cannot be exported; only the public key can. Imported keys may have a passphrase (AES-GCM encrypted). If forgotten, re-import or generate a new key and deploy its public key.</string>
+    <string name="tuning_signal_no_data">Not enough usage samples in the last 7 days; keep using the app and retry</string>
+    <string name="tuning_signal_cap_up">Peak %1$d is close to the connection cap %2$d — increase it</string>
+    <string name="tuning_signal_cap_down">Peak is only %1$d of cap %2$d — the current cap is too large</string>
+    <string name="tuning_signal_keep">Peak matches the current cap — keep it</string>
+    <string name="tuning_signal_tier_up">Suggested upgrade: %1$s → %2$s</string>
+    <string name="tuning_signal_tier_down">Suggested downgrade: %1$s → %2$s</string>
+    <string name="tuning_signal_caps_create">%1$d apps should get a per-app cap</string>
+    <string name="tuning_signal_caps_revoke">%1$d app caps stay under half used — revoke them</string>
+    <string name="tuning_signal_quotas_manual">Category quotas are manually locked and will not be changed</string>
+    <string name="tuning_signal_auto_off">Auto tuning is off — turning it on is recommended</string>
+    <string name="tuning_button">Analyze 7-day usage</string>
+    <string name="tuning_title">Tuning advice (last 7 days)</string>
+    <string name="tuning_result">Suggested tier: %1$s · connection cap: %2$d</string>
+    <string name="tuning_apply">Apply all suggestions</string>
+    <string name="tuning_undo">Undo this apply</string>
+    <string name="tuning_direction_up">Increase</string>
+    <string name="tuning_direction_down">Decrease</string>
+    <string name="tuning_direction_keep">Keep</string>
+    <string name="tuning_direction_manual">Locked</string>
+    <string name="tuning_applied">Applied %1$d suggestions</string>
+    <string name="help_item_tuning_title">Which log numbers say a parameter should go up or down?</string>
+    <string name="help_item_tuning_body">Data-plane snapshot: rising backpressure drops/uplink buffer → increase sshSendQueue or the return window; pendingReturn overflow → increase that buffer; flow-gate blocking → increase window scale/return buffer; TUN queue full/control drops → increase the TUN queue; caller-runs count > 0 → the SSH IO pool is saturated; domain stats or fake-IP map near their cap → raise those maps. Manual tuning is easy to get wrong — use Resources &amp; usage → Analyze 7-day usage for concrete values and apply them in one tap.</string>
+    <string name="tuning_signal_caps_raise">%1$d apps should have their per-app cap raised</string>
 </resources>

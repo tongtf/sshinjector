@@ -626,4 +626,27 @@
     <string name="help_item_logs_body">Настройки → Логи → копировать/экспорт в Download/; включите DEBUG. Приложите шаг статуса, время, снимок данных и сводку сбоев; для мульти-выходов — текст правил.</string>
     <string name="help_item_key_title">Можно ли экспортировать приватный ключ? Забыл пароль — что делать?</string>
     <string name="help_item_key_body">Сгенерированные ключи хранятся в Android Keystore и не экспортируются; экспортируется только публичный. У импортированных может быть пароль (AES-GCM). Если забыли — импортируйте или создайте новый ключ и разверните его публичную часть.</string>
+    <string name="tuning_signal_no_data">Недостаточно данных за 7 дней; продолжите пользоваться приложением</string>
+    <string name="tuning_signal_cap_up">Пик %1$d близок к лимиту %2$d — увеличьте лимит</string>
+    <string name="tuning_signal_cap_down">Пик всего %1$d при лимите %2$d — лимит слишком велик</string>
+    <string name="tuning_signal_keep">Пик соответствует лимиту — оставить как есть</string>
+    <string name="tuning_signal_tier_up">Рекомендуется повысить: %1$s → %2$s</string>
+    <string name="tuning_signal_tier_down">Рекомендуется понизить: %1$s → %2$s</string>
+    <string name="tuning_signal_caps_create">Для %1$d приложений добавить персональный лимит</string>
+    <string name="tuning_signal_caps_revoke">%1$d лимитов используются меньше половины — отозвать</string>
+    <string name="tuning_signal_quotas_manual">Квоты категорий зафиксированы вручную и не меняются</string>
+    <string name="tuning_signal_auto_off">Автооптимизация выключена — рекомендуется включить</string>
+    <string name="tuning_button">Анализ за 7 дней</string>
+    <string name="tuning_title">Рекомендации (7 дней)</string>
+    <string name="tuning_result">Профиль: %1$s · лимит соединений: %2$d</string>
+    <string name="tuning_apply">Применить все</string>
+    <string name="tuning_undo">Отменить применение</string>
+    <string name="tuning_direction_up">Увеличить</string>
+    <string name="tuning_direction_down">Уменьшить</string>
+    <string name="tuning_direction_keep">Оставить</string>
+    <string name="tuning_direction_manual">Зафиксировано</string>
+    <string name="tuning_applied">Применено рекомендаций: %1$d</string>
+    <string name="help_item_tuning_title">Какие числа в логе говорят, что параметр нужно увеличить или уменьшить?</string>
+    <string name="help_item_tuning_body">Снимок данных: рост потерь backpressure/очереди исходящих → увеличьте sshSendQueue или окно; переполнение pendingReturn → увеличьте этот буфер; блокировка окна → окно/буфер ответа; очередь TUN заполнена → очередь TUN; счётчик CallerRuns &gt; 0 → пул SSH IO перегружен; статистика доменов/таблица fake IP близки к лимиту → увеличьте таблицы. Вручную легко ошибиться — используйте «Ресурсы и использование → Анализ за 7 дней» для конкретных значений и применения в одно касание.</string>
+    <string name="tuning_signal_caps_raise">Для %1$d приложений рекомендуется повысить лимит</string>
 </resources>
