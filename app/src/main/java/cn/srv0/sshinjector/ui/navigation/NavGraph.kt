@@ -16,6 +16,7 @@ import cn.srv0.sshinjector.ui.screen.server.ServerWizardScreen
 import cn.srv0.sshinjector.ui.screen.settings.AdBlockSettingsScreen
 import cn.srv0.sshinjector.ui.screen.settings.DomainListSettingsScreen
 import cn.srv0.sshinjector.ui.screen.settings.DomainStatsScreen
+import cn.srv0.sshinjector.ui.screen.settings.HelpDestination
 import cn.srv0.sshinjector.ui.screen.settings.HelpScreen
 import cn.srv0.sshinjector.ui.screen.settings.LogScreen
 import cn.srv0.sshinjector.ui.screen.settings.ResourceProfileScreen
@@ -87,7 +88,24 @@ fun AppNavGraph(
             )
         }
         composable("help") {
-            HelpScreen(onBack = { navController.popBackStack() })
+            HelpScreen(
+                onBack = { navController.popBackStack() },
+                onOpen = { destination ->
+                    when (destination) {
+                        HelpDestination.ADD_SERVER -> navController.navigate("server/wizard")
+                        HelpDestination.CONNECT ->
+                            navController.navigate("dashboard") {
+                                popUpTo("dashboard") { inclusive = true }
+                                launchSingleTop = true
+                            }
+                        HelpDestination.WHITELIST -> navController.navigate("whitelist")
+                        HelpDestination.LOGS -> navController.navigate("logs")
+                        HelpDestination.MULTI_EXIT -> navController.navigate("multi_exit")
+                        HelpDestination.STATS -> navController.navigate("domain_stats")
+                        HelpDestination.RESOURCE -> navController.navigate("resource_profile")
+                    }
+                },
+            )
         }
         composable("resource_profile") {
             ResourceProfileScreen(onNavigateBack = { navController.popBackStack() })
