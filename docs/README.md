@@ -6,7 +6,9 @@
 
 | 文档 | 用途 |
 |------|------|
-| [../README.md](../README.md) / [README.en.md](../README.en.md) / [README.ru.md](../README.ru.md) | 项目概览、功能、快速开始、**一键服务端配置入口**、构建与测试 |
+| [../README.md](../README.md) / [README.en.md](../README.en.md) / [README.ru.md](../README.ru.md) | 项目落地页：适用人群、下载安装、4 步快速开始、FAQ、文档导航（技术细节已移出） |
+| [QUICKSTART.md](QUICKSTART.md) / [QUICKSTART.en.md](QUICKSTART.en.md) / [QUICKSTART.ru.md](QUICKSTART.ru.md) | 5 分钟上手（三语）：安装 → 服务器 → 白名单 → 连接 → 首次排障 |
+| [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md) | 开发者指南：技术栈、构建、架构、数据面不变量、测试、发布 |
 | [USER_GUIDE.md](USER_GUIDE.md) | 安装、服务器管理（含一键配置向导 4 步）、白名单、连接状态、设置、域名统计、日志、排障、FAQ |
 | [server-setup.md](server-setup.md) | 服务端配置：一键配置内部流程、手动命令、OpenSSH/dropbear 差异、验证与回滚 |
 | [specs/2026-10-18-device-verification-checklist.md](specs/2026-10-18-device-verification-checklist.md) | **数据面改动的唯一回归矩阵**（场景 S0–S17 + 阈值速查）。新增计数器/告警行必须同步更新它 |
@@ -15,7 +17,7 @@
 
 | 文档 | 状态 |
 |------|------|
-| [diagrams/index.html](diagrams/index.html) | 架构/流程/状态机/时序图集。**最后同步 2026-10-08**，此后 10-18/10-19 数据面与统计改造未全部回灌；部分图有事实错误（以 AGENTS.md 为准）。入口页与 [review-checklist.md](diagrams/review-checklist.md) 已标注当前漂移 |
+| [diagrams/index.html](diagrams/index.html) | 仓库内 HTML 图集，**最后同步 2026-10-08**，已过期；**当前图集以 Wiki 的 [Diagrams](https://github.com/tongtf/sshinjector/wiki/Diagrams) 为准**（Mermaid，2026-12 按 v1.3.5 重画） |
 | [diagrams/*.html](diagrams/) | 14 张图，覆盖系统架构、包流、TCP、DNS、VPN 建连/状态、SOCKS5 状态、SSH 重连、密钥、一键配置、甘特等；同上，仅作辅助 |
 | [evidence/2026-09-30-status-chain.md](evidence/2026-09-30-status-chain.md) | 一次排障取证记录（时点材料） |
 
@@ -35,7 +37,8 @@
 
 ## 维护约定
 
-- 改了**用户可见行为或 UI 路径** → 更新三语 README + USER_GUIDE（必要时 server-setup）
+- 改了**用户可见行为或 UI 路径** → 更新三语 README + QUICKSTART（三语）+ USER_GUIDE（必要时 server-setup）
+- 改了**构建/测试/架构** → 更新 DEVELOPER_GUIDE + AGENTS.md（Wiki Developer-Guide 可同步）
 - 改了**数据面/状态面** → 更新 AGENTS.md 架构说明 + 回归清单；图集能补则补，补不了就在 index 标注漂移
 - 新增文档先决定它属于「活文档」还是「历史记录」，后者必须在开头加状态横幅
 - 三语 README 的构建产物路径一律用通配符/占位符，不写死版本号与 ABI 名
