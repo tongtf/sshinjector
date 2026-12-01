@@ -17,9 +17,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -27,10 +26,12 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -151,18 +152,26 @@ fun ServerListScreen(
                         .padding(innerPadding),
                 contentAlignment = Alignment.Center,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     Text(
                         stringResource(R.string.server_no_servers),
                         fontSize = 18.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         stringResource(R.string.server_add_hint),
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                     )
+                    Button(onClick = onAddWizard) {
+                        Text(stringResource(R.string.add_server_choice_wizard))
+                    }
+                    OutlinedButton(onClick = onAddServer) {
+                        Text(stringResource(R.string.add_server_choice_manual))
+                    }
                 }
             }
         } else {
@@ -341,27 +350,32 @@ fun ServerCard(
                                 ).padding(horizontal = 8.dp, vertical = 2.dp),
                     )
                 }
-                IconButton(onClick = onConnect) {
+                TextButton(
+                    onClick = onConnect,
+                    contentPadding =
+                        androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 8.dp,
+                            vertical = 0.dp,
+                        ),
+                ) {
                     if (isConnecting) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
+                            modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     } else {
-                        Icon(
-                            if (server.isActive) {
-                                Icons.Default.Close
-                            } else {
-                                Icons.Default.PlayArrow
-                            },
-                            contentDescription =
-                                if (server.isActive) {
-                                    stringResource(R.string.server_disconnect)
-                                } else {
-                                    stringResource(R.string.server_connect)
-                                },
-                            tint =
+                        Text(
+                            text =
+                                stringResource(
+                                    if (server.isActive) {
+                                        R.string.server_disconnect
+                                    } else {
+                                        R.string.server_connect
+                                    },
+                                ),
+                            fontSize = 12.sp,
+                            color =
                                 if (server.isActive) {
                                     MaterialTheme.colorScheme.error
                                 } else {

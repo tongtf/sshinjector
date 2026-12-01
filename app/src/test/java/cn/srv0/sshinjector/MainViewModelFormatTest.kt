@@ -61,7 +61,7 @@ class MainViewModelFormatTest {
     @Test
     fun `status display shows failing step when degraded`() {
         assertEquals(
-            "连接异常 · 隧道通道",
+            "连接异常 · 服务器通道",
             MainViewModel.buildStatusDisplay(
                 VpnState(status = VpnState.VpnStatus.Connected, failedStep = HealthStep.TUNNEL),
                 zh,
@@ -72,7 +72,7 @@ class MainViewModelFormatTest {
     @Test
     fun `status display attributes connect failure with step`() {
         assertEquals(
-            "连接失败 · 身份认证",
+            "连接失败 · 账号认证",
             MainViewModel.buildStatusDisplay(
                 VpnState(status = VpnState.VpnStatus.Failed, failedStep = HealthStep.AUTH),
                 zh,
@@ -84,7 +84,7 @@ class MainViewModelFormatTest {
         )
         // 连接失败的归因在 controller disconnect (state=Disconnected) 之后补写, 必须仍带步骤
         assertEquals(
-            "连接失败 · SSH 连接",
+            "连接失败 · 服务器连接",
             MainViewModel.buildStatusDisplay(
                 VpnState(status = VpnState.VpnStatus.Disconnected, failedStep = HealthStep.SSH),
                 zh,
@@ -147,7 +147,7 @@ class MainViewModelFormatTest {
     @Test
     fun `status display connect failure takes precedence over stage`() {
         assertEquals(
-            "连接失败 · 虚拟网卡",
+            "连接失败 · 手机 VPN",
             MainViewModel.buildStatusDisplay(
                 VpnState(
                     status = VpnState.VpnStatus.Connecting,

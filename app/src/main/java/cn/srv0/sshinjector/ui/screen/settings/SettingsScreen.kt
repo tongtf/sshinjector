@@ -15,10 +15,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -30,6 +32,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -51,10 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
-import cn.srv0.sshinjector.domain.vpn.DNS_MODE_DOMAIN_SPLIT
-import cn.srv0.sshinjector.domain.vpn.DNS_MODE_REMOTE
-import cn.srv0.sshinjector.domain.vpn.DNS_MODE_SYSTEM
-import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
+import cn.srv0.sshinjector.ui.component.DnsModeDialog
 import cn.srv0.sshinjector.ui.locale.LocaleManager
 import cn.srv0.sshinjector.ui.viewmodel.dnsModeLabel
 import java.net.URI
@@ -89,6 +89,8 @@ fun SettingsScreen(
     var showBiometricDialog by remember { mutableStateOf(false) }
     var showLangDialog by remember { mutableStateOf(false) }
     var showLicenseDialog by remember { mutableStateOf(false) }
+    var showMtuInput by remember { mutableStateOf(false) }
+    var showKeepAliveInput by remember { mutableStateOf(false) }
     // probe URL 草稿: 只在失焦/初始时与存储同步 — 旧实现每敲一键写一次 DataStore 且立即
     // 生效, 半截 URL 会让 ConnectivityProber 误判 invalid endpoint → 2 连败降级显示"连接异常"
     var probeDraft by rememberSaveable { mutableStateOf(probeUrl ?: "") }
@@ -147,7 +149,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_server_management_desc),
                     trailing = {
                         Icon(
-                            Icons.Default.Settings,
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -159,7 +161,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_key_management_desc),
                     trailing = {
                         Icon(
-                            Icons.Default.Settings,
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -171,7 +173,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_whitelist_desc),
                     trailing = {
                         Icon(
-                            Icons.Default.Settings,
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -183,7 +185,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_resource_profile_desc),
                     trailing = {
                         Icon(
-                            Icons.Default.Settings,
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -233,6 +235,9 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp),
                 )
+                TextButton(onClick = { showMtuInput = true }) {
+                    Text(stringResource(R.string.settings_exact_value))
+                }
                 if (mtu != null) {
                     TextButton(onClick = { viewModel.clearMtu() }) {
                         Text(stringResource(R.string.settings_follow_server))
@@ -254,6 +259,9 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp),
                 )
+                TextButton(onClick = { showKeepAliveInput = true }) {
+                    Text(stringResource(R.string.settings_exact_value))
+                }
                 if (keepAlive != null) {
                     TextButton(onClick = { viewModel.clearKeepAlive() }) {
                         Text(stringResource(R.string.settings_follow_server))
@@ -313,10 +321,10 @@ fun SettingsScreen(
                     title = stringResource(R.string.settings_connection_mode),
                     subtitle = dnsModeLabel(dnsMode, context),
                     trailing = {
-                        Text(
-                            text = dnsModeLabel(dnsMode, context),
-                            fontSize = 14.sp,
-                            color = MaterialTheme.colorScheme.primary,
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
                         )
                     },
                     onClick = { showDnsDialog = true },
@@ -345,7 +353,7 @@ fun SettingsScreen(
                                 Spacer(Modifier.width(8.dp))
                             }
                             Icon(
-                                Icons.Default.Settings,
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                             )
@@ -359,7 +367,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_domain_list_desc),
                     trailing = {
                         Icon(
-                            Icons.Default.Settings,
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -372,7 +380,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_multi_exit_desc),
                     trailing = {
                         Icon(
-                            Icons.Default.Settings,
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -398,7 +406,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_ad_block_custom_desc),
                     trailing = {
                         Icon(
-                            Icons.Default.Settings,
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -437,7 +445,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_license_desc),
                     trailing = {
                         Icon(
-                            Icons.Default.Info,
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -445,11 +453,23 @@ fun SettingsScreen(
                     onClick = { showLicenseDialog = true },
                 )
                 SettingsRow(
+                    title = stringResource(R.string.settings_help),
+                    subtitle = stringResource(R.string.settings_help_desc),
+                    trailing = {
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    },
+                    onClick = { openHelp(context) },
+                )
+                SettingsRow(
                     title = stringResource(R.string.settings_github),
                     subtitle = stringResource(R.string.settings_github_url),
                     trailing = {
                         Icon(
-                            Icons.Default.Info,
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -497,6 +517,32 @@ fun SettingsScreen(
         )
     }
 
+    if (showMtuInput) {
+        ExactValueDialog(
+            title = stringResource(R.string.settings_mtu, mtu ?: 1500),
+            initial = mtu ?: 1500,
+            range = 576..1500,
+            onConfirm = {
+                viewModel.setMtu(it)
+                showMtuInput = false
+            },
+            onDismiss = { showMtuInput = false },
+        )
+    }
+
+    if (showKeepAliveInput) {
+        ExactValueDialog(
+            title = stringResource(R.string.settings_keepalive, keepAlive ?: 30),
+            initial = keepAlive ?: 30,
+            range = 0..3600,
+            onConfirm = {
+                viewModel.setKeepAlive(it)
+                showKeepAliveInput = false
+            },
+            onDismiss = { showKeepAliveInput = false },
+        )
+    }
+
     if (showLangDialog) {
         val langOptions =
             listOf(
@@ -525,7 +571,7 @@ fun SettingsScreen(
                             Text(LocaleManager.getDisplayLabel(code, context), fontSize = 16.sp)
                             if (language == code) {
                                 Icon(
-                                    Icons.Default.Settings,
+                                    Icons.Default.Check,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
@@ -549,57 +595,13 @@ fun SettingsScreen(
     }
 
     if (showDnsDialog) {
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { showDnsDialog = false },
-            title = { Text(stringResource(R.string.settings_connection_mode_title)) },
-            text = {
-                Column {
-                    listOf(
-                        DNS_MODE_REMOTE to stringResource(R.string.dashboard_dns_remote) to
-                            stringResource(R.string.dns_remote_desc),
-                        DNS_MODE_SYSTEM to stringResource(R.string.dashboard_dns_direct) to
-                            stringResource(R.string.dns_direct_desc),
-                        DNS_MODE_WHITELIST to stringResource(R.string.dashboard_dns_whitelist) to
-                            stringResource(R.string.dns_whitelist_desc),
-                        DNS_MODE_DOMAIN_SPLIT to stringResource(R.string.dashboard_dns_domain) to
-                            stringResource(R.string.dns_domain_desc),
-                    ).forEach { (item, desc) ->
-                        val (value, label) = item
-                        Row(
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        viewModel.setDnsMode(value)
-                                        showDnsDialog = false
-                                    }.padding(vertical = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(label, fontSize = 16.sp)
-                                Text(
-                                    desc,
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (dnsMode == value) {
-                                Icon(
-                                    Icons.Default.Settings,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                    }
-                }
+        DnsModeDialog(
+            selected = dnsMode,
+            onSelect = {
+                viewModel.setDnsMode(it)
+                showDnsDialog = false
             },
-            confirmButton = {
-                TextButton(onClick = { showDnsDialog = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
+            onDismiss = { showDnsDialog = false },
         )
     }
 
@@ -704,6 +706,69 @@ private fun TextButton(
 }
 
 /** 探测地址校验: http/https + 可解析 host (保存时一次性校验, 不在按键路径上)。 */
+@Composable
+private fun ExactValueDialog(
+    title: String,
+    initial: Int,
+    range: IntRange,
+    onConfirm: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var draft by remember { mutableStateOf(initial.toString()) }
+    val parsed = draft.toIntOrNull()
+    val valid = parsed != null && parsed in range
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it.filter(Char::isDigit) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = draft.isNotEmpty() && !valid,
+                    supportingText = {
+                        Text(
+                            if (valid) {
+                                stringResource(R.string.settings_value_range, range.first, range.last)
+                            } else {
+                                stringResource(R.string.settings_value_range_invalid, range.first, range.last)
+                            },
+                        )
+                    },
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { parsed?.let(onConfirm) },
+                enabled = valid,
+            ) { Text(stringResource(R.string.save)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        },
+    )
+}
+
+private fun openHelp(context: android.content.Context) {
+    val intent =
+        android.content.Intent(
+            android.content.Intent.ACTION_VIEW,
+            android.net.Uri.parse("https://github.com/tongtf/sshinjector/wiki"),
+        )
+    try {
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        cn.srv0.sshinjector.domain.usecase.VpnController.appLogThrottled(
+            "打开发使用帮助失败 — ${e.message}",
+            level = cn.srv0.sshinjector.ui.viewmodel.LogLevel.WARNING,
+            throttleKey = "打开发使用帮助失败",
+        )
+    }
+}
+
 private fun isValidProbeUrl(raw: String): Boolean =
     try {
         val uri = URI(raw)

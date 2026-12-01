@@ -88,6 +88,7 @@ fun LogScreen(
     var showDebug by remember { mutableStateOf(false) }
     // 正在选出口的域名 (null = 对话框关闭): 全页共用一个 AlertDialog, 不为每行各建一个
     var routingDomain by remember { mutableStateOf<String?>(null) }
+    var showClearConfirm by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -194,12 +195,7 @@ fun LogScreen(
                             contentDescription = stringResource(R.string.log_export),
                         )
                     }
-                    IconButton(
-                        onClick = {
-                            viewModel.clear()
-                            toast(msgCleared)
-                        },
-                    ) {
+                    IconButton(onClick = { showClearConfirm = true }) {
                         Icon(
                             Icons.Default.Delete,
                             contentDescription = stringResource(R.string.log_clear),
@@ -302,6 +298,28 @@ fun LogScreen(
                 }
             }
         }
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text(stringResource(R.string.log_clear_confirm)) },
+            text = { Text(stringResource(R.string.log_clear_confirm_msg)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearConfirm = false
+                        viewModel.clear()
+                        toast(msgCleared)
+                    },
+                ) { Text(stringResource(R.string.clear)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
     }
 
     // 统一个出口选择对话框: default 显示为"主出口", 其余显示出口名

@@ -2,6 +2,7 @@ package cn.srv0.sshinjector.ui.screen.whitelist
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.WhitelistApp
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -17,6 +18,7 @@ class WhitelistViewModel
     constructor(
         private val serverRepository: ServerRepository,
         private val installedAppsSource: InstalledAppsSource,
+        private val settingsDataStore: SettingsDataStore,
     ) : ViewModel() {
         private val _enabledPackages = MutableStateFlow<Set<String>>(emptySet())
         val enabledPackages: StateFlow<Set<String>> = _enabledPackages.asStateFlow()
@@ -28,7 +30,14 @@ class WhitelistViewModel
         private val _appsLoaded = MutableStateFlow(false)
         val appsLoaded: StateFlow<Boolean> = _appsLoaded.asStateFlow()
 
+        /** 当前连接模式: 白名单只在 [DNS_MODE_WHITELIST] 下生效, 页面需要据此提示。 */
+        private val _dnsMode = MutableStateFlow(0)
+        val dnsMode: StateFlow<Int> = _dnsMode.asStateFlow()
+
         init {
+            viewModelScope.launch {
+                settingsDataStore.dnsMode.collect { _dnsMode.value = it }
+            }
             viewModelScope.launch {
                 serverRepository.enabledWhitelistFlow.collect { list ->
                     _enabledPackages.value = list.map { it.packageName }.toSet()

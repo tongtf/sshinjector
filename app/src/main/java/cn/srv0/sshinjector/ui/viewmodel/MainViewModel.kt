@@ -542,25 +542,32 @@ class MainViewModel
 
         fun switchDnsMode() {
             viewModelScope.launch {
-                val current = settingsDataStore.dnsMode.first()
-                val next = nextDnsMode(current)
-                settingsDataStore.setDnsMode(next)
-                if (_uiState.value.isConnected) {
-                    vpnController.updateDnsMode()
-                    try {
-                        val intent =
-                            Intent(context, SshVpnService::class.java).apply {
-                                action = SshVpnService.ACTION_REBUILD
-                            }
-                        context.startService(intent)
-                    } catch (e: Exception) {
-                        // 后台 startService 可能被系统限制 → 设置改了却没重建, 零信号
-                        VpnController.appLogThrottled(
-                            "重建 VPN 触发失败 · ${e.message} — 设置改动需重连后生效",
-                            level = LogLevel.WARNING,
-                            throttleKey = "重建 VPN 触发失败",
-                        )
-                    }
+                applyDnsMode(nextDnsMode(settingsDataStore.dnsMode.first()))
+            }
+        }
+
+        /** 首页模式 chip / 选择对话框: 直接指定模式，而不是循环切换。 */
+        fun setDnsMode(mode: Int) {
+            viewModelScope.launch { applyDnsMode(mode) }
+        }
+
+        private suspend fun applyDnsMode(mode: Int) {
+            settingsDataStore.setDnsMode(mode)
+            if (_uiState.value.isConnected) {
+                vpnController.updateDnsMode()
+                try {
+                    val intent =
+                        Intent(context, SshVpnService::class.java).apply {
+                            action = SshVpnService.ACTION_REBUILD
+                        }
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    // 后台 startService 可能被系统限制 → 设置改了却没重建, 零信号
+                    VpnController.appLogThrottled(
+                        "重建 VPN 触发失败 · ${e.message} — 设置改动需重连后生效",
+                        level = LogLevel.WARNING,
+                        throttleKey = "重建 VPN 触发失败",
+                    )
                 }
             }
         }

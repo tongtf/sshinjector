@@ -22,8 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -97,6 +96,7 @@ fun DomainStatsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf<String?>(null) }
+    var showMore by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     val snackbarHost = remember { SnackbarHostState() }
 
@@ -220,22 +220,33 @@ fun DomainStatsScreen(
                             contentDescription = stringResource(R.string.domain_stats_export),
                         )
                     }
-                    IconButton(onClick = { viewModel.probeAppUid() }) {
-                        Icon(
-                            Icons.Default.Info,
-                            contentDescription = stringResource(R.string.domain_stats_app_uid_probe),
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            expanded = null
-                            confirmClear = true
-                        },
-                    ) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = stringResource(R.string.domain_stats_clear),
-                        )
+                    Box {
+                        IconButton(onClick = { showMore = true }) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = stringResource(R.string.domain_stats_more),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showMore,
+                            onDismissRequest = { showMore = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.domain_stats_app_uid_probe)) },
+                                onClick = {
+                                    showMore = false
+                                    viewModel.probeAppUid()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.domain_stats_clear)) },
+                                onClick = {
+                                    showMore = false
+                                    expanded = null
+                                    confirmClear = true
+                                },
+                            )
+                        }
                     }
                 },
                 colors =

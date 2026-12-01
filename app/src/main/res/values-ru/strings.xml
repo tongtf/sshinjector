@@ -46,7 +46,7 @@
     <string name="dashboard_add">Добавить</string>
     <string name="dashboard_add_server">Добавить сервер</string>
     <string name="dashboard_no_servers">Нет серверов</string>
-    <string name="dashboard_no_servers_hint">Добавьте сервер для VPN-прокси</string>
+    <string name="dashboard_no_servers_hint">Шаг 1: добавьте сервер · Шаг 2: выберите приложения · Шаг 3: подключитесь</string>
     <string name="dashboard_add_key">Добавить ключ</string>
     <string name="dashboard_no_keys">Нет ключей</string>
     <string name="dashboard_no_keys_hint">Создайте или импортируйте SSH-ключ</string>
@@ -392,13 +392,13 @@
     <string name="connect_stage_routes">Настройка маршрутов</string>
 
     <!-- Шаги диагностики -->
-    <string name="health_step_ssh">SSH-соединение</string>
+    <string name="health_step_ssh">Соединение с сервером</string>
     <string name="health_step_auth">Аутентификация</string>
     <string name="health_step_proxy">Локальный прокси</string>
-    <string name="health_step_tunnel">Туннель</string>
-    <string name="health_step_dns">Разрешение DNS</string>
-    <string name="health_step_remote">Удалённая сеть</string>
-    <string name="health_step_tun">VPN-интерфейс</string>
+    <string name="health_step_tunnel">Канал сервера</string>
+    <string name="health_step_dns">Разрешение доменов</string>
+    <string name="health_step_remote">Сеть сервера</string>
+    <string name="health_step_tun">VPN телефона</string>
     <string name="health_step_forward">Передача данных</string>
     <string name="network_type_mobile">Мобильная сеть</string>
     <string name="settings_multi_exit">Мульти-выходы</string>
@@ -524,4 +524,35 @@
     <string name="domain_stats_clear_confirm">Статистику сеанса нельзя восстановить. Продолжить?</string>
     <string name="routing_unchanged">Правило уже указывает на этот выход, изменений нет (%1$s)</string>
     <string name="routing_save_failed">Не удалось сохранить, повторите</string>
+    <string name="add_server_choice_title">Добавить сервер</string>
+    <string name="add_server_choice_wizard">Мастер настройки (рекомендуется)</string>
+    <string name="add_server_choice_wizard_desc">Создаёт ключ и настраивает сервер автоматически</string>
+    <string name="add_server_choice_manual">Ручная настройка</string>
+    <string name="add_server_choice_manual_desc">Сервер и ключ уже есть, публичный ключ добавите сами</string>
+    <string name="dashboard_advanced">Подробнее</string>
+    <string name="dashboard_hide_advanced">Скрыть подробности</string>
+    <string name="dashboard_settings">Настройки</string>
+    <string name="whitelist_mode_mismatch">Режим белого списка не включён: весь трафик идёт через туннель, выбор приложений не действует. Переключите «Режим белого списка» в Настройки → Сеть → Режим подключения.</string>
+    <string name="whitelist_mode_empty">Белый список пуст: все приложения подключаются напрямую. Выберите хотя бы одно приложение.</string>
+    <string name="whitelist_no_results">Нет подходящих приложений</string>
+    <string name="whitelist_clear_search">Очистить поиск</string>
+    <string name="wizard_exit_title">Выйти из настройки?</string>
+    <string name="wizard_exit_msg">Настройка не завершена. Созданный ключ будет удалён; сервер мог быть частично изменён.</string>
+    <string name="wizard_exit_confirm">Выйти</string>
+    <string name="key_passphrase">Пароль приватного ключа (необязательно)</string>
+    <string name="key_passphrase_hint">Нужен для ключей с паролем</string>
+    <string name="settings_help">Помощь и руководство</string>
+    <string name="settings_help_desc">Быстрый старт, FAQ и устранение проблем</string>
+    <string name="settings_exact_value">Точное значение</string>
+    <string name="server_delete_confirm_title">Удалить сервер?</string>
+    <string name="server_delete_confirm_msg">Удалить «%1$s»? Если это сервер по умолчанию, автозапуск также будет очищен.</string>
+    <string name="log_clear_confirm">Очистить логи?</string>
+    <string name="log_clear_confirm_msg">Логи текущей сессии нельзя будет восстановить.</string>
+    <string name="domain_stats_more">Ещё</string>
+    <string name="show_password">Показать пароль</string>
+    <string name="hide_password">Скрыть пароль</string>
+    <string name="settings_value_range">Диапазон %1$d–%2$d</string>
+    <string name="settings_value_range_invalid">Введите целое число от %1$d до %2$d</string>
+    <string name="dashboard_memory">Память (Heap/Native)</string>
+    <string name="whitelist_go_settings">Открыть настройки</string>
 </resources>

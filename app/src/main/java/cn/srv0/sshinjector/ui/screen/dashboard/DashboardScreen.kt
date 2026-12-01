@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,13 +38,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Create
-import androidx.compose.material.icons.filled.DateRange
-import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -84,6 +87,8 @@ import cn.srv0.sshinjector.ui.biometric.BiometricAuth
 import cn.srv0.sshinjector.ui.biometric.GateAction
 import cn.srv0.sshinjector.ui.biometric.biometricAvailable
 import cn.srv0.sshinjector.ui.biometric.biometricGateDecision
+import cn.srv0.sshinjector.ui.component.AddServerChoiceDialog
+import cn.srv0.sshinjector.ui.component.DnsModeDialog
 import cn.srv0.sshinjector.ui.screen.keymanager.KeyInfo
 import cn.srv0.sshinjector.ui.screen.keymanager.KeyKindIcon
 import cn.srv0.sshinjector.ui.screen.keymanager.KeyManagerViewModel
@@ -94,9 +99,11 @@ import cn.srv0.sshinjector.ui.viewmodel.MainViewModel
 @Composable
 fun DashboardScreen(
     onNavigateToServerAdd: () -> Unit,
+    onNavigateToWizard: () -> Unit,
     onNavigateToServerEdit: (Long) -> Unit,
     onNavigateToKeys: () -> Unit,
     onNavigateToKeyAdd: () -> Unit,
+    onNavigateToSettings: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: MainViewModel = hiltViewModel(),
     keyViewModel: KeyManagerViewModel = hiltViewModel(),
@@ -142,6 +149,7 @@ fun DashboardScreen(
     }
 
     val context = LocalContext.current
+    val biometricUnavailableText = stringResource(cn.srv0.sshinjector.R.string.biometric_unavailable_message)
     val fragmentActivity = context as? androidx.fragment.app.FragmentActivity
     val biometricAuth =
         fragmentActivity?.let {
@@ -149,16 +157,61 @@ fun DashboardScreen(
                 .from(it)
         }
 
+    // 首页主按钮与服务器行共用同一套生物识别门禁 (fail-closed)。
+    val connectWithGate: (ServerConfig) -> Unit = { server ->
+        val onGranted = { viewModel.connect(server.id) }
+        val activity = fragmentActivity
+        val auth = biometricAuth
+        val needs = auth?.needsBiometric(server.keyAlias) == true
+        val available = activity != null && auth != null && biometricAvailable(context)
+        when (biometricGateDecision(needs, available)) {
+            GateAction.CONNECT -> onGranted()
+            GateAction.PROMPT -> {
+                if (activity != null && auth != null) {
+                    auth.connectIfAllowed(activity, server.keyAlias, onGranted)
+                }
+            }
+            GateAction.DENY -> {
+                Toast.makeText(context, biometricUnavailableText, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     LaunchedEffect(Unit) { keyViewModel.refresh() }
 
     var columnMode by remember { mutableStateOf(false) }
     var showServerMenu by remember { mutableStateOf<Long?>(null) }
+    var showAddChoice by remember { mutableStateOf(false) }
+    var showDnsDialog by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<ServerConfig?>(null) }
 
     val serverConnectionStatus = state.serverConnectionStatus
     val servers by viewModel.allServers.collectAsState(
         initial = emptyList<cn.srv0.sshinjector.domain.model.ServerConfig>(),
     )
     val keysList by keyViewModel.keys.collectAsState()
+
+    val currentServer =
+        servers.firstOrNull { it.id == state.currentServerId }
+            ?: servers.firstOrNull { it.isActive }
+            ?: servers.firstOrNull()
+    val busy =
+        state.connectionStatus in setOf("Connecting", "Authenticating", "Disconnecting")
+    val primaryLabel =
+        when {
+            busy && state.connectionStatus == "Disconnecting" ->
+                stringResource(cn.srv0.sshinjector.R.string.status_disconnecting)
+            busy -> stringResource(cn.srv0.sshinjector.R.string.status_connecting)
+            state.isConnected -> stringResource(cn.srv0.sshinjector.R.string.dashboard_disconnect)
+            else -> stringResource(cn.srv0.sshinjector.R.string.dashboard_connect)
+        }
+    val onPrimaryAction: () -> Unit = {
+        if (state.isConnected) {
+            viewModel.disconnect()
+        } else {
+            currentServer?.let(connectWithGate)
+        }
+    }
 
     Box(
         modifier =
@@ -174,8 +227,12 @@ fun DashboardScreen(
         ) {
             DashboardStatusCard(
                 state = state,
+                primaryLabel = primaryLabel,
+                primaryEnabled = !busy && (state.isConnected || currentServer != null),
+                onPrimary = onPrimaryAction,
                 onRefresh = { viewModel.refreshNetworkInfo() },
-                onSwitchDnsMode = { viewModel.switchDnsMode() },
+                onDnsModeClick = { showDnsDialog = true },
+                onSettingsClick = onNavigateToSettings,
             )
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -237,7 +294,7 @@ fun DashboardScreen(
                         }
                         IconButton(
                             onClick = {
-                                if (columnMode) onNavigateToKeyAdd() else onNavigateToServerAdd()
+                                if (columnMode) onNavigateToKeyAdd() else showAddChoice = true
                             },
                         ) {
                             Icon(
@@ -255,10 +312,10 @@ fun DashboardScreen(
                         ServersSection(
                             state = state,
                             servers = servers,
-                            biometricAuth = biometricAuth,
-                            fragmentActivity = fragmentActivity,
                             viewModel = viewModel,
-                            onNavigateToServerAdd = onNavigateToServerAdd,
+                            onConnectServer = connectWithGate,
+                            onDisconnect = { viewModel.disconnect() },
+                            onAddServer = { showAddChoice = true },
                             onNavigateToServerEdit = onNavigateToServerEdit,
                             onServerLongClick = { showServerMenu = it },
                         )
@@ -292,20 +349,87 @@ fun DashboardScreen(
                 },
                 onDelete = {
                     showServerMenu = null
-                    viewModel.deleteServer(serverId)
+                    pendingDelete = server
                 },
                 onDismiss = { showServerMenu = null },
             )
         }
+    }
+
+    if (showAddChoice) {
+        AddServerChoiceDialog(
+            onWizard = {
+                showAddChoice = false
+                onNavigateToWizard()
+            },
+            onManual = {
+                showAddChoice = false
+                onNavigateToServerAdd()
+            },
+            onDismiss = { showAddChoice = false },
+        )
+    }
+
+    if (showDnsDialog) {
+        DnsModeDialog(
+            selected = state.dnsModeValue,
+            onSelect = {
+                viewModel.setDnsMode(it)
+                showDnsDialog = false
+            },
+            onDismiss = { showDnsDialog = false },
+        )
+    }
+
+    pendingDelete?.let { server ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text(stringResource(cn.srv0.sshinjector.R.string.server_delete_confirm_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        cn.srv0.sshinjector.R.string.server_delete_confirm_msg,
+                        server.name,
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteServer(server.id)
+                        pendingDelete = null
+                    },
+                ) {
+                    Text(stringResource(cn.srv0.sshinjector.R.string.delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text(stringResource(cn.srv0.sshinjector.R.string.cancel))
+                }
+            },
+        )
     }
 }
 
 @Composable
 private fun DashboardStatusCard(
     state: MainViewModel.UiState,
+    primaryLabel: String,
+    primaryEnabled: Boolean,
+    onPrimary: () -> Unit,
     onRefresh: () -> Unit,
-    onSwitchDnsMode: () -> Unit,
+    onDnsModeClick: () -> Unit,
+    onSettingsClick: () -> Unit,
 ) {
+    var showAdvanced by remember { mutableStateOf(false) }
+    val statusColor =
+        when {
+            state.isConnected -> MaterialTheme.colorScheme.primary
+            state.connectionStatus == "Failed" -> MaterialTheme.colorScheme.error
+            state.connectionStatus == "Degraded" -> MaterialTheme.colorScheme.tertiary
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -323,72 +447,66 @@ private fun DashboardStatusCard(
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                IconButton(
-                    onClick = onRefresh,
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription =
-                            stringResource(
-                                cn.srv0.sshinjector.R.string.dashboard_refresh_info,
-                            ),
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
+                Row {
+                    IconButton(onClick = onRefresh) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription =
+                                stringResource(cn.srv0.sshinjector.R.string.dashboard_refresh_info),
+                            modifier = Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    IconButton(onClick = onSettingsClick) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription =
+                                stringResource(cn.srv0.sshinjector.R.string.dashboard_settings),
+                            modifier = Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = state.statusDisplay,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = statusColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = state.currentServer,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Button(onClick = onPrimary, enabled = primaryEnabled) {
+                    Text(primaryLabel)
+                }
+            }
+
             Spacer(modifier = Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    stringResource(cn.srv0.sshinjector.R.string.dashboard_ipv4),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    state.deviceIpv4,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    stringResource(cn.srv0.sshinjector.R.string.dashboard_ipv6),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    state.deviceIpv6,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    stringResource(cn.srv0.sshinjector.R.string.dashboard_exit_ip),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    state.exitIp,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
+            InfoRow(
+                label = stringResource(cn.srv0.sshinjector.R.string.dashboard_exit_ip),
+                value = state.exitIp,
+            )
+            InfoRow(
+                label = stringResource(cn.srv0.sshinjector.R.string.dashboard_network),
+                value = state.networkDetail,
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -403,168 +521,86 @@ private fun DashboardStatusCard(
                 Surface(
                     shape = RoundedCornerShape(4.dp),
                     color = dnsBg,
-                    modifier = Modifier.clickable { onSwitchDnsMode() },
+                    modifier = Modifier.clickable { onDnsModeClick() },
                 ) {
                     Text(
-                        text = state.dnsMode,
+                        text = state.dnsMode + " ▾",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = dnsFg,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        stringResource(cn.srv0.sshinjector.R.string.dashboard_network),
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = state.networkDetail,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            Spacer(modifier = Modifier.height(4.dp))
+            InfoRow(
+                label = stringResource(cn.srv0.sshinjector.R.string.dashboard_traffic),
+                value =
+                    "↑ ${MainViewModel.formatBytes(state.bytesUp)}  " +
+                        "↓ ${MainViewModel.formatBytes(state.bytesDown)}",
+            )
+            InfoRow(
+                label = stringResource(cn.srv0.sshinjector.R.string.dashboard_duration),
+                value =
+                    if (state.connectedDurationMs > 0) {
+                        MainViewModel.formatDuration(state.connectedDurationMs)
+                    } else {
+                        "-"
+                    },
+            )
+
+            TextButton(onClick = { showAdvanced = !showAdvanced }) {
                 Text(
-                    text = state.statusDisplay,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    stringResource(
+                        if (showAdvanced) {
+                            cn.srv0.sshinjector.R.string.dashboard_hide_advanced
+                        } else {
+                            cn.srv0.sshinjector.R.string.dashboard_advanced
+                        },
+                    ),
                 )
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        stringResource(cn.srv0.sshinjector.R.string.dashboard_cpu),
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = state.cpuUsage,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color =
-                            ratioLevelColor(
-                                MainViewModel.ratioLevel(
-                                    if (state.cpuUsage != "-") {
-                                        state.cpuUsage
-                                            .replace("%", "")
-                                            .toFloatOrNull()
-                                            ?.div(10f) ?: 0f
-                                    } else {
-                                        0f
-                                    },
-                                ),
+            if (showAdvanced) {
+                InfoRow(
+                    label = stringResource(cn.srv0.sshinjector.R.string.dashboard_ipv4),
+                    value = state.deviceIpv4,
+                )
+                InfoRow(
+                    label = stringResource(cn.srv0.sshinjector.R.string.dashboard_ipv6),
+                    value = state.deviceIpv6,
+                )
+                InfoRow(
+                    label = stringResource(cn.srv0.sshinjector.R.string.dashboard_cpu),
+                    value = state.cpuUsage,
+                    valueColor =
+                        ratioLevelColor(
+                            MainViewModel.ratioLevel(
+                                state.cpuUsage
+                                    .replace("%", "")
+                                    .toFloatOrNull()
+                                    ?.div(10f) ?: 0f,
                             ),
-                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                        modifier = Modifier.width(48.dp),
-                    )
-                }
-                Text(
-                    text =
-                        if (state.javaHeapUsage != "-" &&
-                            state.nativeHeapUsage != "-"
-                        ) {
-                            "Heap:${state.javaHeapUsage} Native:${state.nativeHeapUsage}"
+                        ),
+                )
+                InfoRow(
+                    label = stringResource(cn.srv0.sshinjector.R.string.dashboard_memory),
+                    value =
+                        if (state.javaHeapUsage != "-" || state.nativeHeapUsage != "-") {
+                            "${state.javaHeapUsage} / ${state.nativeHeapUsage}"
                         } else {
                             "-"
                         },
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = ratioLevelColor(memoryColorLevel(state.javaHeapUsage)),
-                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    valueColor = ratioLevelColor(memoryColorLevel(state.javaHeapUsage)),
                 )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    stringResource(cn.srv0.sshinjector.R.string.dashboard_traffic),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text =
-                        "↑ ${MainViewModel.formatBytes(state.bytesUp)}  " +
-                            "↓ ${MainViewModel.formatBytes(state.bytesDown)}",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    stringResource(cn.srv0.sshinjector.R.string.dashboard_peak_rate),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text =
+                InfoRow(
+                    label = stringResource(cn.srv0.sshinjector.R.string.dashboard_peak_rate),
+                    value =
                         if (state.peakUpBps > 0 || state.peakDownBps > 0) {
                             "↑ ${MainViewModel.formatBytes(state.peakUpBps)}/s  " +
                                 "↓ ${MainViewModel.formatBytes(state.peakDownBps)}/s"
                         } else {
                             "-"
                         },
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    stringResource(cn.srv0.sshinjector.R.string.dashboard_duration),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text =
-                        if (state.connectedDurationMs > 0) {
-                            MainViewModel.formatDuration(state.connectedDurationMs)
-                        } else {
-                            "-"
-                        },
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -572,21 +608,46 @@ private fun DashboardStatusCard(
 }
 
 @Composable
+private fun InfoRow(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
 private fun ColumnScope.ServersSection(
     state: MainViewModel.UiState,
     servers: List<ServerConfig>,
-    biometricAuth: BiometricAuth?,
-    fragmentActivity: FragmentActivity?,
     viewModel: MainViewModel,
-    onNavigateToServerAdd: () -> Unit,
+    onConnectServer: (ServerConfig) -> Unit,
+    onDisconnect: () -> Unit,
+    onAddServer: () -> Unit,
     onNavigateToServerEdit: (Long) -> Unit,
     onServerLongClick: (Long) -> Unit,
 ) {
-    val context = LocalContext.current
-    val biometricUnavailableText = stringResource(cn.srv0.sshinjector.R.string.biometric_unavailable_message)
     if (servers.isEmpty()) {
         EmptyState(
-            icon = Icons.Default.FavoriteBorder,
+            icon = Icons.Default.Cloud,
             title =
                 stringResource(
                     cn.srv0.sshinjector.R.string.dashboard_no_servers,
@@ -599,7 +660,7 @@ private fun ColumnScope.ServersSection(
                 stringResource(
                     cn.srv0.sshinjector.R.string.dashboard_add_server,
                 ),
-            onAction = onNavigateToServerAdd,
+            onAction = onAddServer,
         )
     } else {
         LazyColumn(
@@ -622,33 +683,9 @@ private fun ColumnScope.ServersSection(
                     },
                     onClickEdit = { onNavigateToServerEdit(server.id) },
                     onClickConnect = {
-                        if (isConnectedToThis) {
-                            viewModel.disconnect()
-                        } else {
-                            val onGranted = {
-                                viewModel.connect(server.id)
-                            }
-                            val activity = fragmentActivity
-                            val auth = biometricAuth
-                            // T-12: 门禁 fail-closed —— 要求认证但无法认证时拒绝连接
-                            val needs = auth?.needsBiometric(server.keyAlias) == true
-                            val available =
-                                activity != null && auth != null && biometricAvailable(context)
-                            when (biometricGateDecision(needs, available)) {
-                                GateAction.CONNECT -> onGranted()
-                                GateAction.PROMPT -> {
-                                    if (activity != null && auth != null) {
-                                        auth.connectIfAllowed(activity, server.keyAlias, onGranted)
-                                    }
-                                }
-                                GateAction.DENY -> {
-                                    Toast
-                                        .makeText(context, biometricUnavailableText, Toast.LENGTH_LONG)
-                                        .show()
-                                }
-                            }
-                        }
+                        if (isConnectedToThis) onDisconnect() else onConnectServer(server)
                     },
+                    onMenuClick = { onServerLongClick(server.id) },
                     onLongClick = { onServerLongClick(server.id) },
                 )
             }
@@ -666,7 +703,7 @@ private fun ColumnScope.KeysSection(
 ) {
     if (keysList.isEmpty()) {
         EmptyState(
-            icon = Icons.Default.DateRange,
+            icon = Icons.Default.VpnKey,
             title =
                 stringResource(
                     cn.srv0.sshinjector.R.string.dashboard_no_keys,
@@ -717,7 +754,7 @@ private fun ColumnScope.KeysSection(
                             )
                             Text(
                                 text = key.algorithm,
-                                fontSize = 11.sp,
+                                fontSize = 12.sp,
                                 color =
                                     MaterialTheme
                                         .colorScheme.onSurfaceVariant,
@@ -727,8 +764,8 @@ private fun ColumnScope.KeysSection(
                     Box(
                         modifier =
                             Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(16.dp))
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(24.dp))
                                 .clickable {
                                     val success =
                                         keyViewModel.copyPublicKey(
@@ -813,7 +850,7 @@ fun EmptyState(
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
                 )
             }
         }
@@ -831,6 +868,7 @@ fun ServerListItem(
     onToggleDefault: () -> Unit,
     onClickEdit: () -> Unit,
     onClickConnect: () -> Unit,
+    onMenuClick: () -> Unit,
     onLongClick: () -> Unit = {},
 ) {
     val isTransitioning =
@@ -880,7 +918,7 @@ fun ServerListItem(
         ) {
             IconButton(
                 onClick = onToggleDefault,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Icon(
                     Icons.Default.Star,
@@ -915,53 +953,56 @@ fun ServerListItem(
                     )
                     Text(
                         text = serverInfo,
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            Box(
-                modifier =
-                    Modifier
-                        .weight(1f)
-                        .fillMaxSize()
-                        .clickable { onClickConnect() }
-                        .padding(horizontal = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                when {
-                    isTransitioning ->
-                        CircularProgressIndicator(
-                            modifier =
-                                Modifier
-                                    .size(24.dp)
-                                    .scale(pulseScale),
-                            color = MaterialTheme.colorScheme.primary,
-                            strokeWidth = 2.dp,
-                        )
-                    isConnected ->
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription =
-                                stringResource(
-                                    cn.srv0.sshinjector.R.string.dashboard_disconnect,
-                                ),
-                            modifier = Modifier.size(24.dp),
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                    else ->
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription =
-                                stringResource(
-                                    cn.srv0.sshinjector.R.string.dashboard_connect,
-                                ),
-                            modifier = Modifier.size(24.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
+            if (isTransitioning) {
+                Box(
+                    modifier = Modifier.size(48.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp).scale(pulseScale),
+                        color = MaterialTheme.colorScheme.primary,
+                        strokeWidth = 2.dp,
+                    )
                 }
+            } else {
+                TextButton(
+                    onClick = onClickConnect,
+                    modifier = Modifier.height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text =
+                            stringResource(
+                                if (isConnected) {
+                                    cn.srv0.sshinjector.R.string.dashboard_disconnect
+                                } else {
+                                    cn.srv0.sshinjector.R.string.dashboard_connect
+                                },
+                            ),
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+            IconButton(
+                onClick = onMenuClick,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(
+                    Icons.Default.MoreVert,
+                    contentDescription =
+                        stringResource(
+                            cn.srv0.sshinjector.R.string.dashboard_edit_server,
+                        ),
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

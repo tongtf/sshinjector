@@ -179,13 +179,13 @@ fun KeyAddScreen(
 
     if (showImportDialog) {
         ImportKeyDialog(
-            onConfirm = { isPublic, keyContent ->
+            onConfirm = { isPublic, keyContent, passphrase ->
                 showImportDialog = false
                 val alias = "imported_${System.currentTimeMillis()}"
                 if (isPublic) {
                     viewModel.importPublicKey(alias, keyContent)
                 } else {
-                    viewModel.importPrivateKey(alias, keyContent)
+                    viewModel.importPrivateKey(alias, keyContent, passphrase)
                 }
             },
             onDismiss = { showImportDialog = false },

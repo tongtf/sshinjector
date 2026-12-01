@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -55,6 +56,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -401,13 +404,13 @@ fun KeyManagerScreen(
 
         if (showImportDialog) {
             ImportKeyDialog(
-                onConfirm = { isPublic, keyContent ->
+                onConfirm = { isPublic, keyContent, passphrase ->
                     showImportDialog = false
                     val alias = "imported_${System.currentTimeMillis()}"
                     if (isPublic) {
                         viewModel.importPublicKey(alias, keyContent)
                     } else {
-                        viewModel.importPrivateKey(alias, keyContent)
+                        viewModel.importPrivateKey(alias, keyContent, passphrase)
                     }
                 },
                 onDismiss = { showImportDialog = false },
@@ -662,13 +665,14 @@ fun GenerateKeyDialog(
 
 @Composable
 fun ImportKeyDialog(
-    onConfirm: (isPublic: Boolean, keyContent: String) -> Unit,
+    onConfirm: (isPublic: Boolean, keyContent: String, passphrase: String?) -> Unit,
     onDismiss: () -> Unit,
     isPublic: Boolean,
     onIsPublicChange: (Boolean) -> Unit,
     keyContent: String,
     onKeyContentChange: (String) -> Unit,
 ) {
+    var passphrase by remember(isPublic) { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.key_import)) },
@@ -724,12 +728,29 @@ fun ImportKeyDialog(
                         )
                     },
                 )
+                if (!isPublic) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    TextField(
+                        value = passphrase,
+                        onValueChange = { passphrase = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text(stringResource(R.string.key_passphrase)) },
+                        placeholder = { Text(stringResource(R.string.key_passphrase_hint)) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    )
+                }
             }
         },
         confirmButton = {
             val guard = rememberClickGuard()
             Button(
-                onClick = { guard { onConfirm(isPublic, keyContent) } },
+                onClick = {
+                    guard {
+                        onConfirm(isPublic, keyContent, passphrase.ifBlank { null })
+                    }
+                },
                 enabled = keyContent.isNotBlank(),
             ) {
                 Text(stringResource(R.string.import_))

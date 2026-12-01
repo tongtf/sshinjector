@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
+import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.rememberClickGuard
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +77,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun WhitelistScreen(
     onNavigateBack: () -> Unit,
+    onNavigateToSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: WhitelistViewModel = hiltViewModel(),
 ) {
@@ -88,6 +90,7 @@ fun WhitelistScreen(
     var filterMode by remember { mutableIntStateOf(WHITELIST_FILTER_ALL) }
 
     val enabledPackages by viewModel.enabledPackages.collectAsState()
+    val dnsMode by viewModel.dnsMode.collectAsState()
     val allApps by viewModel.cachedApps.collectAsState()
     val loaded by viewModel.appsLoaded.collectAsState()
 
@@ -245,25 +248,23 @@ fun WhitelistScreen(
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
-                    if (!searchQuery.isBlank()) {
-                        IconButton(onClick = {
-                            viewModel.setPackagesEnabled(filteredApps, enabled = !allSelected)
-                        }) {
-                            Icon(
-                                imageVector =
-                                    if (allSelected) {
-                                        Icons.Default.Check
-                                    } else {
-                                        Icons.Default.Done
-                                    },
-                                contentDescription =
-                                    if (allSelected) {
-                                        stringResource(R.string.whitelist_deselect_all)
-                                    } else {
-                                        stringResource(R.string.whitelist_select_all)
-                                    },
-                            )
-                        }
+                    IconButton(onClick = {
+                        viewModel.setPackagesEnabled(filteredApps, enabled = !allSelected)
+                    }) {
+                        Icon(
+                            imageVector =
+                                if (allSelected) {
+                                    Icons.Default.Check
+                                } else {
+                                    Icons.Default.Done
+                                },
+                            contentDescription =
+                                if (allSelected) {
+                                    stringResource(R.string.whitelist_deselect_all)
+                                } else {
+                                    stringResource(R.string.whitelist_select_all)
+                                },
+                        )
                     }
                 },
                 colors =
@@ -288,29 +289,58 @@ fun WhitelistScreen(
                     },
                 )
             } else {
+                val mismatch = dnsMode != DNS_MODE_WHITELIST
+                val emptyList = enabledPackages.isEmpty()
+                val bannerColor =
+                    if (mismatch || emptyList) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    }
+                val bannerContent =
+                    if (mismatch || emptyList) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    }
                 Box(
                     modifier =
                         Modifier
                             .fillMaxWidth()
                             .padding(16.dp)
-                            .background(
-                                MaterialTheme.colorScheme.primaryContainer,
-                                RoundedCornerShape(8.dp),
-                            ).padding(12.dp),
+                            .background(bannerColor, RoundedCornerShape(8.dp))
+                            .padding(12.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            Icons.Default.Lock,
+                            if (mismatch || emptyList) Icons.Default.Warning else Icons.Default.Lock,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = bannerContent,
                             modifier = Modifier.size(24.dp),
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            text = stringResource(R.string.whitelist_banner),
+                            text =
+                                stringResource(
+                                    when {
+                                        mismatch -> R.string.whitelist_mode_mismatch
+                                        emptyList -> R.string.whitelist_mode_empty
+                                        else -> R.string.whitelist_banner
+                                    },
+                                ),
                             fontSize = 15.sp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            color = bannerContent,
+                            modifier = Modifier.weight(1f),
                         )
+                        if (mismatch) {
+                            TextButton(onClick = onNavigateToSettings) {
+                                Text(
+                                    text = stringResource(R.string.whitelist_go_settings),
+                                    fontSize = 13.sp,
+                                    color = bannerContent,
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -376,6 +406,24 @@ fun WhitelistScreen(
                             fontSize = 16.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                } else if (filteredApps.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                stringResource(R.string.whitelist_no_results),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(onClick = {
+                                searchQuery = ""
+                                isSearchActive = false
+                            }) {
+                                Text(stringResource(R.string.whitelist_clear_search))
+                            }
+                        }
                     }
                 } else {
                     LazyColumn(

@@ -21,6 +21,9 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -30,6 +33,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -37,6 +41,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -93,6 +98,7 @@ fun ServerEditScreen(
     val guard = rememberClickGuard()
     val scope = rememberCoroutineScope()
     var saveAttempted by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(serverId) {
         viewModel.load(serverId) { entity ->
@@ -444,11 +450,7 @@ fun ServerEditScreen(
                     ) {
                         Button(
                             modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                guard {
-                                    viewModel.delete(serverId, onSave)
-                                }
-                            },
+                            onClick = { showDeleteConfirm = true },
                             colors =
                                 ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.error,
@@ -474,6 +476,29 @@ fun ServerEditScreen(
             }
         }
     }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text(stringResource(R.string.server_delete_confirm_title)) },
+            text = { Text(stringResource(R.string.server_delete_confirm_msg, name)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirm = false
+                        guard { viewModel.delete(serverId, onSave) }
+                    },
+                ) {
+                    Text(stringResource(R.string.delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -488,6 +513,7 @@ fun OutlinedTextFieldRow(
     isError: Boolean = false,
     supportingText: String? = null,
 ) {
+    var passwordVisible by remember { mutableStateOf(false) }
     androidx.compose.material3.OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -498,11 +524,32 @@ fun OutlinedTextFieldRow(
         isError = isError,
         supportingText = supportingText?.let { { Text(it) } },
         visualTransformation =
-            if (password) {
+            if (password && !passwordVisible) {
                 androidx.compose.ui.text.input
                     .PasswordVisualTransformation()
             } else {
                 androidx.compose.ui.text.input.VisualTransformation.None
+            },
+        trailingIcon =
+            if (password) {
+                {
+                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                        Icon(
+                            imageVector =
+                                if (passwordVisible) {
+                                    Icons.Default.VisibilityOff
+                                } else {
+                                    Icons.Default.Visibility
+                                },
+                            contentDescription =
+                                stringResource(
+                                    if (passwordVisible) R.string.hide_password else R.string.show_password,
+                                ),
+                        )
+                    }
+                }
+            } else {
+                null
             },
         keyboardOptions =
             KeyboardOptions(

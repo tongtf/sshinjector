@@ -35,9 +35,11 @@ fun AppNavGraph(
         composable("dashboard") {
             DashboardScreen(
                 onNavigateToServerAdd = { navController.navigate("server/edit/-1") },
+                onNavigateToWizard = { navController.navigate("server/wizard") },
                 onNavigateToServerEdit = { id -> navController.navigate("server/edit/$id") },
                 onNavigateToKeys = { navController.navigate("keys") },
                 onNavigateToKeyAdd = { navController.navigate("key/add") },
+                onNavigateToSettings = { navController.navigate("settings") },
             )
         }
         composable("servers") {
@@ -63,7 +65,10 @@ fun AppNavGraph(
             )
         }
         composable("whitelist") {
-            WhitelistScreen(onNavigateBack = { navController.popBackStack() })
+            WhitelistScreen(
+                onNavigateBack = { navController.popBackStack() },
+                onNavigateToSettings = { navController.navigate("settings") },
+            )
         }
         composable("settings") {
             SettingsScreen(
