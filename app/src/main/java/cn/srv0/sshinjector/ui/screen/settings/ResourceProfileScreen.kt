@@ -53,6 +53,7 @@ import cn.srv0.sshinjector.domain.vpn.AppUsageSummary
 import cn.srv0.sshinjector.domain.vpn.CategoryQuotaMath
 import cn.srv0.sshinjector.domain.vpn.TuningDirection
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 import cn.srv0.sshinjector.ui.theme.extendedColors
 import cn.srv0.sshinjector.ui.viewmodel.AppLimitUi
 import cn.srv0.sshinjector.ui.viewmodel.InstalledAppUi
@@ -75,6 +76,7 @@ fun ResourceProfileScreen(
     var editing by remember { mutableStateOf<AppLimitUi?>(null) }
     var picking by remember { mutableStateOf(false) }
     var advanced by remember { mutableStateOf(false) }
+    val showHints = rememberFieldHintsEnabled()
     Scaffold(
         topBar = {
             TopAppBar(
@@ -273,6 +275,7 @@ fun ResourceProfileScreen(
 
     editing?.let { limit ->
         AppLimitDialog(
+            hints = showHints,
             limit = limit,
             onDismiss = { editing = null },
             onSave = { category, maxConns, clearCap, clearCategory ->
@@ -288,6 +291,7 @@ fun ResourceProfileScreen(
 
     if (picking) {
         AppPickerDialog(
+            hints = showHints,
             apps = state.installedApps,
             onDismiss = { picking = false },
             onPick = { app ->
@@ -351,6 +355,7 @@ private fun AppLimitRow(
 
 @Composable
 private fun AppLimitDialog(
+    hints: Boolean,
     limit: AppLimitUi,
     onDismiss: () -> Unit,
     onSave: (AppCategory?, Int, Boolean, Boolean) -> Unit,
@@ -396,7 +401,12 @@ private fun AppLimitDialog(
                     value = conns,
                     onValueChange = { conns = it.filter { ch -> ch.isDigit() }.take(3) },
                     label = { Text(stringResource(R.string.resource_app_max_conns)) },
-                    supportingText = { Text(stringResource(R.string.resource_app_max_conns_help)) },
+                    supportingText =
+                        if (hints) {
+                            { Text(stringResource(R.string.resource_app_max_conns_help)) }
+                        } else {
+                            null
+                        },
                     singleLine = true,
                 )
             }
@@ -427,6 +437,7 @@ private fun AppLimitDialog(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppPickerDialog(
+    hints: Boolean,
     apps: List<InstalledAppUi>,
     onDismiss: () -> Unit,
     onPick: (InstalledAppUi) -> Unit,
@@ -442,7 +453,12 @@ private fun AppPickerDialog(
                     value = query,
                     onValueChange = { query = it },
                     label = { Text(stringResource(R.string.resource_app_search)) },
-                    placeholder = { Text(stringResource(R.string.resource_app_search_placeholder)) },
+                    placeholder =
+                        if (hints) {
+                            { Text(stringResource(R.string.resource_app_search_placeholder)) }
+                        } else {
+                            null
+                        },
                     singleLine = true,
                 )
                 LazyColumn(

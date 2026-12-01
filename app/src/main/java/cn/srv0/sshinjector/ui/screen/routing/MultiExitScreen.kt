@@ -55,6 +55,7 @@ import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.vpn.exit.ExitHealth
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 
 /**
  * 多出口配置页 (设计 §13.1 / §13.2)。
@@ -73,6 +74,7 @@ fun MultiExitScreen(
     val snackbar = remember { SnackbarHostState() }
     var showAddDialog by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<MultiExitRow?>(null) }
+    val showHints = rememberFieldHintsEnabled()
     var pendingRename by remember { mutableStateOf<MultiExitRow?>(null) }
     val nameInvalid = stringResource(R.string.multi_exit_name_invalid)
     val nameTaken = stringResource(R.string.multi_exit_name_taken)
@@ -212,6 +214,7 @@ fun MultiExitScreen(
 
     if (showAddDialog) {
         AddExitDialog(
+            hints = showHints,
             servers = state.servers,
             nameInvalid = nameInvalid,
             onDismiss = { showAddDialog = false },
@@ -224,6 +227,7 @@ fun MultiExitScreen(
 
     pendingRename?.let { row ->
         RenameExitDialog(
+            hints = showHints,
             current = row.exit.name,
             nameInvalid = nameInvalid,
             onDismiss = { pendingRename = null },
@@ -400,6 +404,7 @@ private fun SectionHeader(text: String) {
 
 @Composable
 private fun RenameExitDialog(
+    hints: Boolean,
     current: String,
     nameInvalid: String,
     onDismiss: () -> Unit,
@@ -424,8 +429,10 @@ private fun RenameExitDialog(
                         Text(
                             if (name.isNotEmpty() && !nameOk) {
                                 nameInvalid
-                            } else {
+                            } else if (hints) {
                                 stringResource(R.string.multi_exit_name_help)
+                            } else {
+                                ""
                             },
                         )
                     },
@@ -452,6 +459,7 @@ private fun RenameExitDialog(
 
 @Composable
 private fun AddExitDialog(
+    hints: Boolean,
     servers: List<ServerConfig>,
     nameInvalid: String,
     onDismiss: () -> Unit,
@@ -477,8 +485,10 @@ private fun AddExitDialog(
                         Text(
                             if (name.isNotEmpty() && !nameOk) {
                                 nameInvalid
-                            } else {
+                            } else if (hints) {
                                 stringResource(R.string.multi_exit_name_help)
+                            } else {
+                                ""
                             },
                         )
                     },

@@ -66,6 +66,7 @@ import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.remote.ssh.KeyKind
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.rememberClickGuard
+import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -404,6 +405,7 @@ fun KeyManagerScreen(
 
         if (showImportDialog) {
             ImportKeyDialog(
+                hints = rememberFieldHintsEnabled(),
                 onConfirm = { isPublic, keyContent, passphrase ->
                     showImportDialog = false
                     val alias = "imported_${System.currentTimeMillis()}"
@@ -665,6 +667,7 @@ fun GenerateKeyDialog(
 
 @Composable
 fun ImportKeyDialog(
+    hints: Boolean,
     onConfirm: (isPublic: Boolean, keyContent: String, passphrase: String?) -> Unit,
     onDismiss: () -> Unit,
     isPublic: Boolean,
@@ -728,7 +731,12 @@ fun ImportKeyDialog(
                             if (isPublic) "ssh-rsa AAA..." else "-----BEGIN OPENSSH PRIVATE KEY-----",
                         )
                     },
-                    supportingText = { Text(stringResource(R.string.key_content_help)) },
+                    supportingText =
+                        if (hints) {
+                            { Text(stringResource(R.string.key_content_help)) }
+                        } else {
+                            null
+                        },
                 )
                 if (!isPublic) {
                     Spacer(modifier = Modifier.height(12.dp))
@@ -738,7 +746,12 @@ fun ImportKeyDialog(
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                         label = { Text(stringResource(R.string.key_passphrase)) },
-                        placeholder = { Text(stringResource(R.string.key_passphrase_hint)) },
+                        placeholder =
+                            if (hints) {
+                                { Text(stringResource(R.string.key_passphrase_hint)) }
+                            } else {
+                                null
+                            },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     )

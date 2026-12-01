@@ -52,6 +52,9 @@ class SettingsDataStore
 
             /** 自动优化总开关 (默认开): 分类配额/单应用上限/未知应用分类都由系统按用量自动调整。 */
             private val KEY_AUTO_OPTIMIZE = booleanPreferencesKey("resource_auto_optimize")
+
+            /** 输入框常驻说明总开关 (熟悉配置后可关; 默认开)。 */
+            private val KEY_SHOW_FIELD_HINTS = booleanPreferencesKey("show_field_hints")
             private val KEY_CATEGORY_PERCENTS_MANUAL = booleanPreferencesKey("category_percents_manual")
 
             // 以下三键是"统计生成"的名单 (P1), 与用户手写规则**分键存放**:
@@ -213,6 +216,9 @@ class SettingsDataStore
         val autoOptimize: Flow<Boolean> =
             context.dataStore.data.map { it[KEY_AUTO_OPTIMIZE] ?: true }
 
+        val showFieldHints: Flow<Boolean> =
+            context.dataStore.data.map { it[KEY_SHOW_FIELD_HINTS] ?: true }
+
         /**
          * 分类配额是否被用户手动固定 (任一滑块改动即置位)。
          * 置位后自动优化**不再调整分类配额**, 直到用户点「恢复自动」。
@@ -272,6 +278,10 @@ class SettingsDataStore
 
         suspend fun setAutoOptimize(enabled: Boolean) {
             context.dataStore.edit { it[KEY_AUTO_OPTIMIZE] = enabled }
+        }
+
+        suspend fun setShowFieldHints(enabled: Boolean) {
+            context.dataStore.edit { it[KEY_SHOW_FIELD_HINTS] = enabled }
         }
 
         suspend fun setCategoryPercentsManual(manual: Boolean) {

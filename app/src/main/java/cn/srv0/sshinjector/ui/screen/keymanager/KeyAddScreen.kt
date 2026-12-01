@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -179,6 +180,7 @@ fun KeyAddScreen(
 
     if (showImportDialog) {
         ImportKeyDialog(
+            hints = rememberFieldHintsEnabled(),
             onConfirm = { isPublic, keyContent, passphrase ->
                 showImportDialog = false
                 val alias = "imported_${System.currentTimeMillis()}"

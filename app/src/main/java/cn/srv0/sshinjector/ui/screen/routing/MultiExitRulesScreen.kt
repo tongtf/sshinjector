@@ -53,6 +53,7 @@ import cn.srv0.sshinjector.domain.vpn.routing.RoutingProbe
 import cn.srv0.sshinjector.domain.vpn.routing.RuleIssue
 import cn.srv0.sshinjector.domain.vpn.routing.SimpleRoutingPolicyCodec
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 import cn.srv0.sshinjector.ui.screen.whitelist.InstalledApp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -86,6 +87,7 @@ fun MultiExitRulesScreen(
     var showAppPicker by remember { mutableStateOf(false) }
     var showDomainDialog by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
+    val showHints = rememberFieldHintsEnabled()
     val requestBack = {
         if (state.dirty) showDiscardDialog = true else onBack()
     }
@@ -248,6 +250,7 @@ fun MultiExitRulesScreen(
                     )
                 RulesEditorMode.ADVANCED ->
                     AdvancedRulesEditor(
+                        hints = showHints,
                         state = state,
                         testQuery = testQuery,
                         testResult = testResult,
@@ -368,6 +371,7 @@ private fun SimpleRulesEditor(
 /** 高级模式: 文本框 + 校验 + 测试框 + 应用选择器 (保持改造前的能力与提示)。 */
 @Composable
 private fun AdvancedRulesEditor(
+    hints: Boolean,
     state: MultiExitRulesUiState,
     testQuery: String,
     testResult: RoutingProbe.Evaluation?,
@@ -395,7 +399,12 @@ private fun AdvancedRulesEditor(
         textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
         label = { Text(stringResource(R.string.routing_rules_label)) },
         placeholder = { Text(stringResource(R.string.multi_exit_rules_placeholder)) },
-        supportingText = { Text(stringResource(R.string.routing_rules_help)) },
+        supportingText =
+            if (hints) {
+                { Text(stringResource(R.string.routing_rules_help)) }
+            } else {
+                null
+            },
     )
 
     if (state.hasNetworkRule) {
@@ -449,7 +458,12 @@ private fun AdvancedRulesEditor(
             modifier = Modifier.weight(1f),
             singleLine = true,
             label = { Text(stringResource(R.string.multi_exit_test_hint)) },
-            placeholder = { Text(stringResource(R.string.multi_exit_test_placeholder)) },
+            placeholder =
+                if (hints) {
+                    { Text(stringResource(R.string.multi_exit_test_placeholder)) }
+                } else {
+                    null
+                },
         )
         Spacer(Modifier.width(8.dp))
         Button(onClick = onRunTest) { Text(stringResource(R.string.multi_exit_test_run)) }

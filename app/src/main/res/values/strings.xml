@@ -670,4 +670,6 @@ SOFTWARE.</string>
     <string name="help_item_tuning_title">日志里哪些数字提示要调大/调小参数？</string>
     <string name="help_item_tuning_body">数据面快照：背压丢段/上行缓存持续涨→增大 sshSendQueue 或窗口；回程缓存溢出→调大 pendingReturn；回程闸门阻塞→调大窗口缩放/回程缓存；TUN 写队列满/控制包丢弃→调大 TUN 队列；SSH 饱和回执&gt;0→线程池已到上限；域名统计接近上限/假 IP 映射占用高→调大对应映射表。手动改数值容易顾此失彼，用「资源与用量 → 一键分析历史用量」直接得到建议值并应用。</string>
     <string name="tuning_signal_caps_raise">有 %1$d 个应用的单应用上限建议调高</string>
+    <string name="settings_show_hints">显示输入提示</string>
+    <string name="settings_show_hints_desc">熟悉配置后可关闭各输入框的说明文案</string>
 </resources>

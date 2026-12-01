@@ -52,6 +52,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.domain.model.ServerProvisioning
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -76,6 +77,7 @@ fun ServerWizardScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var showExitConfirm by remember { mutableStateOf(false) }
+    val showHints = rememberFieldHintsEnabled()
     val requestExit = {
         if (currentStep == WizardStep.SERVER_INFO) {
             onCancel()
@@ -120,6 +122,7 @@ fun ServerWizardScreen(
             when (currentStep) {
                 WizardStep.SERVER_INFO ->
                     ServerInfoStep(
+                        hints = showHints,
                         name = serverName,
                         host = host,
                         port = port,
@@ -137,6 +140,7 @@ fun ServerWizardScreen(
                     )
                 WizardStep.LOGIN_CREDENTIALS ->
                     LoginCredentialsStep(
+                        hints = showHints,
                         username = loginUsername,
                         password = loginPassword,
                         onUsernameChange = viewModel::setLoginUsername,
@@ -246,6 +250,7 @@ private fun StepIndicator(current: WizardStep) {
 
 @Composable
 private fun ServerInfoStep(
+    hints: Boolean,
     name: String,
     host: String,
     port: String,
@@ -269,18 +274,20 @@ private fun ServerInfoStep(
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
             )
-            Text(
-                stringResource(R.string.wizard_intro_desc),
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (hints) {
+                Text(
+                    stringResource(R.string.wizard_intro_desc),
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Spacer(modifier = Modifier.height(4.dp))
             OutlinedTextFieldRow(
                 stringResource(R.string.server_name),
                 stringResource(R.string.server_placeholder_name),
                 name,
                 onNameChange,
-                supportingText = stringResource(R.string.server_hint_name),
+                supportingText = if (hints) stringResource(R.string.server_hint_name) else null,
             )
             OutlinedTextFieldRow(
                 stringResource(R.string.server_host),
@@ -288,7 +295,7 @@ private fun ServerInfoStep(
                 host,
                 onHostChange,
                 singleLine = true,
-                supportingText = stringResource(R.string.server_hint_host),
+                supportingText = if (hints) stringResource(R.string.server_hint_host) else null,
             )
             OutlinedTextFieldRow(
                 stringResource(R.string.server_port),
@@ -297,7 +304,7 @@ private fun ServerInfoStep(
                 onPortChange,
                 singleLine = true,
                 numeric = true,
-                supportingText = stringResource(R.string.server_hint_port),
+                supportingText = if (hints) stringResource(R.string.server_hint_port) else null,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Button(
@@ -318,6 +325,7 @@ private fun ServerInfoStep(
 
 @Composable
 private fun LoginCredentialsStep(
+    hints: Boolean,
     username: String,
     password: String,
     onUsernameChange: (String) -> Unit,
@@ -352,7 +360,7 @@ private fun LoginCredentialsStep(
                 username,
                 onUsernameChange,
                 singleLine = true,
-                supportingText = stringResource(R.string.server_hint_login_user),
+                supportingText = if (hints) stringResource(R.string.server_hint_login_user) else null,
             )
             OutlinedTextFieldRow(
                 stringResource(R.string.wizard_login_password),
@@ -361,7 +369,7 @@ private fun LoginCredentialsStep(
                 onPasswordChange,
                 singleLine = true,
                 password = true,
-                supportingText = stringResource(R.string.server_hint_login_password),
+                supportingText = if (hints) stringResource(R.string.server_hint_login_password) else null,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

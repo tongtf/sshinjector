@@ -56,11 +56,13 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.ui.component.DnsModeDialog
 import cn.srv0.sshinjector.ui.locale.LocaleManager
+import cn.srv0.sshinjector.ui.viewmodel.HintSettingsViewModel
 import cn.srv0.sshinjector.ui.viewmodel.dnsModeLabel
 import java.net.URI
 import java.net.URISyntaxException
 
 @OptIn(ExperimentalMaterial3Api::class)
+@Suppress("CyclomaticComplexMethod") // 设置项多; 分支来自开关/对话框, 拆页反而更难维护
 @Composable
 fun SettingsScreen(
     modifier: Modifier = Modifier,
@@ -86,6 +88,8 @@ fun SettingsScreen(
     val language by viewModel.language.collectAsState()
     val statsPending by viewModel.statsSuggestionCount.collectAsState()
     val statsCount by viewModel.domainStatsCount.collectAsState()
+    val hintSettings: HintSettingsViewModel = hiltViewModel()
+    val showHints by hintSettings.enabled.collectAsState()
     var showDnsDialog by remember { mutableStateOf(false) }
     var showBiometricDialog by remember { mutableStateOf(false) }
     var showLangDialog by remember { mutableStateOf(false) }
@@ -218,6 +222,17 @@ fun SettingsScreen(
                     },
                     onClick = { showLangDialog = true },
                 )
+
+                SettingsRow(
+                    title = stringResource(R.string.settings_show_hints),
+                    subtitle = stringResource(R.string.settings_show_hints_desc),
+                    trailing = {
+                        Switch(
+                            checked = showHints,
+                            onCheckedChange = { hintSettings.setEnabled(it) },
+                        )
+                    },
+                )
             }
 
             SettingsSection(stringResource(R.string.settings_network)) {
@@ -283,8 +298,10 @@ fun SettingsScreen(
                         Text(
                             if (probeError) {
                                 stringResource(R.string.settings_probe_url_invalid)
-                            } else {
+                            } else if (showHints) {
                                 stringResource(R.string.settings_probe_url_help)
+                            } else {
+                                ""
                             },
                         )
                     },
@@ -527,6 +544,7 @@ fun SettingsScreen(
     if (showMtuInput) {
         ExactValueDialog(
             title = stringResource(R.string.settings_mtu, mtu ?: 1500),
+            hints = showHints,
             initial = mtu ?: 1500,
             range = 576..1500,
             onConfirm = {
@@ -540,6 +558,7 @@ fun SettingsScreen(
     if (showKeepAliveInput) {
         ExactValueDialog(
             title = stringResource(R.string.settings_keepalive, keepAlive ?: 30),
+            hints = showHints,
             initial = keepAlive ?: 30,
             range = 0..3600,
             onConfirm = {
@@ -716,6 +735,7 @@ private fun TextButton(
 @Composable
 private fun ExactValueDialog(
     title: String,
+    hints: Boolean,
     initial: Int,
     range: IntRange,
     onConfirm: (Int) -> Unit,
@@ -737,10 +757,14 @@ private fun ExactValueDialog(
                     isError = draft.isNotEmpty() && !valid,
                     supportingText = {
                         Text(
-                            if (valid) {
-                                stringResource(R.string.settings_value_range, range.first, range.last)
+                            if (hints) {
+                                if (valid) {
+                                    stringResource(R.string.settings_value_range, range.first, range.last)
+                                } else {
+                                    stringResource(R.string.settings_value_range_invalid, range.first, range.last)
+                                }
                             } else {
-                                stringResource(R.string.settings_value_range_invalid, range.first, range.last)
+                                ""
                             },
                         )
                     },

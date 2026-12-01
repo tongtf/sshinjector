@@ -41,6 +41,7 @@ import cn.srv0.sshinjector.data.local.AdBlockRemoteState
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.StatusRow
 import cn.srv0.sshinjector.ui.component.formatTime
+import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,6 +75,8 @@ fun AdBlockSettingsScreen(
         remember(rules, remoteText) { countVisibleRules(rules) + countVisibleRules(remoteText) }
 
     var showHelp by remember { mutableStateOf(false) }
+
+    val showHints = rememberFieldHintsEnabled()
 
     Scaffold(
         topBar = {
@@ -128,7 +131,12 @@ fun AdBlockSettingsScreen(
                         onValueChange = { urlInput = it },
                         singleLine = true,
                         label = { Text(stringResource(R.string.settings_ad_block_remote_hint)) },
-                        supportingText = { Text(stringResource(R.string.adblock_remote_url_help)) },
+                        supportingText =
+                            if (showHints) {
+                                { Text(stringResource(R.string.adblock_remote_url_help)) }
+                            } else {
+                                null
+                            },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(12.dp))
@@ -159,7 +167,12 @@ fun AdBlockSettingsScreen(
                         },
                         singleLine = true,
                         label = { Text(stringResource(R.string.settings_ad_block_refresh_interval_label)) },
-                        supportingText = { Text(stringResource(R.string.adblock_refresh_interval_help)) },
+                        supportingText =
+                            if (showHints) {
+                                { Text(stringResource(R.string.adblock_refresh_interval_help)) }
+                            } else {
+                                null
+                            },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
                     )

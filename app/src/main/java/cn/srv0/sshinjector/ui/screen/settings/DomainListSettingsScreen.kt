@@ -41,6 +41,7 @@ import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.StatusRow
 import cn.srv0.sshinjector.ui.component.formatTime
 import cn.srv0.sshinjector.ui.component.rememberClickGuard
+import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,6 +55,8 @@ fun DomainListSettingsScreen(
     // T-16: 持久值变化后同步输入框 (与 AdBlockSettingsScreen 同款)
     LaunchedEffect(domainListUrl) { urlInput = domainListUrl }
     val guard = rememberClickGuard()
+
+    val showHints = rememberFieldHintsEnabled()
 
     Scaffold(
         topBar = {
@@ -105,7 +108,12 @@ fun DomainListSettingsScreen(
                             )
                         },
                         placeholder = { Text(stringResource(R.string.domain_list_url_placeholder)) },
-                        supportingText = { Text(stringResource(R.string.domain_list_url_help)) },
+                        supportingText =
+                            if (showHints) {
+                                { Text(stringResource(R.string.domain_list_url_help)) }
+                            } else {
+                                null
+                            },
                     )
                     Spacer(Modifier.height(12.dp))
                     Row(

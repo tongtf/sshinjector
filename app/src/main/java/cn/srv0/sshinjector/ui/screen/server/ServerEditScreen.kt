@@ -64,6 +64,7 @@ import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.rememberClickGuard
+import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -101,6 +102,7 @@ fun ServerEditScreen(
     val scope = rememberCoroutineScope()
     var saveAttempted by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    val showHints = rememberFieldHintsEnabled()
 
     LaunchedEffect(serverId) {
         viewModel.load(serverId) { entity ->
@@ -252,11 +254,13 @@ fun ServerEditScreen(
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                     )
-                    Text(
-                        stringResource(R.string.server_intro_desc),
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (showHints) {
+                        Text(
+                            stringResource(R.string.server_intro_desc),
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     if (isNew) {
                         OutlinedButton(onClick = onNavigateToWizard) {
                             Text(stringResource(R.string.server_use_wizard))
@@ -269,7 +273,8 @@ fun ServerEditScreen(
                         name,
                         { name = it },
                         isError = nameErrorText != null,
-                        supportingText = nameErrorText ?: stringResource(R.string.server_hint_name),
+                        supportingText =
+                            nameErrorText ?: (if (showHints) stringResource(R.string.server_hint_name) else null),
                     )
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_host),
@@ -278,7 +283,8 @@ fun ServerEditScreen(
                         { host = it },
                         singleLine = true,
                         isError = hostErrorText != null,
-                        supportingText = hostErrorText ?: stringResource(R.string.server_hint_host),
+                        supportingText =
+                            hostErrorText ?: (if (showHints) stringResource(R.string.server_hint_host) else null),
                     )
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_port),
@@ -288,7 +294,8 @@ fun ServerEditScreen(
                         singleLine = true,
                         numeric = true,
                         isError = portErrorText != null,
-                        supportingText = portErrorText ?: stringResource(R.string.server_hint_port),
+                        supportingText =
+                            portErrorText ?: (if (showHints) stringResource(R.string.server_hint_port) else null),
                     )
                     OutlinedTextFieldRow(
                         stringResource(R.string.server_username),
@@ -297,7 +304,10 @@ fun ServerEditScreen(
                         { username = it },
                         singleLine = true,
                         isError = usernameErrorText != null,
-                        supportingText = usernameErrorText ?: stringResource(R.string.server_hint_username),
+                        supportingText =
+                            usernameErrorText ?: (
+                                if (showHints) stringResource(R.string.server_hint_username) else null
+                            ),
                     )
                     KeyAliasSelector(
                         keyAlias,
@@ -323,7 +333,7 @@ fun ServerEditScreen(
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                         )
-                    } else {
+                    } else if (showHints) {
                         Text(
                             stringResource(R.string.server_hint_key),
                             style = MaterialTheme.typography.bodySmall,
@@ -392,7 +402,8 @@ fun ServerEditScreen(
                         singleLine = true,
                         numeric = true,
                         isError = socksPortErrorText != null,
-                        supportingText = socksPortErrorText ?: stringResource(R.string.server_hint_socks),
+                        supportingText =
+                            socksPortErrorText ?: (if (showHints) stringResource(R.string.server_hint_socks) else null),
                     )
                 }
             }
@@ -421,22 +432,26 @@ fun ServerEditScreen(
                         setAsDefault,
                         { setAsDefault = it },
                     )
-                    Text(
-                        stringResource(R.string.server_hint_set_default),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (showHints) {
+                        Text(
+                            stringResource(R.string.server_hint_set_default),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     SwitchRow(
                         stringResource(R.string.server_enable_ipv6),
                         enableIPv6,
                         { enableIPv6 = it },
                     )
-                    Text(
-                        stringResource(R.string.server_hint_ipv6),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (globalSettings.enableIPv6 != null) {
+                    if (showHints) {
+                        Text(
+                            stringResource(R.string.server_hint_ipv6),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (showHints && globalSettings.enableIPv6 != null) {
                         GlobalOverrideHint(
                             stringResource(
                                 R.string.server_global_ipv6,
@@ -458,9 +473,10 @@ fun ServerEditScreen(
                         singleLine = true,
                         numeric = true,
                         isError = mtuErrorText != null,
-                        supportingText = mtuErrorText ?: stringResource(R.string.server_hint_mtu),
+                        supportingText =
+                            mtuErrorText ?: (if (showHints) stringResource(R.string.server_hint_mtu) else null),
                     )
-                    if (globalSettings.mtu != null) {
+                    if (showHints && globalSettings.mtu != null) {
                         GlobalOverrideHint(
                             stringResource(R.string.server_global_mtu, globalSettings.mtu ?: 0),
                         )
@@ -473,9 +489,12 @@ fun ServerEditScreen(
                         singleLine = true,
                         numeric = true,
                         isError = keepAliveErrorText != null,
-                        supportingText = keepAliveErrorText ?: stringResource(R.string.server_hint_keepalive),
+                        supportingText =
+                            keepAliveErrorText ?: (
+                                if (showHints) stringResource(R.string.server_hint_keepalive) else null
+                            ),
                     )
-                    if (globalSettings.keepAlive != null) {
+                    if (showHints && globalSettings.keepAlive != null) {
                         GlobalOverrideHint(
                             stringResource(R.string.server_global_keepalive, globalSettings.keepAlive ?: 0),
                         )

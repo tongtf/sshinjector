@@ -649,4 +649,6 @@
     <string name="help_item_tuning_title">Which log numbers say a parameter should go up or down?</string>
     <string name="help_item_tuning_body">Data-plane snapshot: rising backpressure drops/uplink buffer → increase sshSendQueue or the return window; pendingReturn overflow → increase that buffer; flow-gate blocking → increase window scale/return buffer; TUN queue full/control drops → increase the TUN queue; caller-runs count > 0 → the SSH IO pool is saturated; domain stats or fake-IP map near their cap → raise those maps. Manual tuning is easy to get wrong — use Resources &amp; usage → Analyze 7-day usage for concrete values and apply them in one tap.</string>
     <string name="tuning_signal_caps_raise">%1$d apps should have their per-app cap raised</string>
+    <string name="settings_show_hints">Show field hints</string>
+    <string name="settings_show_hints_desc">Turn off the inline explanations once you know the settings</string>
 </resources>
