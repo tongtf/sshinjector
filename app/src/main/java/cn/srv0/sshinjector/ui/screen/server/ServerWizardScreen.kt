@@ -270,7 +270,7 @@ private fun ServerInfoStep(
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                stringResource(R.string.server_intro_desc),
+                stringResource(R.string.wizard_intro_desc),
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

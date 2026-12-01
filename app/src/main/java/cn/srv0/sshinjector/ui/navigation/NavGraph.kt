@@ -16,6 +16,7 @@ import cn.srv0.sshinjector.ui.screen.server.ServerWizardScreen
 import cn.srv0.sshinjector.ui.screen.settings.AdBlockSettingsScreen
 import cn.srv0.sshinjector.ui.screen.settings.DomainListSettingsScreen
 import cn.srv0.sshinjector.ui.screen.settings.DomainStatsScreen
+import cn.srv0.sshinjector.ui.screen.settings.HelpScreen
 import cn.srv0.sshinjector.ui.screen.settings.LogScreen
 import cn.srv0.sshinjector.ui.screen.settings.ResourceProfileScreen
 import cn.srv0.sshinjector.ui.screen.settings.SettingsScreen
@@ -82,7 +83,11 @@ fun AppNavGraph(
                 onNavigateToDomainStats = { navController.navigate("domain_stats") },
                 onNavigateToMultiExit = { navController.navigate("multi_exit") },
                 onNavigateToResourceProfile = { navController.navigate("resource_profile") },
+                onNavigateToHelp = { navController.navigate("help") },
             )
+        }
+        composable("help") {
+            HelpScreen(onBack = { navController.popBackStack() })
         }
         composable("resource_profile") {
             ResourceProfileScreen(onNavigateBack = { navController.popBackStack() })

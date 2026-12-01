@@ -73,6 +73,7 @@ fun SettingsScreen(
     onNavigateToDomainStats: () -> Unit = {},
     onNavigateToMultiExit: () -> Unit = {},
     onNavigateToResourceProfile: () -> Unit = {},
+    onNavigateToHelp: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel(),
 ) {
     val biometricUnlock by viewModel.biometricUnlock.collectAsState()
@@ -468,7 +469,7 @@ fun SettingsScreen(
                             tint = MaterialTheme.colorScheme.primary,
                         )
                     },
-                    onClick = { openHelp(context) },
+                    onClick = onNavigateToHelp,
                 )
                 SettingsRow(
                     title = stringResource(R.string.settings_github),
@@ -756,23 +757,6 @@ private fun ExactValueDialog(
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
         },
     )
-}
-
-private fun openHelp(context: android.content.Context) {
-    val intent =
-        android.content.Intent(
-            android.content.Intent.ACTION_VIEW,
-            android.net.Uri.parse("https://github.com/tongtf/sshinjector/wiki"),
-        )
-    try {
-        context.startActivity(intent)
-    } catch (e: Exception) {
-        cn.srv0.sshinjector.domain.usecase.VpnController.appLogThrottled(
-            "打开发使用帮助失败 — ${e.message}",
-            level = cn.srv0.sshinjector.ui.viewmodel.LogLevel.WARNING,
-            throttleKey = "打开发使用帮助失败",
-        )
-    }
 }
 
 private fun isValidProbeUrl(raw: String): Boolean =

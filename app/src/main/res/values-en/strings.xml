@@ -187,7 +187,7 @@
     <string name="server_placeholder_name">My VPS</string>
     <string name="server_placeholder_host">example.com</string>
     <string name="server_placeholder_port">22</string>
-    <string name="server_placeholder_username">root</string>
+    <string name="server_placeholder_username">sshproxy</string>
     <string name="server_placeholder_socks">1080</string>
     <string name="server_add_manual">Add manually</string>
     <string name="server_error_name_required">Name is required</string>
@@ -528,7 +528,7 @@
     <string name="add_server_choice_wizard">One-click server setup (recommended)</string>
     <string name="add_server_choice_wizard_desc">Generates a key and hardens the server automatically</string>
     <string name="add_server_choice_manual">Manual setup</string>
-    <string name="add_server_choice_manual_desc">You already have a server/key and deploy the public key yourself</string>
+    <string name="add_server_choice_manual_desc">You already have a low-privilege SSH account/key and deploy the public key yourself</string>
     <string name="dashboard_advanced">Advanced info</string>
     <string name="dashboard_hide_advanced">Hide advanced info</string>
     <string name="dashboard_settings">Settings</string>
@@ -542,7 +542,6 @@
     <string name="key_passphrase">Private key passphrase (optional)</string>
     <string name="key_passphrase_hint">Required for passphrase-protected keys</string>
     <string name="settings_help">Help &amp; guide</string>
-    <string name="settings_help_desc">Quick start, FAQ and troubleshooting</string>
     <string name="settings_exact_value">Exact value</string>
     <string name="server_delete_confirm_title">Delete server?</string>
     <string name="server_delete_confirm_msg">Delete “%1$s”? If it is the default server, boot auto-connect will be cleared too.</string>
@@ -556,30 +555,30 @@
     <string name="dashboard_memory">Memory (Heap/Native)</string>
     <string name="whitelist_go_settings">Open settings</string>
     <string name="server_intro_title">Server details</string>
-    <string name="server_intro_desc">Find these in your VPS provider console. First time? Use one-click setup instead.</string>
-    <string name="server_hint_name">Only shown in the list, e.g. Hong Kong-1, Office</string>
-    <string name="server_hint_host">Server IP or domain, e.g. 203.0.113.10 / vps.example.com</string>
-    <string name="server_hint_port">SSH port, default 22; use the actual port if changed</string>
-    <string name="server_hint_username">SSH login user, e.g. root / ubuntu; not the sshproxy account created by the wizard</string>
-    <string name="server_hint_key">Choose the login key; tap Generate if none. Deploy its public key to ~/.ssh/authorized_keys</string>
-    <string name="server_hint_socks">Local proxy port, default 1080; usually keep it</string>
-    <string name="server_hint_mtu">Usually 1500; keep server/default if unsure</string>
-    <string name="server_hint_keepalive">SSH keepalive, usually 30s; 0 = disabled</string>
+    <string name="server_intro_desc">Manual mode uses a low-privilege SSH user + public key (no root/sudo). Find the details in your VPS console; first time? use one-click setup.</string>
+    <string name="server_hint_name">Only shown in the list (max 64 chars), e.g. Hong Kong-1, Office</string>
+    <string name="server_hint_host">Public IP or domain (not 127.0.0.1), e.g. 203.0.113.10 / vps.example.com</string>
+    <string name="server_hint_port">SSH port (not SOCKS), 1–65535, default 22</string>
+    <string name="server_hint_username">Low-privilege SSH user for the tunnel (e.g. sshproxy); no sudo/root needed. Add the selected public key to that user’s ~/.ssh/authorized_keys</string>
+    <string name="server_hint_key">Choose the key for that low-privilege user; tap Generate if none. Deploy its public key to ~/.ssh/authorized_keys (mode 600)</string>
+    <string name="server_hint_socks">Local SOCKS port (1024–65535), default 1080; local only</string>
+    <string name="server_hint_mtu">Default 1500, range 576–1500; keep the default if unsure</string>
+    <string name="server_hint_keepalive">SSH keepalive (0–3600 s), usually 30; 0 = disabled</string>
     <string name="server_hint_set_default">Default: used by Home connect and boot auto-connect</string>
     <string name="server_hint_ipv6">Enable if your server/network supports IPv6; keep on if unsure</string>
     <string name="server_hint_login_password">Server login password, used for this setup only and never stored</string>
-    <string name="server_hint_login_user">Requires root or sudo; root is fine if unsure</string>
+    <string name="server_hint_login_user">Needs root or sudo (this setup only); a sudo-capable regular user is recommended</string>
     <string name="server_use_wizard">Use one-click setup (recommended)</string>
     <string name="settings_probe_url_help">Leave empty for the default NCSI endpoint; use a full http(s):// URL</string>
     <string name="domain_list_url_placeholder">https://example.com/domain-list.txt</string>
     <string name="domain_list_url_help">URL returning the domain list; saved and fetched from there</string>
     <string name="adblock_remote_url_help">URL of the ad-block rules text; empty = built-in/custom rules only</string>
-    <string name="adblock_refresh_interval_help">Auto-refresh interval in minutes</string>
+    <string name="adblock_refresh_interval_help">Auto-refresh interval (5–1440 minutes)</string>
     <string name="key_content_label">Private / public key content</string>
     <string name="key_content_help">Paste the full content including BEGIN/END lines; a public key is one ssh-... line</string>
-    <string name="resource_app_max_conns_help">1–999; empty = follow category quota</string>
+    <string name="resource_app_max_conns_help">Empty = follow category; enter a positive integer (max 3 digits)</string>
     <string name="resource_app_search_placeholder">App name or package</string>
-    <string name="multi_exit_name_help">Lowercase letters/digits/_/-, max 32 chars; used in rules</string>
+    <string name="multi_exit_name_help">Lowercase letters/digits/_/-, 1–32 chars; “default” is reserved</string>
     <string name="routing_rules_label">Rules text</string>
     <string name="routing_rules_help">One “target -> exit” per line; default -> exit must be the last line</string>
     <string name="multi_exit_test_placeholder">e.g. example.com / package / 203.0.113.0/24</string>
@@ -589,4 +588,24 @@
     <string name="server_global_keepalive">Global setting: keepalive = %1$ds</string>
     <string name="server_enabled">Enabled</string>
     <string name="server_disabled">Disabled</string>
+    <string name="wizard_intro_desc">Find these in your VPS console; the next step needs root/sudo to configure the server automatically.</string>
+    <string name="help_title">Help</string>
+    <string name="help_intro">This manual is bundled offline and needs no network. Follow the steps in order; if something fails, start with Logs &amp; troubleshooting.</string>
+    <string name="help_install_title">Install &amp; update</string>
+    <string name="help_install_body">Download the APK for your ABI from GitHub Releases (most phones: arm64-v8a). No root on the phone. If an older build with a different signature is installed, uninstall it first.</string>
+    <string name="help_server_title">Add a server</string>
+    <string name="help_server_body">One-click setup is recommended: it needs root/sudo on the server for this setup only and does not store credentials. Manual setup uses a low-privilege SSH user (e.g. sshproxy) plus a public key — no sudo; deploy the public key to that user’s ~/.ssh/authorized_keys.</string>
+    <string name="help_whitelist_title">Whitelist &amp; connect</string>
+    <string name="help_whitelist_body">The Home status card has the primary Connect/Disconnect button; each server row can also connect. The whitelist only applies in Whitelist mode; an empty list connects all apps directly.</string>
+    <string name="help_dns_title">DNS modes</string>
+    <string name="help_dns_body">Remote proxy resolves domains on the server (default); Direct uses the phone; Whitelist tunnels only selected apps; Domain split tunnels matching domains and connects the rest directly. Switch with the Mode chip on Home.</string>
+    <string name="help_advanced_title">Multi-exit &amp; domain stats</string>
+    <string name="help_advanced_body">Multi-exit can route apps/domains/IPs to up to 5 servers (primary + 4 exits); default must be the last rule line. Domain stats are session-only and not persisted; suggestions are written to lists only after review, and can be undone.</string>
+    <string name="help_resource_title">Resources &amp; usage</string>
+    <string name="help_resource_body">LITE/DAY/BULK cap connections and memory; category quotas guarantee a minimum; per-app caps are supported. Auto tuning is on by default and never overwrites manual values.</string>
+    <string name="help_logs_title">Logs &amp; troubleshooting</string>
+    <string name="help_logs_body">Settings → Logs lets you copy/export to Download/; enable DEBUG. The data-plane snapshot and failure summary are the primary evidence. Common: SSH timeout = check server reachability; connected but no browsing = check the status step; QUIC/games have no UDP relay by design.</string>
+    <string name="help_security_title">Security</string>
+    <string name="help_security_body">Generated private keys stay in Android Keystore and cannot be exported; imported keys are AES-256-GCM encrypted. Host keys are verified on first use; a changed fingerprint is rejected.</string>
+    <string name="settings_help_desc">Offline manual: install, servers, connection and troubleshooting</string>
 </resources>

@@ -187,7 +187,7 @@
     <string name="server_placeholder_name">Мой VPS</string>
     <string name="server_placeholder_host">example.com</string>
     <string name="server_placeholder_port">22</string>
-    <string name="server_placeholder_username">root</string>
+    <string name="server_placeholder_username">sshproxy</string>
     <string name="server_placeholder_socks">1080</string>
     <string name="server_add_manual">Добавить вручную</string>
     <string name="server_error_name_required">Укажите имя</string>
@@ -528,7 +528,7 @@
     <string name="add_server_choice_wizard">Мастер настройки (рекомендуется)</string>
     <string name="add_server_choice_wizard_desc">Создаёт ключ и настраивает сервер автоматически</string>
     <string name="add_server_choice_manual">Ручная настройка</string>
-    <string name="add_server_choice_manual_desc">Сервер и ключ уже есть, публичный ключ добавите сами</string>
+    <string name="add_server_choice_manual_desc">Уже есть низкопривилегированный SSH-аккаунт/ключ — публичный ключ добавите сами</string>
     <string name="dashboard_advanced">Подробнее</string>
     <string name="dashboard_hide_advanced">Скрыть подробности</string>
     <string name="dashboard_settings">Настройки</string>
@@ -542,7 +542,6 @@
     <string name="key_passphrase">Пароль приватного ключа (необязательно)</string>
     <string name="key_passphrase_hint">Нужен для ключей с паролем</string>
     <string name="settings_help">Помощь и руководство</string>
-    <string name="settings_help_desc">Быстрый старт, FAQ и устранение проблем</string>
     <string name="settings_exact_value">Точное значение</string>
     <string name="server_delete_confirm_title">Удалить сервер?</string>
     <string name="server_delete_confirm_msg">Удалить «%1$s»? Если это сервер по умолчанию, автозапуск также будет очищен.</string>
@@ -556,30 +555,30 @@
     <string name="dashboard_memory">Память (Heap/Native)</string>
     <string name="whitelist_go_settings">Открыть настройки</string>
     <string name="server_intro_title">Данные сервера</string>
-    <string name="server_intro_desc">Эти данные есть в панели VPS-провайдера. Впервые? Используйте мастер настройки.</string>
-    <string name="server_hint_name">Только для списка, например «Гонконг-1», «Офис»</string>
-    <string name="server_hint_host">IP или домен сервера, например 203.0.113.10 / vps.example.com</string>
-    <string name="server_hint_port">SSH-порт, по умолчанию 22; укажите фактический, если меняли</string>
-    <string name="server_hint_username">SSH-пользователь, например root / ubuntu; не sshproxy из мастера</string>
-    <string name="server_hint_key">Выберите ключ; если нет — «Создать». Публичный ключ добавьте в ~/.ssh/authorized_keys</string>
-    <string name="server_hint_socks">Локальный порт прокси, по умолчанию 1080; обычно не меняют</string>
-    <string name="server_hint_mtu">Обычно 1500; если не уверены — как у сервера/по умолчанию</string>
-    <string name="server_hint_keepalive">Интервал keepalive, обычно 30 с; 0 = выключено</string>
+    <string name="server_intro_desc">Ручной режим: низкопривилегированный SSH-пользователь + публичный ключ (без root/sudo). Данные есть в панели VPS; впервые? используйте мастер.</string>
+    <string name="server_hint_name">Только для списка (до 64 символов), например «Гонконг-1», «Офис»</string>
+    <string name="server_hint_host">Публичный IP или домен (не 127.0.0.1), например 203.0.113.10 / vps.example.com</string>
+    <string name="server_hint_port">SSH-порт (не SOCKS), 1–65535, по умолчанию 22</string>
+    <string name="server_hint_username">Низкопривилегированный SSH-пользователь для туннеля (например sshproxy); root/sudo не нужны. Публичный ключ добавьте в ~/.ssh/authorized_keys этого пользователя</string>
+    <string name="server_hint_key">Выберите ключ для этого пользователя; если нет — «Создать». Публичный ключ добавьте в ~/.ssh/authorized_keys (права 600)</string>
+    <string name="server_hint_socks">Локальный порт SOCKS (1024–65535), по умолчанию 1080; только локально</string>
+    <string name="server_hint_mtu">По умолчанию 1500, диапазон 576–1500; если не уверены — оставьте</string>
+    <string name="server_hint_keepalive">Интервал keepalive (0–3600 с), обычно 30; 0 = выключено</string>
     <string name="server_hint_set_default">По умолчанию: используется для подключения с главной и автозапуска</string>
     <string name="server_hint_ipv6">Включите, если сервер и сеть поддерживают IPv6; иначе оставьте включённым</string>
     <string name="server_hint_login_password">Пароль сервера, только для этой настройки и не сохраняется</string>
-    <string name="server_hint_login_user">Нужны root или sudo; если не уверены — root</string>
+    <string name="server_hint_login_user">Нужны root или sudo (только для настройки); лучше обычный пользователь с sudo</string>
     <string name="server_use_wizard">Использовать мастер настройки (рекомендуется)</string>
     <string name="settings_probe_url_help">Оставьте пустым для NCSI по умолчанию; нужен полный адрес http(s)://</string>
     <string name="domain_list_url_placeholder">https://example.com/domain-list.txt</string>
     <string name="domain_list_url_help">URL со списком доменов; сохраняется и загружается оттуда</string>
     <string name="adblock_remote_url_help">URL текста правил блокировки; пусто = только встроенные/свои правила</string>
-    <string name="adblock_refresh_interval_help">Интервал автообновления в минутах</string>
+    <string name="adblock_refresh_interval_help">Интервал автообновления (5–1440 минут)</string>
     <string name="key_content_label">Содержимое ключа (приватного/публичного)</string>
     <string name="key_content_help">Вставьте полное содержимое с BEGIN/END; публичный ключ — одна строка ssh-...</string>
-    <string name="resource_app_max_conns_help">1–999; пусто = по квоте категории</string>
+    <string name="resource_app_max_conns_help">Пусто = по квоте категории; введите целое число (до 3 цифр)</string>
     <string name="resource_app_search_placeholder">Имя или пакет приложения</string>
-    <string name="multi_exit_name_help">Строчные буквы/цифры/_/-, до 32 символов; используется в правилах</string>
+    <string name="multi_exit_name_help">Строчные буквы/цифры/_/-, 1–32 символа; «default» зарезервирован</string>
     <string name="routing_rules_label">Текст правил</string>
     <string name="routing_rules_help">По одной строке «цель -> выход»; default -> выход должен быть последним</string>
     <string name="multi_exit_test_placeholder">например example.com / пакет / 203.0.113.0/24</string>
@@ -589,4 +588,24 @@
     <string name="server_global_keepalive">Глобально: keepalive = %1$ds</string>
     <string name="server_enabled">Включено</string>
     <string name="server_disabled">Отключено</string>
+    <string name="wizard_intro_desc">Данные есть в панели VPS; на следующем шаге нужны root/sudo для автоматической настройки.</string>
+    <string name="help_title">Справка</string>
+    <string name="help_intro">Руководство встроено в приложение и работает без сети. Выполняйте шаги по порядку; при сбое начните с «Логи и диагностика».</string>
+    <string name="help_install_title">Установка и обновление</string>
+    <string name="help_install_body">Скачайте APK для своего ABI из GitHub Releases (обычно arm64-v8a). Root на телефоне не нужен. Если установлена сборка с другой подписью, сначала удалите её.</string>
+    <string name="help_server_title">Добавление сервера</string>
+    <string name="help_server_body">Рекомендуется мастер: нужны root/sudo на сервере только для настройки, данные не сохраняются. Ручной режим: низкопривилегированный SSH-пользователь (например sshproxy) + публичный ключ, без sudo; ключ добавьте в ~/.ssh/authorized_keys этого пользователя.</string>
+    <string name="help_whitelist_title">Белый список и подключение</string>
+    <string name="help_whitelist_body">На главной есть основная кнопка «Подключить/Отключить»; каждая строка сервера тоже подключается. Белый список действует только в режиме белого списка; пустой список = все приложения напрямую.</string>
+    <string name="help_dns_title">Режимы DNS</string>
+    <string name="help_dns_body">Удалённый прокси: домены резолвит сервер (по умолчанию); Локально: телефон; Белый список: только выбранные приложения; Разделение доменов: совпавшие домены в туннель, остальные напрямую. Переключение — чип «Режим» на главной.</string>
+    <string name="help_advanced_title">Мульти-выходы и статистика</string>
+    <string name="help_advanced_body">Мульти-выходы распределяют приложения/домены/IP до 5 серверов (основной + 4). default должен быть последней строкой. Статистика доменов живёт только в сессии и не сохраняется; предложения применяются после проверки и обратимы.</string>
+    <string name="help_resource_title">Ресурсы и использование</string>
+    <string name="help_resource_body">LITE/DAY/BULK ограничивают соединения и память; квоты категорий дают минимум; можно задать лимит приложению. Автооптимизация включена по умолчанию и не перезаписывает ручные значения.</string>
+    <string name="help_logs_title">Логи и диагностика</string>
+    <string name="help_logs_body">Настройки → Логи: копировать/экспорт в Download/, включите DEBUG. Снимок данных и сводка сбоев — основное для диагностики. Частое: таймаут SSH — проверьте доступность сервера; подключено, но нет интернета — смотрите шаг статуса; QUIC/игры не поддерживаются (только TCP).</string>
+    <string name="help_security_title">Безопасность</string>
+    <string name="help_security_body">Сгенерированные ключи хранятся в Android Keystore и не экспортируются; импортированные — AES-256-GCM. Host key проверяется при первом подключении; при смене отпечатка соединение отклоняется.</string>
+    <string name="settings_help_desc">Офлайн-руководство: установка, серверы, подключение и диагностика</string>
 </resources>
