@@ -83,6 +83,13 @@ MUTATIONS = [
         "if (!sessionConnected || !sessionWritable) return ChannelOpenFailureKind.SESSION_DEAD",
         "*ChannelOpenPlannerTest*",
     ),
+    (
+        "Round-trip timeout message classifier",
+        "app/src/main/java/cn/srv0/sshinjector/data/remote/ssh/RoundTripProbe.kt",
+        "elapsedMs >= slowFailMs || message?.contains(\"timeout\", ignoreCase = true) == true",
+        "elapsedMs >= slowFailMs",
+        "*RoundTripProbeTest*",
+    ),
 ]
 
 
