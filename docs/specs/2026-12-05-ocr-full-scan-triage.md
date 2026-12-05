@@ -73,3 +73,462 @@
 
 - 第二批（SSH + 编排 32 文件）后台运行中；第三批（UI + 剩余 data 72 文件）待跑。
 - 测试文件（134 个 `.kt`）被 OCR 默认路径过滤排除，`--path`/config 均无法覆盖，需宿主模型人工审。
+
+
+## 第二轮：全量逐条核实（340 条，无按严重度丢弃）
+
+四组并行逐条读代码核对；`CONFIRMED` 包含真实 bug，也包含已确认但非功能性问题（死代码/文档漂移/性能微优化），**全部列出、不合并、不忽略**。
+
+| 批次 | CONFIRMED | NEEDS_VERIFY | FALSE_POSITIVE | 合计 |
+|---|---|---|---|---|
+| 第一批 medium/low (200) | 86 | 50 | 64 | 200 |
+| 第二批 medium/low (103) | 20 | 70 | 13 | 103 |
+| 第二批 high (15) | 9 | 4 | 2 | 15 |
+| 第一批 high/critical (22, 见前文 A/B/C) | 15 | 5 | 2 | 22 |
+| **合计** | **130** | **129** | **81** | **340** |
+
+### 第二批 high/critical 逐条结论
+
+| ID | OCR 类别 | 位置 | 结论 | 依据 |
+|---|---|---|---|---|
+| 103 | security | RemoteCommandExecutor.kt:8 | NEEDS_VERIFY | Auto-generated `toString()` of `SshConnectionTarget` does include the plaintext `password`, but no code in `app/src/main` logs or interpolates this object (it is only constructed at ServerProvisioner.kt:258-264), so the credential leak is latent rather than demonstrated. |
+| 104 | bug | JschTunnelChannel.kt:44 | FALSE_POSITIVE | `onClose` is wired exactly once at JschSshClient.kt:1695 and every production `disconnect()` goes through `Socks5Connection.close()`'s `state == Closed` early return (Socks5ProxyServer.kt:1492) which then nulls `targetTunnel` (1540), so no reachable double-decrement path exists. |
+| 105 | security | RemoteLookup.kt:134 | NEEDS_VERIFY | `parseAnswers` indeed checks only framing/dnsjava A/AAAA records and ignores QR/ID/RCODE, but `askOnce` (JschSshClient.kt:1284-1293) writes one query then reads exactly one frame sequentially on a fresh channel and the ID is documented as "与事务匹配无关", so no actual stale/injected answer reaching stats is shown. |
+| 106 | bug | JschSshClient.kt:1466 | CONFIRMED | `createSession` is a blocking, non-cancellable call, so if `disconnect()`/`handleError()` sets `isConnectedFlag=false` and `drainPool()` cancels `pooled.scope` (1541/1565) during it, the resumed code still executes `pool.add(newPooled)` + `created.commit` with no flag re-check, leaving a live Session/read thread in the reported-Disconnected pool. |
+| 107 | bug | JschSshClient.kt:1684 | CONFIRMED | On `channel.connect` failure the catch only decrements `activeChannels` and rethrows, never calling `channel.disconnect()`, unlike `runDnsLookup`'s `finally` at 1328-1331 whose comment explicitly states a residual channel in JSch's static `Channel.pool` is a leak that keeps feeding the input pipe. |
+| 108 | bug | SshKeyManager.kt:132 | FALSE_POSITIVE | For `algorithm == 3` the key is generated with `KeyPairGenerator.getInstance("Ed25519", "AndroidKeyStore")` at 73-96, so `keyStore.containsAlias(fullAlias)` is always true and the file-writing/`encoded`-null branch is unreachable dead code rather than an active defect. |
+| 109 | security | DomainModels.kt:24 | NEEDS_VERIFY | `ServerConfig.password` is a data-class field (so generated `toString`/`equals` include it) and `VpnState.server` embeds it, but a grep of `app/src/main` finds no log or string interpolation of `ServerConfig`/`VpnState`, so no concrete leak path is present. |
+| 110 | bug | SshKeyManager.kt:347 | CONFIRMED | `getOrCreateImportWrapperKey()` does an unsynchronized `containsAlias` → `generateKey` check-then-act, and Android Keystore replaces an existing alias (the exact hazard already guarded with `@Synchronized` in CredentialCrypto.kt:28-29), so a concurrent UI `importPrivateKey` and SSH-thread `loadImportedPem` can overwrite the wrapper key and make previously imported keys undecryptable. |
+| 111 | security | ServerProvisioning.kt:87 | NEEDS_VERIFY | `LoginCredential.password` does appear in generated `toString()`, but `ServerProvisioner` only reads its fields into `SshConnectionTarget` (line 258-264) and no main-source log prints the object, so the claimed leak is not demonstrated. |
+| 112 | bug | ProxyExitRepository.kt:89 | CONFIRMED | `rename` loads the whole entity with `getAllBlocking().firstOrNull` then `dao.update(current.copy(...))` (full-row `@Update`, Daos.kt:137-138), so a concurrent targeted `setEnabled`/`setPriority` UPDATE (Daos.kt:156-168, invoked from MultiExitViewModel.kt:242) between read and write is silently overwritten. |
+| 113 | bug | ServerRepository.kt:133 | CONFIRMED | The loop has no per-row try/catch despite the comment at 131 promising per-row resilience, so one `credentialCrypto.encrypt` failure aborts migration of all later legacy plaintext rows and the startup caller (SshInjectorApplication.kt:39) only catches the escaped exception (so no crash, but plaintext rows persist and the returned count is just the candidate count). |
+| 114 | bug | ServerRepository.kt:85 | CONFIRMED | `mergeForEdit` (98-117) copies `hostKeyFingerprint` from the stale entity read at 81 and `insertOrUpdateAndActivate` performs a whole-row `@Update` (Daos.kt:56-67) with no re-read or conditional fingerprint write, so a TOFU `updateHostKeyFingerprint` (Daos.kt:83-88) landing in that window is reverted and pinning is silently weakened. |
+| 115 | bug | SshVpnService.kt:706 | CONFIRMED | `rebuildVpnInterfaceInternal` runs directly inside `collectLatest` (744) and `updateDnsMode()` (suspends on `dnsMode.first()` at 1030) lies between `establishVpnInterface()` — which already closed the old fd at 672 — and `rebuildTunInterface(fd)` (705), so cancellation is swallowed by `catch (e: Exception)` and the controller keeps reading the closed descriptor. |
+| 116 | bug | VpnController.kt:577 | CONFIRMED | The per-session reset at 569-580 clears other counters but never resets `consecutiveReadFailures` (only written at 1176/1193) or `watchdogTightened` (1985/1998), while `applyResourceProfile()` re-arms `setForcedMax(0)` (1807), so a stale >=20 failure count can instantly fail the new session at 1202 and a stale `true` disables the 92% memory guard. |
+| 117 | bug | VpnController.kt:774 | CONFIRMED | `++tunGeneration` is evaluated inside the `launch` lambda, so a synchronous `rebuildTunInterface` (1138) can capture an earlier generation and cancel that job before it starts while its own loop runs, and `packetLoopJob?.cancel()` (1155) is cooperative while both loops share the single `readBuffer` (146), allowing concurrent reads to corrupt packet framing. |
+
+### 第一批 medium/low — CONFIRMED（含非功能性问题，全部保留）
+
+| ID | OCR 类别 | 位置 | 结论 | 依据 |
+|---|---|---|---|---|
+| 0 | performance | AdBlocker.kt:46 | CONFIRMED | `host.trim().lowercase().trimEnd('.')` duplicates `GfwListMatcher.normalize()` (line 36), and only IPv4/`.arpa` are skipped (line 49), so IPv6 literals fall through to the matcher despite KDoc line 42. |
+| 1 | maintainability | AppCategoryRules.kt:34 | CONFIRMED | `parts` comes from `split(' ','\t').filter{isNotBlank()}` (line 30), so `parts[1].trim()` and `pkg.isEmpty()` can never trigger. |
+| 3 | maintainability | AppIdentity.kt:48 | CONFIRMED | `runCatching { packageManager.getNameForUid(uid) }.getOrNull()` catches `Throwable`, converting fatal errors to "no owning app" (no coroutine caller here, so the CancellationException half is hypothetical). |
+| 5 | maintainability | AppCategoryClassifier.kt:63 | CONFIRMED | `catch (_: Exception) {}` swallows SecurityException/dead-system failures from `getApplicationInfo` with no log, unlike `loadRules`'s `Log.w` at line 82. |
+| 6 | performance | AppCategoryClassifier.kt:31 | CONFIRMED | `rules by lazy { loadRules() }` is first evaluated inside `classify` (line 66), and `ResourceProfileScreen.kt:304` calls `autoCategoryOf` during composition (main thread); a failed `loadRules` permanently caches `emptyMap()` (line 83). |
+| 8 | maintainability | AppUidResolver.kt:61 | CONFIRMED | `lookup` is referenced only in `AppUidResolverTest.kt:45/53/64`; production uses `request`, leaving the "兼容入口" as a dead async-only second entry. |
+| 10 | maintainability | AutoTuner.kt:110 | CONFIRMED | `if (!eligible) { /* 注释 */ } else { ... }` is an empty branch used solely as a comment holder. |
+| 11 | documentation | AutoTuner.kt:155 | CONFIRMED | KDoc says "一半以上, 或连接数 10%+", but `isBigUser` (line 165) only checks `summary.peakConns * 2 >= share`; the `conns >= 50` BROWSER gate (line 150) is also absent from its KDoc. |
+| 12 | bug | CidrRoute.kt:21 | CONFIRMED | `val networkBytes: ByteArray = network.address` is a public mutable array read by both `matches` (line 48) and `matchesRaw` (line 88), with no copy/accessor guarding against caller mutation. |
+| 14 | maintainability | CategoryQuotaMath.kt:79 | CONFIRMED | `maxByOrNull { alloc[it] ?: 0 }` picks the largest current allocation, contradicting line 69's "离理论值最远" comment. |
+| 17 | bug | ConnectivityAppUidResolver.kt:56 | CONFIRMED | `DisableWindow(DISABLE_WINDOW_MS) { System.currentTimeMillis() }` uses non-monotonic wall time for the 30s pause, so clock/NTP jumps can expire or extend it. |
+| 18 | bug | ConnectivityProber.kt:308 | CONFIRMED | `readLine` returns a truncated line at `MAX_STATUS_LINE` without draining to `\n`, leaving the tail to be parsed as a header at line 222 or desyncing `httpExchange` (line 146). |
+| 19 | maintainability | ConnectivityProber.kt:186 | CONFIRMED | `socksHandshake(...) != null → return null` and `readIpBody() → null` both return silently; only the `catch` at line 191 logs the failure. |
+| 21 | documentation | DomainStatsCsv.kt:28 | CONFIRMED | KDoc says APP_SEPARATOR separates both columns, but uids use `","` while labels are joined with `"$APP_SEPARATOR "` (", "). |
+| 23 | performance | DomainStatsCsv.kt:91 | CONFIRMED | `listOf(...).filter{ }` plus two `joinToString` calls allocate intermediate list/strings per row as claimed. |
+| 24 | maintainability | DomainSuffixSet.kt:22 | CONFIRMED | `normalize` strips trailing dots, so `substring(dot+1)` can never be empty and the loop's `cur.isNotEmpty()` guard is unreachable after the initial check. |
+| 25 | maintainability | DnsInterceptor.kt:1051 | CONFIRMED | `onDnsResponse` caches real answers under `CACHE_TAG_DIRECT`, but REMOTE/WHITELIST reads use `CACHE_TAG_TUNNEL` (line 248), so REMOTE non-A/AAAA answers (line 1211) never hit the cache. |
+| 29 | maintainability | IpPacketParser.kt:269 | CONFIRMED | `buffer.get(pos)` result is discarded; line 281 re-reads the same byte as `currentNextHeader`, so line 269 is dead. |
+| 31 | maintainability | NetworkSwitchDecider.kt:41 | CONFIRMED | `snapshot(): Pair<Long, Boolean>` exposes unnamed `first`/`second` dedupe keys exactly as claimed. |
+| 35 | maintainability | PacketProcessor.kt:48 | CONFIRMED | `dnsInterceptor` is assigned only in `setDnsInterceptor` and never read in the class (grep finds only those two occurrences). |
+| 36 | style | PacketProcessor.kt:167 | CONFIRMED | Protocol numbers `0x06`/`0x11`/`0x3A` are bare hex literals in both dispatch `when` blocks. |
+| 37 | documentation | PacketWriter.kt:31 | CONFIRMED | KDoc calls `ipv4Flags` the "identification/flags 字段", but line 54 writes the auto-counter as identification and line 55 writes the param only to flags/fragment offset; current callers pass 0/0x4000 so no present misuse. |
+| 38 | bug | ResourceLimits.kt:105 | CONFIRMED | `summary()` reads volatile `state` three times, so a concurrent `apply()` can mix tier/limits/targetPss from different snapshots (same in `snapshotText()` line 102). |
+| 41 | documentation | SshIoDispatcher.kt:22 | CONFIRMED | Docs say max 128 while `MAX_THREADS = 176` (line 84, AGENTS 128→176 bump); a reader could "fix" 176 back to 128 and starve Bulk. |
+| 42 | bug | SshIoDispatcher.kt:70 | CONFIRMED | `callerRunsCount.incrementAndGet()` runs before `if (!pool.isShutdown)`, so tasks discarded after shutdown are counted as "饱和回执" while the comment at line 69 claims no tasks are dropped. |
+| 43 | maintainability | Socks5ProxyServer.kt:316 | CONFIRMED | Local `val serverChannel = key.channel()` shadows the outer field declared at line 100. |
+| 46 | bug | Socks5ProxyServer.kt:838 | CONFIRMED | `String(bytes)` decodes SOCKS5 domain bytes with the platform default charset rather than an explicit US_ASCII/UTF-8. |
+| 47 | performance | StatsRuleText.kt:52 | CONFIRMED | `lines(text)` re-splits/trims/filters the whole text on every `addLine`/`removeLine`/`contains`, which `StatsListOps.kt:51-57` calls in a loop. |
+| 48 | bug | StatsSuggestionStore.kt:77 | CONFIRMED | `toggle` returns false both for an empty normalized domain and for "cancelled", while `DomainStatsViewModel` pre-normalizes; the boolean conflates three outcomes. |
+| 49 | maintainability | StatsSuggestionStore.kt:79 | CONFIRMED | The `(domain, target)` predicate is hand-written four times instead of using `Suggestion.key`/`SuggestionKey` declared at lines 28-48. |
+| 50 | maintainability | StatsSuggestionStore.kt:89 | CONFIRMED | `put`/`pendingDirection` have no `src/main` call sites (grep shows only StatsSuggestionStoreTest), so they are dead public API (maintainability only). |
+| 51 | maintainability | StatsSuggestionStore.kt:43 | CONFIRMED | `createdAt` is assigned at 85/100 but never read in `src/main`; only unit-test constructor calls reference it, so it exists solely for `equals`. |
+| 52 | maintainability | TunSink.kt:46 | CONFIRMED | `tunSinkOf` is defined in production but all 8 call sites are under `src/test`; its `write` always returns `true`, so queue-full tests need a custom fake. |
+| 53 | bug | TunWriter.kt:137 | CONFIRMED | enqueue deadline uses `System.currentTimeMillis()`, so wall-clock jumps stretch/skip the 10s bound; a monotonic `nanoTime()` is required. |
+| 55 | maintainability | TunnelChannel.kt:63 | CONFIRMED | `ConnectionResult(success, error)` admits contradictory states; no invariant is enforced, callers (JschSshClient.kt:769/837/845/848) merely construct consistent values by convention. |
+| 56 | maintainability | TunnelChannel.kt:12 | CONFIRMED | `connect(timeoutMs): Boolean` collapses all failures and has no documented blocking/idempotency contract; note the SOCKS path actually uses `createDirectChannel` (Socks5ProxyServer.kt:924), so the reply-code part of the claim is overstated. |
+| 57 | maintainability | ExitHealth.kt:9 | CONFIRMED | enum declares states only; transition guards live ad hoc in ExitHealthEvaluator.shouldProbe/decide and TunnelManager.startExit:153-165. |
+| 58 | maintainability | UsageRecommendation.kt:65 | CONFIRMED | `if (!eligible(summary))` has an empty body used only to hold a comment, forcing the entire body into `else`. |
+| 59 | maintainability | UsageRecommendation.kt:22 | CONFIRMED | `kind` is referenced only in UsageRecommendationTest; UI (ResourceProfileScreen.kt:669) derives INITIAL/RAISE from `currentMaxConns`, giving two sources of truth. |
+| 60 | bug | UdpRelay.kt:164 | CONFIRMED | exception path calls `stats.addError()` then returns false; PacketProcessor.kt:143/181-183 turns that into `dropUnhandled()` → a second `stats.addError()` for the same packet. |
+| 61 | maintainability | UdpRelay.kt:147 | CONFIRMED | `buffer.slice()` already yields position 0 and limit=remaining, so `dnsBuffer.limit(dnsPayloadLen)` is a no-op and `dnsPayloadLen` is unused afterwards. |
+| 62 | performance | UdpRelay.kt:85 | CONFIRMED | `ConcurrentHashMap.merge(dstPort, 1L){a,b->a+b}` autoboxes the literal, lambda result and map value on every dropped packet in the QUIC flood hot path. |
+| 65 | bug | ExitRuleParser.kt:125 | CONFIRMED | overflow issue is reported at hardcoded `MAX_RULES+1=513` instead of the actual `lineNo`, so with comments/blanks the UI marks the wrong line. |
+| 66 | performance | ExitRule.kt:90 | CONFIRMED | `".$suffix"` allocates on every `domainSuffixMatch` call, which RoutingTable.select/domainExitFor invoke per rule per SYN/DNS query. |
+| 67 | maintainability | ExitRule.kt:88 | CONFIRMED | `domain` is normalized inside the matcher but `suffix` is used verbatim; correctness depends implicitly on the sole construction site ExitRuleParser.kt:304-308 having normalized it (no current runtime failure). |
+| 68 | maintainability | LogDomainParser.kt:55 | CONFIRMED | line 56 already returns for `':'`, and line 57 duplicates `parseIpLiteral`'s looksV4 predicate, so line 58 is unreachable dead code tied to another class's private heuristic. |
+| 69 | bug | ExitRuleText.kt:66 | CONFIRMED | for `"a\n\n"` lineSequence+join yields `"a\n"`, which already ends with `\n`, so one trailing newline is lost despite the "逐字节保留" contract. |
+| 70 | maintainability | ExitRuleText.kt:56 | CONFIRMED | `removed++` inside the `filter` predicate is a side effect that only works because `joinToString` consumes the whole sequence; a short-circuit/parallel terminal op would silently break the count. |
+| 71 | maintainability | RouteTarget.kt:23 | CONFIRMED | KDoc documents null semantics but not `port`∈1..65535 or non-empty `domain`/`pkg`; `portMatches` uses exact equality, so a `0` silently misses every port-qualified rule. |
+| 72 | documentation | RoutingSnapshotSource.kt:14 | CONFIRMED | KDoc promises only immutability, not the non-blocking and concurrent-visibility contract required by the packet-loop reader in TcpStateMachine. |
+| 73 | bug | RoutingProbe.kt:47 | CONFIRMED | URL stripping stops at `/` and `?` but not `#`, so `https://example.com#anchor` becomes `example.com#anchor` and fails `isValidDomain` with "域名非法". |
+| 74 | bug | RoutingProbe.kt:20 | CONFIRMED | placeholder `0.0.0.0` can be matched by accepted low-prefix CIDRs such as `0.1.2.3/1` (parser rejects only prefix 0 and literal 0.0.0.0), producing a false hit for domain/app queries. |
+| 76 | performance | RoutingTableStore.kt:88 | CONFIRMED | `refreshMutex` is held across DataStore `.first()` calls and Room `getEnabled()` I/O, while teardown `reset()` (line 104) waits on the same mutex. |
+| 77 | documentation | RoutingTableStore.kt:80 | CONFIRMED | KDoc says "两次写 (`current` / StateFlow) 必须成对完成" but this class exposes no StateFlow — only `@Volatile current` at line 84. |
+| 78 | maintainability | RoutingTableStore.kt:25 | CONFIRMED | `knownExitNames` is a computed getter building a fresh `HashSet` per access and duplicates `build()`'s `mapTo(HashSet())` at line 50. |
+| 80 | performance | RoutingSuggestions.kt:59 | CONFIRMED | all candidates (up to MAX_DOMAINS=20000) are mapped into `RoutingSuggestion` objects and fully sorted before `take(limit=5)`. |
+| 81 | maintainability | TunnelConfig.kt:21 | CONFIRMED | default `"ECDSA_P256"` hand-copies the enum name (DomainModels.kt:28); renaming the enum silently produces an invalid config until `valueOf` downstream fails. |
+| 83 | maintainability | RoutingTable.kt:70 | CONFIRMED | `withKnownExits` has only RoutingTableTest.kt:156 as caller; RoutingTableStore.refresh (line 93-95) always rebuilds via `fromText`, leaving a second untested rebuild path. |
+| 84 | performance | RoutingTable.kt:62 | CONFIRMED | `d` is already lowercased/trimmed, then `domainSuffixMatch` lowercases it again (ExitRule.kt:88) for every rule in `domainExitFor`/`select`. |
+| 85 | performance | RoutingTable.kt:27 | CONFIRMED | `hasAppRule` is a getter that rescans all rules on each access; TcpStateMachine.kt:1121 reads it once per new TCP connection. |
+| 86 | maintainability | SimpleRoutingPolicy.kt:92 | CONFIRMED | `TOO_MANY_RULES` is in FATAL_ISSUES, so `parse` always returns `INVALID_RULE` first; `SimplePolicyUnsupported.TOO_MANY_RULES` can never be produced. |
+| 87 | maintainability | SimpleRoutingPolicy.kt:40 | CONFIRMED | `upsertApp`/`upsertDomain` replace only `indexOfFirst` while `removeApp`/`removeDomain` use `filterNot` on all matches, so a policy constructed with duplicates retains them after upsert. |
+| 88 | maintainability | RoutingRuleText.kt:40 | CONFIRMED | `joinToString("\n")` on an empty list already returns `""`, so `removed.isEmpty() -> ""` is a no-op branch. |
+| 89 | bug | RoutingRuleText.kt:63 | CONFIRMED | neither upsert checks `ExitRuleParser.MAX_RULES`; inserting the 513th rule makes parse return an empty rule list (ExitRuleParser.kt:91-93,125-127), silently disabling all routing. |
+| 90 | maintainability | TunnelPlugin.kt:8 | CONFIRMED | `SessionTraffic.connections` is `Long` while `activeConnections` is `Int` for the same connection-count concept, with no documented rationale, inviting narrowing casts. |
+| 91 | maintainability | TunnelManager.kt:238 | CONFIRMED | the `CancellationException` and `Exception` catch blocks have byte-identical bodies, and cancellation is already an `Exception`. |
+| 92 | maintainability | TunnelManager.kt:34 | CONFIRMED | `ActiveExit` is a `data class` whose mutable `@Volatile` fields participate in `equals`/`hashCode`/`copy`, although the map uses identity checks (`!==` at line 200, `remove(id, entry)` at 195/204). |
+| 95 | bug | AppCategoryRules.kt:56 | CONFIRMED | the `FLAG_SYSTEM` check returns SYSTEM before the built-in table is consulted, while `app_categories.txt:8,15,20,45` declares `BROWSER com.chrome.beta`, `com.android.browser`, `com.sec.android.app.sbrowser` and `DOWNLOAD com.android.providers.downloads` — those entries are unreachable on preinstalled ROMs. |
+| 98 | performance | AppIdentity.kt:30 | CONFIRMED | a cache miss performs synchronous `PackageManager.getNameForUid` binder IPC on the per-connection packet-loop path, and null results are deliberately never cached, so unresolved uids pay it on every connection. |
+| 99 | bug | AppUidProbe.kt:171 | CONFIRMED | `Socket(host, port)` uses the OS-default (effectively unbounded) connect timeout, and DomainStatsViewModel.kt:489 runs `probe()` under `Dispatchers.Default`, so a stalled loopback connect pins a shared CPU thread. |
+| 120 | bug | DataPlaneSnapshot.kt:61 | CONFIRMED | `$ipv6Diagnostics · $tunnelDiagnostics` is unconditional, so empty `tunnelStats` (VpnController.kt:1701 when no active plugin) leaves a trailing ` · ` in the sole diagnostic log. |
+| 125 | security | DomainStatsCsv.kt:99 | CONFIRMED | `escape` only RFC4180-quotes commas/quotes/newlines, so attacker-influenced `domain`/`app` values starting with `=`/`+`/`-`/`@` are exported as live spreadsheet formulas. |
+| 126 | security | DnsInterceptor.kt:1047 | CONFIRMED | `onDnsResponse` trusts the caller-supplied `queryId` and never checks `response.header.id`, so any UDP packet arriving on the unconnected socket can be cached and mapped as the pending answer. |
+| 148 | bug | ResourceArbiter.kt:90 | CONFIRMED | `diagnostics()` prints `limits.limits.maxConnections` instead of the enforced `min(forcedMaxConnections, maxConnections)`, misleading the "分类配额已满" rejection log at TcpStateMachine.kt:2633. |
+| 153 | bug | ResourceLimits.kt:97 | CONFIRMED | `apply()` (:93) and `applyQuotas()` (:98) both do unsynchronized volatile `state` read-modify-write; UI `ResourceProfileViewModel:172` and `VpnController.autoOptimize:1895` can interleave and lose tier/limits. |
+| 154 | bug | SessionTeardown.kt:29 | CONFIRMED | `disconnect` (:930) and `forceReset` (:1100) both call `runSessionTeardown` with no guard, and `SshVpnService.forceDisconnect:1037-1045` explicitly tears down WITHOUT the mutex when it is busy — chains can interleave. |
+| 159 | security | Socks5ProxyServer.kt:1453 | CONFIRMED | Handshake/AuthMethods timeout uses `elapsed = now - lastActivity` (:1450) refreshed on every read (:585) with no absolute `openedAt` cap — a local app dripping 1B/<3s holds a `MAX_CONNECTIONS` slot indefinitely. |
+| 162 | bug | StatsListOps.kt:53 | CONFIRMED | A second identical `REMOVE` finds no `//d^` and appends `@@//d^` (:57), contradicting `StatsListApplier:34` "同一批应用两次结果相同" and the class KDoc idempotency claim. |
+| 163 | bug | StageHealthEvaluator.kt:71 | CONFIRMED | `null` verdict is a no-op leaving `consecutiveFailures`; two isolated failures separated by idle windows reach the threshold, contradicting KDoc "连续 failThreshold 个失败窗口才降级". |
+| 164 | bug | StageHealthEvaluator.kt:98 | CONFIRMED | FAIL needs `delivered == errors`, but `DnsInterceptor:1368` increments errors before enqueue while `onDnsDelivered` fires only on successful TUN write (`VpnController:1508`) — a failed error response yields errors>delivered and returns `null`, silently disabling DNS attribution. |
+| 172 | bug | TuningAdvisor.kt:69 | CONFIRMED | `peak = maxOf` over per-uid `AppUsageStore.peakConns` is compared against the global `maxConnections`; 4 apps×30 under cap 96 gives peak 30 ≤ 38.4 → false "建议调小" and possible BULK→DAY downgrade. |
+| 184 | bug | ExitRuleText.kt:85 | CONFIRMED | `prependAppRule` skips only an identical whole line; appending `app:com.foo -> jp` when `hk` exists creates a duplicate, and the parser keeps the first (`:116-117`) so the user's exit is silently ignored. |
+| 186 | bug | RoutingProbe.kt:85 | CONFIRMED | `parseBracketed` accepts any `parseIpLiteral` result, while `ExitRuleParser:200` requires `Inet6Address` — the test box reports a hit for `[1.2.3.4]` that the real parser rejects. |
+| 188 | bug | RoutingTableStore.kt:89 | CONFIRMED | `refresh()` has no error handling and the exit-reconcile collector (`VpnController:217-237`) has no try/catch, so a DataStore/Room exception kills it and stale exits are never reclaimed. |
+| 192 | bug | SimpleRoutingPolicy.kt:164 | CONFIRMED | `toText` puts all app lines before domain lines while `RoutingTable:39` is first-match-wins and `TcpStateMachine:1140-1146` sets both `pkg` and `domain` — a round trip flips example.com routing from jp to us. |
+| 198 | performance | TunnelManager.kt:93 | CONFIRMED | `publishExits()` is unsynchronized and assigns a freshly computed snapshot; `noteDegraded` (:297) and `startExit/stopExit` (:188/:264) can interleave so an older snapshot lands last, leaving stale chip state. |
+
+### 第一批 medium/low — NEEDS_VERIFY
+
+| ID | OCR 类别 | 位置 | 结论 | 依据 |
+|---|---|---|---|---|
+| 2 | maintainability | AppCategoryRules.kt:28 | NEEDS_VERIFY | Parser uses `substringBefore('#').trim()` + `split(' ','\t')`, so BOM/full-width space/swapped columns are silently dropped; current `assets/app_categories.txt` has no BOM, so impact requires a future hand edit of that form. |
+| 4 | bug | AppUidProbe.kt:170 | NEEDS_VERIFY | `InetAddress.getLoopbackAddress()` family and `ServerSocket` bind success are device/runtime-dependent; need device evidence that `::1` binding fails on target ROMs to show a false `ERROR` verdict. |
+| 15 | maintainability | ConnectionBudget.kt:65 | NEEDS_VERIFY | `release()` clamps at 0 with no over-release counter; need evidence of a caller releasing twice (or after a failed `tryAcquire`) to show a live permit is actually stolen. |
+| 27 | bug | GfwListMatcher.kt:117 | NEEDS_VERIFY | `extractHost` trims only `'^'`, so a rule like `example.com/` would be stored literally; need to check whether `assets/adblock.txt` gains `/`-terminated rules (current file has none). |
+| 30 | bug | IpPacketParser.kt:437 | NEEDS_VERIFY | The test-only constructor copies addresses into a private buffer but sets `frame = frameId`; need a test that builds via it, calls `newFrame()`, then asserts `staleAddressReads` to show metric pollution (current `IpPacketParserTest` does not). |
+| 34 | documentation | NetworkReconnectPolicy.kt:74 | NEEDS_VERIFY | `reset()` default `-1L` is the value `shouldTrigger` rejects (line 34), so it cannot suppress an echo; need to check whether `currentPhysicalNetworkId()` (SshVpnService:1261) returns -1 at registration while a later VALIDATED event reaches `onEvent` with `canReconnect=true`. |
+| 40 | bug | StageCounters.kt:66 | NEEDS_VERIFY | `reset()` is six non-atomic `set(0)` calls and `VpnController:570-571` resets the evaluator separately; need to check whether hot-path increments or a health snapshot can overlap that window. |
+| 45 | bug | Socks5ProxyServer.kt:378 | NEEDS_VERIFY | `clientPort` falls back to 0 when `remoteSocketAddress` is null and is used as the shared callback key; need device evidence of null remote addresses or reused ports across local addresses to show cross-connection callback theft. |
+| 54 | bug | TunWriter.kt:212 | NEEDS_VERIFY | `onWritten` sits inside the `try`; a throw would mark a successfully written packet failed and invoke `onWriteFailed`, but current wiring (VpnController.kt:1572-1576) is only atomic increments — check whether any injected callback can throw. |
+| 75 | maintainability | RoutingRuleEditor.kt:63 | NEEDS_VERIFY | `enabled` is read before `write()`→`refresh()` re-reads multiExitEnabled (RoutingTableStore.kt:89); a toggle in that window yields a wrong "APPLIED/APPLIED_DISABLED" verdict — verify with a concurrent toggle test. |
+| 79 | bug | RoutingSuggestions.kt:58 | NEEDS_VERIFY | `distinctBy` case-sensitivity and arbitrary survivor matter only if snapshot rows can contain case variants of one domain; keys come from a map (`statsKey` = dnsjava lookup or `ip:port`) — check whether those keys can differ only by case. |
+| 93 | other | TunnelManager.kt:221 | NEEDS_VERIFY | `entry.failTotal++` is unsynchronized while `noteHandshakeFailure`/`noteConnection` are `@Synchronized` (271-286); verify that a concurrent failure on the same just-failed exit can actually race before calling it a lost update. |
+| 96 | bug | AppCategoryRules.kt:32 | NEEDS_VERIFY | `fromName("OTHER")` returns OTHER and line 33 drops the line, so an explicit `OTHER pkg` rule cannot be expressed; check whether any asset/imported rule file actually contains such a line — current `app_categories.txt` has none. |
+| 100 | bug | AppCategoryClassifier.kt:57 | NEEDS_VERIFY | only `packages.first()` is queried for FLAG_SYSTEM/category while `AppCategoryRules.classify` scans all packages; harm needs a shared UID with mixed flags/categories, not provable from code. |
+| 101 | other | AppCategoryClassifier.kt:34 | NEEDS_VERIFY | `cache[uid]?.let` / `cache[uid] = category` is non-atomic; duplicate compute is benign and `invalidate()` has no callers, so the stale-backfill race needs a future caller. |
+| 102 | performance | AppUsageStore.kt:147 | NEEDS_VERIFY | `uids.forEach { dao.add(...) }` runs N Room writes while holding `writeLock`; actual UI blocking depends on how many uids are pending in a flush. |
+| 103 | bug | AppUsageStore.kt:160 | NEEDS_VERIFY | `pkg = null` is hardcoded, so `aggregate()`'s `firstNotNullOfOrNull` is always null, but the only downstream consumer (`UsageRecommendation.pkg`) is unused by the UI, which resolves labels via `uidLabels`. |
+| 107 | bug | BackpressureGate.kt:40 | NEEDS_VERIFY | No `close()` exists; a stuck `full=true` requires the early-return at Socks5ProxyServer.kt:1309-1311 (`targetTunnel`/`outputStream` null) to leave the gate unconsumed, which needs runtime confirmation. |
+| 108 | bug | AutoTuner.kt:228 | NEEDS_VERIFY | Step-4 can push `pct[adjust]` below its floor only for unvalidated `current`; `quotasFromUsage` line 84 rejects invalid results and tests lock the valid domain. |
+| 110 | bug | AutoTuner.kt:118 | NEEDS_VERIFY | Only create/revoke branches exist (no upward adjustment by design); whether a growing app is actually pinned depends on long-term usage data. |
+| 111 | bug | AutoTuner.kt:126 | NEEDS_VERIFY | The comment claims consecutive windows but the code checks only this window's `peakConns`; whether revocation churn occurs depends on usage patterns. |
+| 112 | bug | CidrRoute.kt:32 | NEEDS_VERIFY | `getByName` would do DNS for a hostname; production callers pre-validate literals (ExitRuleParser.kt:255), so harm depends on an unvalidated external caller. |
+| 113 | bug | CidrRoute.kt:13 | NEEDS_VERIFY | No `init` range check, but all production constructors validate prefix (CidrRoute.kt:35, ExitRuleParser.kt:265-269, VpnController.kt:1015); only a future caller could trigger AIOOBE/wrong bypass. |
+| 114 | bug | CategoryQuotaMath.kt:70 | NEEDS_VERIFY | The silent `break` yielding sum≠100 needs Σfloors>100 from unvalidated input; `CategoryQuotaMathTest` exhaustively locks sum==100 and callers validate quotas. |
+| 121 | bug | ConnectivityAppUidResolver.kt:136 | NEEDS_VERIFY | `handle.complete(result)` sits after `finally`; it is skipped only if a non-Exception `Throwable` escapes the try (e.g. LinkageError from reflection), which requires runtime confirmation. |
+| 127 | bug | DnsInterceptor.kt:1125 | NEEDS_VERIFY | Fast-path `domainToIp.get`+`reuseFakeIp` runs outside `fakeIpAllocLock` while `resetAllFakeIpsLocked` (line 603) swaps tables and counters; a cross-domain duplicate needs that rare exhaustion race. |
+| 128 | performance | DnsInterceptor.kt:197 | NEEDS_VERIFY | `ThreadPoolExecutor(2,2,...,LinkedBlockingQueue())` is real, but whether queued queries actually time out depends on burst rate and packet loss. |
+| 129 | bug | DnsInterceptor.kt:980 | NEEDS_VERIFY | `protectSocket?.invoke(socket)`'s Boolean is ignored here (warned on in `sendDnsOverProtectedSocket` at :901-909); harm requires `protect()` to return false with a valid upstream. |
+| 130 | performance | DomainStatsStore.kt:265 | NEEDS_VERIFY | The 30s gate suppresses trimming regardless of map size; unbounded growth depends on a sustained burst of unique domains. |
+| 131 | performance | DomainStatsStore.kt:302 | NEEDS_VERIFY | `sortedBy { synchronized(it) { ... } }` re-invokes the selector per comparison, but the actual pause depends on live map size (capped near 20000). |
+| 132 | bug | DomainStatsStore.kt:295 | NEEDS_VERIFY | `lastSeenAt` is read under the entry lock but `map.remove` happens after release, so a concurrent `recordClose` can accumulate into an entry that is then discarded. |
+| 134 | bug | GfwListMatcher.kt:126 | NEEDS_VERIFY | `if (r.contains(':')) return null` drops host:port rules too; impact depends on whether the downloaded rule list actually contains such rules. |
+| 135 | bug | LruStringMap.kt:76 | NEEDS_VERIFY | `remove(key, entry)` succeeds after `get()` refreshes `lastAccessNanos` on the same Entry, and the cleanup thread (DnsInterceptor.kt:330) can interleave; depends on that race. |
+| 138 | bug | Icmpv6Responder.kt:77 | NEEDS_VERIFY | A DAD NS from `::` does produce an NA destined to `::`, but whether that harms neighbor discovery depends on kernel ND behavior (dropping the NA actually lets DAD succeed). |
+| 139 | bug | Icmpv6Responder.kt:125 | NEEDS_VERIFY | `0xC0` is R=1,S=1,O=0 while the comment claims R=0,S=1,O=1; any stale-cache impact of O=0 depends on client state and is locked by the test's raw byte assertion. |
+| 140 | bug | Icmpv6Responder.kt:92 | NEEDS_VERIFY | RA uses ULA `fd00::1` and is unthrottled, but routes are configured explicitly by `addAddress`/`addRoute`, so whether Android ignores the RA is runtime-dependent. |
+| 141 | bug | NetworkReconnectPolicy.kt:61 | NEEDS_VERIFY | Once a dedupe key is consumed it is never released on reconnect failure (`networkReconnect.reset` only at registration), but other recovery paths (pool-fail autoReconnect) may still rescue Failed. |
+| 144 | bug | PoolFailReconnectDecision.kt:41 | NEEDS_VERIFY | The `lastReconnectAtMs == 0` sentinel is not special-cased; misclassification requires the device clock to be <10s after epoch. |
+| 147 | bug | ResourceArbiter.kt:36 | NEEDS_VERIFY | `limits.limits`/`limits.quotas` are re-read from a `@Volatile state` inside one critical section; a mixed snapshot requires a concurrent `apply()`/`applyQuotas()`. |
+| 150 | documentation | RemoteDomainResolver.kt:19 | NEEDS_VERIFY | `Ok(emptyList())` is not forbidden and `DomainIpResolver.tryRemote:89-92` explicitly handles it, so ambiguity is real but documentation-only — no runtime defect provable. |
+| 151 | documentation | RemoteDomainResolver.kt:58 | NEEDS_VERIFY | `JschSshClient:1240` runs probes in `pooled.scope.async`, so `CancellationException` can escape and is caught at `DomainIpResolver:80`; doc mismatch only, no runtime bug. |
+| 152 | security | RemoteDomainResolver.kt:61 | NEEDS_VERIFY | `JschSshClient:1204` guards input with `RemoteLookup.isValidHost`; missing interface precondition is a doc concern, no reachable flaw today. |
+| 155 | bug | SessionTeardown.kt:51 | NEEDS_VERIFY | Code catches only `Exception` and calls `onStepError` unguarded, but KDoc scopes the contract to `Exception` and no step/reporter actually throwing an `Error` is shown. |
+| 158 | bug | Socks5ProxyServer.kt:194 | NEEDS_VERIFY | Only `IOException` is caught and `stop():232` does overwrite `Error` with `Stopped`, but `open()/Selector.open()/bind()` here throw `IOException` in practice and `serverState` has no external consumer. |
+| 160 | bug | Socks5ProxyServer.kt:578 | NEEDS_VERIFY | `read == -1` calls `close()` (drops `pendingWrites`) instead of `closeWhenReturnFlushed()`, but the production SOCKS client only fully closes (`TcpStateMachine sock.close`, no `shutdownOutput`), so a half-close data-loss scenario is not demonstrated. |
+| 177 | documentation | VpnNetwork.kt:13 | NEEDS_VERIFY | `SshVpnService:761` adds `TUN_GATEWAY` via `addAddress` while `:762`/`:806` use `TUN_IP` for DNS/route, so KDoc is inverted — documentation-only, no runtime defect. |
+| 181 | documentation | ExitReconcile.kt:4 | NEEDS_VERIFY | Caller `VpnController:219-222` explicitly passes all exits including disabled, so KDoc "启用出口" is wrong — documentation-only maintenance hazard. |
+| 187 | bug | RoutingRuleEditor.kt:57 | NEEDS_VERIFY | `undo` writes `previousText` unconditionally as designed (AGENTS "撤销 = 原样回写应用前快照"); whether a stale Snackbar token can overwrite a later rules-page save depends on UI token lifecycle not shown. |
+| 189 | bug | RoutingTableStore.kt:89 | NEEDS_VERIFY | Three separate DataStore `.first()` reads can straddle a write, but impact requires a write landing exactly between reads — interleaving not provable from code alone. |
+| 194 | bug | RoutingRuleText.kt:33 | NEEDS_VERIFY | `lineSequence()/joinToString` normalizes CRLF to LF and `split("\n")` treats CR-only as one line, but impact depends on users importing non-LF files, for which no evidence exists. |
+
+### 第一批 medium/low — FALSE_POSITIVE
+
+| ID | OCR 类别 | 位置 | 结论 | 依据 |
+|---|---|---|---|---|
+| 7 | bug | AppUsageStore.kt:88 | FALSE_POSITIVE | Sole caller `TcpStateMachine.kt:2640` passes `arbiter.activeOfUid(uid)`, an active-connection count ≥1, so non-positive `current` cannot reach `merge`. |
+| 9 | maintainability | AppUidResolver.kt:58 | FALSE_POSITIVE | Platform impl `ConnectivityAppUidResolver` does override `enqueue` (line 82), and `NONE` overrides `request` (line 83); the default `enqueue → NO_UID` only serves test doubles. |
+| 13 | maintainability | CidrRoute.kt:99 | FALSE_POSITIVE | Duplication is real but the `CidrRouteTest` equivalence matrix (KDoc line 71) guards it and the sign-extended mask arithmetic is correct; no behavioral impact. |
+| 16 | bug | DataPlaneSnapshot.kt:109 | FALSE_POSITIVE | Counters are process-monotonic cumulative totals (AGENTS.md) and a `windowSec > 0` baseline guard exists, so negative deltas cannot occur in current code. |
+| 20 | maintainability | DnsTransportPolicy.kt:10 | FALSE_POSITIVE | Modes are 0..3 and `DNS_MODE_COUNT = 4` is currently correct; a fifth mode is a hypothetical future edit, not a present defect. |
+| 22 | bug | DomainStatsCsv.kt:56 | FALSE_POSITIVE | Format is explicitly UTF-8 by contract and `DomainStatsCsvTest` locks the exact header bytes; a BOM would break the frozen export contract, so consumer import is outside this code. |
+| 26 | bug | HealthTracker.kt:12 | FALSE_POSITIVE | Only production caller `SshVpnService.kt:193` and `HealthTrackerTest` construct it, always with the default threshold 2; no caller passes 0/negative. |
+| 28 | maintainability | GfwListMatcher.kt:79 | FALSE_POSITIVE | Builder collections are freshly created at lines 60-63 and never mutated after `parse`; concurrent reads are safe and `AdBlocker.matcher` is `@Volatile` for publication. |
+| 32 | maintainability | Icmpv6Responder.kt:28 | FALSE_POSITIVE | AGENTS.md explicitly specifies "对 fd00::/8 段内任意 NS 回 NA"; ignoring `ignoredDstIp` matches that design, and outgoing NA hop limit 255 is set at line 117. |
+| 33 | maintainability | NetworkReconnectPolicy.kt:48 | FALSE_POSITIVE | `registerNetworkCallback(request, callback)` (SshVpnService:1247) delivers callbacks on one looper and `handleNetworkEvent` calls `onEvent` synchronously (line 1334), so no cross-thread race exists. |
+| 39 | maintainability | ResourceLimits.kt:93 | FALSE_POSITIVE | All callers pass freshly built maps (`VpnController:1805`, `AppUsageStore:190-199`, `ResourceProfileViewModel`), none retains/mutates them afterwards, so by-reference storage is safe today. |
+| 44 | bug | Socks5ProxyServer.kt:1475 | FALSE_POSITIVE | `handleAccept` calls `startTimeoutChecker()` at line 399 before the connection is started, so the job field is published before `onTargetConnected` (line 1011) runs on the SSH dispatcher; no overlapping check-then-act. |
+| 63 | bug | ExitHealthEvaluator.kt:44 | FALSE_POSITIVE | zero sentinel is ambiguous only if `now==0L`, but the sole production caller passes `System.currentTimeMillis()` (VpnController.kt:2345) and tests use 1000L, so the stuck-Degraded scenario is unreachable. |
+| 64 | maintainability | ExitHealthEvaluator.kt:43 | FALSE_POSITIVE | non-probeable states cannot reach `decide`: VpnController.kt:2349 filters candidates with `ExitHealthEvaluator.shouldProbe` first, and the reviewer admits unreachability today. |
+| 82 | bug | TunnelConfig.kt:48 | FALSE_POSITIVE | every production caller passes the same source value (`VpnController.kt:615` `password`, `SshVpnService.kt:533/1464` `cfg.password`/`merged.password`), so an empty string cannot override a different stored password via `?:`. |
+| 94 | maintainability | AdBlocker.kt:3 | FALSE_POSITIVE | although KDoc claims no Android dependency, `app/build.gradle.kts:25-29` sets `isReturnDefaultValues = true` and AdBlockerTest.kt:19 calls `setEnabled` without failure, so the claimed JVM test crash does not occur (doc drift only). |
+| 97 | bug | AppIdentity.kt:31 | FALSE_POSITIVE | the only production construction (AppModule.kt:48) is `fromPackageManager`, whose lambda wraps `getNameForUid` in `runCatching`; no throwing lookup reaches `packageOf` on the packet path. |
+| 104 | bug | AppUidResolver.kt:41 | FALSE_POSITIVE | D-19 intentionally requires 4/16-byte addresses and throws early; production passes `conn.srcIpBytes`/`dstIpBytes` copied from parsed packets (TcpStateMachine.kt:2443), so the data plane cannot hit this. |
+| 105 | performance | AppUidResolver.kt:136 | FALSE_POSITIVE | `completed()`/`NONE` are test doubles; DI injects `ConnectivityAppUidResolver` (AppModule.kt:60) whose `PendingUidRequest` path does not allocate per connection. |
+| 106 | bug | AppUidResolver.kt:140 | FALSE_POSITIVE | Every synchronous completion path yields `NO_UID`, so `classify(-1)` returns `OTHER` at AppCategoryRules.kt:55 before any binder IPC; the stated packetLoop hazard cannot occur. |
+| 109 | bug | AutoTuner.kt:188 | FALSE_POSITIVE | `maxByOrNull` re-evaluates `exact - pct` each iteration, so after a category is incremented its score drops and remainders spread; the equal-weight case is covered by AutoTunerTest.kt:201. |
+| 115 | bug | ChecksumCalculator.kt:96 | FALSE_POSITIVE | Both callers pass even lengths (Icmpv6Responder.kt:106 `24+8`, :150 `16+8`), so `while (pos < limit())` cannot underflow; checksum validity is asserted in the test. |
+| 116 | bug | ChecksumCalculator.kt:89 | FALSE_POSITIVE | The only call sites (Icmpv6Responder.kt:139,182) pass 16-byte IPv6 addresses, making the 4-byte-address scenario unreachable. |
+| 117 | bug | ChecksumCalculator.kt:64 | FALSE_POSITIVE | Production callers supply same-family 4/16-byte addresses and valid bounds; `PacketChecksumPropertyTest` locks correctness for 400 random cases. |
+| 118 | bug | ChecksumCalculator.kt:0 | FALSE_POSITIVE | Sole caller `PacketWriter.writeIpv4HeaderChecksum` uses BIG_ENDIAN and even 20B header and restores position on the happy path; no runtime failure path exists. |
+| 119 | bug | ConnectionBudgetHolder.kt:24 | FALSE_POSITIVE | `maxConnections` comes from profile constants 48/96/144 or `coerceIn(32, MAX_THREADS)`, so `ConnectionBudget`'s `require(limit>0)` cannot be violated. |
+| 122 | bug | ConnectivityProber.kt:51 | FALSE_POSITIVE | `runHealthProbe` constructs a fresh `ConnectivityProber` per call (SshVpnService.kt:251-260), so `phase` is never shared across concurrent probes. |
+| 123 | bug | ConnectivityProber.kt:119 | FALSE_POSITIVE | The prober connects only to the local `Socks5ProxyServer`, whose `buildSuccessReply` (line 1136) always returns a 10-byte ATYP=IPv4 reply, so the fixed read is correct. |
+| 124 | bug | DnsTransportPolicy.kt:37 | FALSE_POSITIVE | The `else -> REMOTE` fallback is explicitly locked by `DnsTransportPolicyTest.kt:33-36` and no fifth mode constant exists. |
+| 133 | bug | HealthTracker.kt:14 | FALSE_POSITIVE | All writers (`onSuccess`/`onFailure`) run immediately before `@Synchronized reportMergedHealth` on the same coroutine, whose service monitor unlock/lock gives readers a happens-before edge. |
+| 136 | bug | IpPacketParser.kt:260 | FALSE_POSITIVE | Production clamps `buffer.limit(packetStart + totalLen)` and rejects oversized totals (VpnController.kt:1328-1337), so `maxPos` never exceeds the limit. |
+| 137 | bug | IpPacketParser.kt:442 | FALSE_POSITIVE | Returning a stale "valid-looking" address while incrementing `staleReads` is the documented design, explicitly locked by `IpPacketParserTest.kt:298`. |
+| 142 | performance | PacketProcessor.kt:44 | FALSE_POSITIVE | `packetLoop` inherits `Dispatchers.IO` (VpnController.kt:127,775), not `Dispatchers.Default`; the `@Singleton` 100ms loop's lifetime is intentional. |
+| 143 | maintainability | PacketStats.kt:15 | FALSE_POSITIVE | No production code writes `stats.errors.value` outside `syncToFlows()` (only `PacketProcessor.kt:68` exposes it), so the mutable exposure has no observable effect. |
+| 145 | bug | PacketWriter.kt:104 | FALSE_POSITIVE | Checksums are written last and all production buffers are `ByteBuffer.allocate`, so position movement and `arrayOffset()` cannot corrupt subsequent writes. |
+| 146 | bug | PacketWriter.kt:43 | FALSE_POSITIVE | All callers derive src/dst from the same packet/connection, so the mismatched-family and `toShort()` truncation scenarios are unreachable. |
+| 149 | bug | RemoteDomainResolver.kt:12 | FALSE_POSITIVE | `JschSshClient.kt:1315` already builds the list with `out.toList()` (defensive copy); 8 is a per-A/AAAA-reply cap and no consumer assumes `ips.size <= 8`. |
+| 156 | bug | StageCounters.kt:51 | FALSE_POSITIVE | Six atomic `get()` calls are non-atomic, but counters reset only once at connect (`VpnController:570`) with health monitor stopped; `dnsQueries` is never reset so delta bases stay consistent — no mixed/negative window shown. |
+| 157 | maintainability | SshIoDispatcher.kt:33 | FALSE_POSITIVE | `@Singleton` process-level pool uses daemon threads + `allowCoreThreadTimeOut`, so threads are reclaimed; no shutdown hook needed and no thread leak. |
+| 161 | security | StatsRuleText.kt:15 | FALSE_POSITIVE | Sole caller `StatsListOps:28-29` skips empty domains and domains come from dnsjava-escaped DNS names (no literal newlines), so `//^` and rule injection are unreachable. |
+| 165 | maintainability | StatsSuggestionStore.kt:79 | FALSE_POSITIVE | `@Synchronized` makes both `_state.value` reads see the same list, and `List.minus` matches current `Suggestion` equality — only a speculative future field change. |
+| 166 | bug | TunSink.kt:16 | FALSE_POSITIVE | No caller passes pooled/reused buffers (each packet is freshly built); ownership contract is a doc suggestion with no current defect. |
+| 167 | bug | TunSink.kt:32 | FALSE_POSITIVE | Production `TunWriter:116-126` overrides with a single all-or-nothing `Pending`; the partial-success default is used only by `tunSinkOf` test doubles, not production callers. |
+| 168 | bug | TunWriter.kt:235 | FALSE_POSITIVE | `failRemaining` runs only after `join` timeout/interruption; normal close drains the queue first (`:187-189`), so control packets are not spuriously counted as failures. |
+| 169 | performance | TunWriter.kt:100 | FALSE_POSITIVE | `Log.w` goes only to logcat; exported logs come from `VpnController.addLog` via the throttled `onControlDropped` callback, so no exported-log flooding. |
+| 170 | bug | TunWriter.kt:75 | FALSE_POSITIVE | No production path calls `attach()` after `close()`; lifecycle-misuse hardening only. |
+| 171 | maintainability | TuningAdvisor.kt:174 | FALSE_POSITIVE | `currentCaps[uid]!!` is guarded by the preceding `(currentCaps[uid] ?: 0) > 0` check, so no NPE or behavior error — pure style. |
+| 173 | bug | TunnelChannel.kt:14 | FALSE_POSITIVE | `JschTunnelChannel:25-26` always returns non-null cached streams, so `Socks5ProxyServer:1029` `?: return` is unreachable in production. |
+| 174 | bug | TunnelChannel.kt:41 | FALSE_POSITIVE | `JschTunnelChannel.disconnect()` is reached via the idempotent `@Synchronized close()`; no double/concurrent invocation is demonstrated — typing/doc suggestion only. |
+| 175 | maintainability | TunnelChannel.kt:48 | FALSE_POSITIVE | Caller runs it inside `scope.launch` on `Dispatchers.IO` (`Socks5ProxyServer:922-924`) and `JschSshClient:1612` has an internal multi-candidate budget; no main-thread or unbounded call shown. |
+| 176 | bug | VpnNetwork.kt:51 | FALSE_POSITIVE | `DnsInterceptor` allocates only `fd00::N` (fd00::/8 per `DnsInterceptorTest:568`), so `fd01:`/uppercase cases are never produced here; latent inconsistency, no reachable impact. |
+| 178 | bug | UdpRelay.kt:79 | FALSE_POSITIVE | `buffer.limit(payloadStart + payloadLength)` caps the DNS slice so no over-read is possible, and dnsjava ignores trailing bytes; malformed-packet misparse not shown. |
+| 179 | maintainability | ProxyExit.kt:10 | FALSE_POSITIVE | `ProxyExitRepository:56/83` normalizes names via `ExitId.normalize` before persisting, so `toDomain:131` receives lowercase names — no mapper builds a non-normalized one. |
+| 180 | maintainability | ExitId.kt:35 | FALSE_POSITIVE | Callers' duplicated canonicalization is correct today; refactor suggestion with no current defect. |
+| 182 | maintainability | DomainExitPromotion.kt:33 | FALSE_POSITIVE | The session gate exists to block mid-session ENABLE (`ExitPromotionSessionGateTest:21`); mid-session disable taking effect via `snapshot.enabled=false` is consistent with that intent, no invariant violated. |
+| 183 | bug | ExitRuleParser.kt:262 | FALSE_POSITIVE | Rejecting any-local CIDR bases is intentional (`RoutingProbe:20` uses 0.0.0.0 as a placeholder; AGENTS hotfix rejects 0.0.0.0/:: as a target), and `0.0.0.0/8` is not a useful route. |
+| 185 | bug | ExitRuleText.kt:20 | FALSE_POSITIVE | Caller `MultiExitViewModel:220` validates `name` via `proxyExitRepository.rename`, which calls `ExitId.normalize` (`ProxyExitRepository:83`); an empty `to` never reaches the rewrite. |
+| 190 | bug | RoutingSuggestions.kt:71 | FALSE_POSITIVE | The apply path `DomainStatsViewModel:283` validates via `normalizeDomain` and shows failure for invalid names, matching AGENTS ("无效 → 失败提示, 不能弹已保存"); UX filter suggestion only. |
+| 191 | bug | RoutingTable.kt:17 | FALSE_POSITIVE | Production never mutates `parsed.rules/issues` or the fresh `HashSet` from `RoutingTableStore:50`; defensive copy is hardening, no current violation. |
+| 193 | bug | SimpleRoutingPolicy.kt:169 | FALSE_POSITIVE | Production policies come from `parse` (validated) or `upsert*` (validated via `normalizeDomain`/`isValidPackage`); arbitrary raw construction is not used. |
+| 195 | bug | TunnelPlugin.kt:19 | FALSE_POSITIVE | The adjacent KDoc at `:17` explicitly documents the blank default for plugins that don't distinguish exits — no contract mismatch. |
+| 196 | security | TunnelPlugin.kt:61 | FALSE_POSITIVE | `socksAuth` is consumed only as `auth.first/second` bytes (`ConnectivityProber:97-98`, `TcpStateMachine:1344`), never logged — no credential exposure. |
+| 197 | bug | TunnelPlugin.kt:69 | FALSE_POSITIVE | Production `Socks5TunnelPlugin` overrides both callbacks (per AGENTS), and default no-ops serve only test doubles — no direct-relay dead-wait shown. |
+| 199 | other | TunnelManager.kt:187 | FALSE_POSITIVE | `startExit` callers are inside the connect flow serialized by `connectMutex` (`VpnController:619/840`; AGENTS "会话变更全部串行于 connectMutex") — no concurrent same-id start shown. |
+
+### 第二批 medium/low — CONFIRMED（含非功能性问题，全部保留）
+
+| ID | OCR 类别 | 位置 | 结论 | 依据 |
+|---|---|---|---|---|
+| 0 | bug | AesGcmCipher.kt:19 | CONFIRMED | `encrypt` returns a prefix-matching plaintext verbatim, then `decrypt` base64-decodes the remainder (line 31) and returns null on failure, so such a password is silently destroyed. |
+| 1 | bug | SshInjectorApplication.kt:35 | CONFIRMED | `migrateLegacyPlaintextPasswords()` returns `legacy.size` (candidate count, ServerRepository:138) and ignores CAS update results, so the log at line 37 can claim rows were migrated while they remain plaintext. |
+| 20 | bug | SshKeyManager.kt:700 | CONFIRMED | The comment is `android-generated@System.currentTimeMillis()` (line 841) while provisioning matches whole lines with `grep -qFf` (ssh_setup_script.sh:140), so regeneration/cache invalidation appends duplicate authorized_keys lines instead of recognizing the key. |
+| 21 | performance | SshKeyManager.kt:519 | CONFIRMED | The file-backed algorithm path returns `firstLine` without populating `algorithmCache`, so every call re-reads and AES-GCM-decrypts the meta file (contrast cache writes at 491/502). |
+| 22 | bug | SshKeyManager.kt:385 | CONFIRMED | `require(payload.size <= MAX_IMPORTED_KEY_SIZE)` runs after `cipher.doFinal()` (384), so it cannot bound decryption allocation, and `runCatching{}.getOrNull()` silently rejects large legitimate PEMs as "无法访问私钥". |
+| 27 | bug | StrictModeReporter.kt:81 | CONFIRMED | `drain()` swaps the three counters and `firstFrame` in separate atomics (81-85), so a concurrent violation can split its count and frame across lines, and the frame carries no Kind. |
+| 30 | bug | AppMetrics.kt:66 | CONFIRMED | `containsKey` + `size` + `merge` is a non-atomic check-then-act on ConcurrentHashMap, so concurrent new keys can exceed MAX_KEYS=64 (a soft diagnostic bound). |
+| 33 | bug | DomainIpResolver.kt:60 | CONFIRMED | `resolveLocally` trims the host (DnsInterceptor:951) but remote `RemoteLookup.isValidHost` rejects trailing dots (RemoteLookup:65-68), so `"example.com."` yields LOCAL_FALLBACK with a bogus "域名不合法" cause. |
+| 34 | performance | StatsListApplier.kt:49 | CONFIRMED | `restore` hardcodes `touchedAdBlock = true`, so undoing a DOMAIN_LIST-only batch needlessly re-parses and recompiles the ad matcher via `reloadAdBlockRules()` (line 71). |
+| 41 | bug | SshVpnService.kt:275 | CONFIRMED | Plain `var exitIpFetchAttempts` is read/incremented from two `Dispatchers.IO` coroutines (`healthJob` and `eventProbeJob`, lines 214-237), so concurrent probes can both pass the cap and double-fetch; `lastReportedStep` reset at 211 is outside `@Synchronized reportMergedHealth`. |
+| 48 | bug | AndroidKeyStoreIdentity.kt:178 | CONFIRMED | Only one leading zero is stripped, so an X/Y with two leaves `trimmed.size == targetSize + 1`, making `offset = -1` and `System.arraycopy` throw (185-187), surfacing as an opaque sign/auth failure. |
+| 64 | bug | JschSshClient.kt:246 | CONFIRMED | findHostLine reads known_hosts via readText() without the 'lock' used by saveHostKey/removeHostKey truncate-and-rewrite (184,204), while 3 sessions connect in parallel (792) and each can TOFU-save, so readers can observe a half-written file or IOException escaping KEX. |
+| 66 | bug | JschSshClient.kt:1321 | CONFIRMED | catch(Exception) catches CancellationException thrown by delay inside readFramed when awaitOrCancel cancels the probe (1166-1168), logging a bogus WARNING and returning a value while cancelled instead of rethrowing as reconnectSessionUnlocked:1485 does. |
+| 68 | bug | ConnectFailureState.kt:16 | CONFIRMED | Early-failure callers (VpnController:2318-2320) bypass connect()'s state reset that clears exitIp/error (582-591), so this copy leaves stale exitIp/error visible in the terminal Failed frame. |
+| 72 | bug | SshKeyManager.kt:173 | CONFIRMED | importPrivateKey checks only the private-key file while importPublicKey:206-209 checks file, .pub and Keystore, and generateKeyPair:63 checks only Keystore, so the same alias silently shadows a generated/public-only key resolved first by getKeyKind:235-239. |
+| 84 | bug | AppMetrics.kt:88 | CONFIRMED | summaryOnce sets summaryEmitted=true even when summary() returns "", so an early empty call (e.g. VpnController:908/2320) permanently suppresses the session's later genuine summary, unlike the callers' isNotEmpty guard. |
+| 86 | bug | ProxyExitRepository.kt:59 | CONFIRMED | runCatching catches Throwable including CancellationException from suspending Room insert (Daos.kt:135), converting cancellation into Result.failure instead of propagating (same at rename:86). |
+| 91 | performance | ServerRepository.kt:195 | CONFIRMED | Each chunked insertAll/deleteAll is its own Room transaction (contradicting the single-emission comment), and SshVpnService:729-744 uses collectLatest on distinct whitelist sets, so >500 apps cause repeated TUN rebuilds. |
+| 94 | bug | SshVpnService.kt:583 | CONFIRMED | pendingSwitch is assigned after an isReconnecting check while the only drain in autoReconnect's finally (1483-1488) sets reconnecting=false first and is not under reconnectLock, so an interleaving finish drops the queued switch. |
+| 98 | bug | VpnController.kt:1061 | CONFIRMED | updateDnsMode resets excludedRoutes to baseExcludedRoutes, dropping the SYSTEM-mode DNS host routes added at 723-739, so isSystemDnsQuery:1417-1419 still true but bypassVpn at 1350 is false and SYSTEM DNS breaks until reconnect. |
+
+### 第二批 medium/low — NEEDS_VERIFY
+
+| ID | OCR 类别 | 位置 | 结论 | 依据 |
+|---|---|---|---|---|
+| 2 | maintainability | SshInjectorApplication.kt:25 | NEEDS_VERIFY | `"app_prefs"`/`"language"` are indeed duplicated in SettingsDataStore:496-498 and MainActivity:48-49, but a key rename is a hypothetical future edit with no current runtime failure. |
+| 3 | maintainability | ChannelCandidateOrdering.kt:28 | NEEDS_VERIFY | `comparator()` is public but only called by `filterAndOrder` (line 26); misuse by a future caller is hypothetical, not current behavior. |
+| 4 | bug | AndroidKeyStoreIdentity.kt:339 | NEEDS_VERIFY | `trimmed[0]` does throw on an empty DER INTEGER and parsers at 273-292 lack bounds checks, but ECDSA r/s are never empty in practice, so this needs malformed provider output. |
+| 5 | bug | AndroidKeyStoreIdentity.kt:156 | NEEDS_VERIFY | `publicKey.encoded` is nullable (platform type) and `takeLast(32)` assumes a 44-byte SPKI; Android Keystore normally returns that layout, so wrong-key extraction needs provider deviation. |
+| 6 | maintainability | ChannelOpenPlanner.kt:87 | NEEDS_VERIFY | `classifyFailure` matches the literal lowercase `"session is down"`, so an unnecessary pool rebuild requires an unrelated error message containing that exact phrase. |
+| 7 | style | ChannelOpenPlanner.kt:75 | NEEDS_VERIFY | The local `fastReject` plus explicit `return` at 75-76 is style-only and produces identical behavior. |
+| 8 | documentation | RemoteCommandExecutor.kt:20 | NEEDS_VERIFY | The KDoc is indeed silent on timeout/cancellation guarantees and 60000 is unhoisted, but this is a documentation nit with no runtime effect. |
+| 9 | maintainability | RemoteCommandExecutor.kt:16 | NEEDS_VERIFY | The interface is SAM but not `fun interface`; that only affects test-double ergonomics, not behavior. |
+| 10 | documentation | RemoteLookup.kt:38 | NEEDS_VERIFY | KDoc claims two slots while `MAX_IPS = 8` and `parseAnswers` takes 8 (line 147); doc-only mismatch. |
+| 11 | style | RemoteLookup.kt:149 | NEEDS_VERIFY | The named unused catch parameter `e` is harmless Kotlin with no runtime effect and no concrete static-analysis failure shown. |
+| 12 | maintainability | RoundTripProbe.kt:21 | NEEDS_VERIFY | `slowFailMs = 0` would classify every failure as a black hole, but production passes the constant 2500L (JschSshClient:612,1141) and RoundTripProbeTest pins the threshold. |
+| 14 | maintainability | AppModule.kt:50 | NEEDS_VERIFY | Aliases hold today because `JschSshClient` is `@Singleton` (JschSshClient.kt:560) and SshChannelFactory is injected concretely (SshVpnService:77); losing the annotation is hypothetical. |
+| 16 | maintainability | JschSshClient.kt:180 | NEEDS_VERIFY | The key is base64-encoded twice (line 181) and decoded twice (line 239), a documented historic format; the OpenSSH-compat KDoc is misleading but in-app fingerprint checks still work. |
+| 17 | bug | ConnectFailureState.kt:12 | NEEDS_VERIFY | The `Failed` overwrite only matters if a concurrent disconnect sets Disconnected/Disconnecting; in the early-failure path `isRunning=false` makes `disconnectInternal` skip that state change (VpnController:910). |
+| 18 | maintainability | DomainModels.kt:23 | NEEDS_VERIFY | The constructor does retain the caller's `List` without copying, but production callers pass freshly parsed/UI lists, so mutability-based hash change needs a hypothetical caller. |
+| 23 | maintainability | SshKeyManager.kt:792 | NEEDS_VERIFY | `ignoredFullAlias` is indeed never read; there is no runtime impact. |
+| 24 | documentation | ResourceProfile.kt:12 | NEEDS_VERIFY | KDoc says LITE targets 250MB while `LITE_LIMITS.targetPssMb = 300` (line 193); doc-only and AGENTS/ResourceProfileTest lock 300. |
+| 25 | maintainability | ResourceProfile.kt:252 | NEEDS_VERIFY | `BULK_QUOTAS` is a literal copy of `DAY_QUOTAS` (242-250); drift risk only, current values are correct. |
+| 26 | documentation | ServerProvisioning.kt:9 | NEEDS_VERIFY | The doc calls the same-APK SHA-256 a tamper check while it is really a build-drift guard (SetupScriptConsistencyTest); no runtime effect. |
+| 28 | maintainability | StrictModeReporter.kt:97 | NEEDS_VERIFY | `supported()` has no callers anywhere (grep confirms), so this is dead code only. |
+| 29 | performance | ServerDeleter.kt:30 | NEEDS_VERIFY | `getAllServers()` decrypts every stored password via Keystore just to collect ids and `getServerById` adds a second query; performance only, no functional impact. |
+| 31 | maintainability | AppMetrics.kt:3 | NEEDS_VERIFY | Importing UI `LogLevel` into a domain object is a layering smell but has no runtime effect. |
+| 35 | maintainability | ServerRepository.kt:112 | NEEDS_VERIFY | The Elvis chain is redundant because `encrypt` is idempotent on `enc:v1:` (AesGcmCipher:19), but current code preserves ciphertext byte-stably as AGENTS requires; style-only. |
+| 36 | bug | ServerRepository.kt:77 | NEEDS_VERIFY | The create branch keeps `incoming.id` and DAO `insert` uses REPLACE (Daos.kt:17-18), but both production callers pass fresh configs with id=0 (ServerEditViewModel:138, ServerWizardViewModel:270), so overwriting needs a hypothetical caller. |
+| 37 | bug | SessionLock.kt:23 | NEEDS_VERIFY | Overflow at `Long.MAX_VALUE` and non-overflow-safe deadline comparison are theoretical (only caller passes 3000ms, SshVpnService:1037); the 20ms poll overshoot is real but bounded. |
+| 38 | maintainability | SessionLock.kt:25 | NEEDS_VERIFY | `tryLock` polling can barge ahead of queued `withLock` waiters, but this is acceptable for the last-resort force-disconnect path and has no demonstrated impact. |
+| 39 | bug | BootReceiver.kt:51 | NEEDS_VERIFY | `catch (Exception)` would swallow cancellation, but the standalone `CoroutineScope(Dispatchers.IO)` launched in `onReceive` is never cancelled in production. |
+| 40 | bug | BootReceiver.kt:40 | NEEDS_VERIFY | Only `ForegroundServiceStartNotAllowedException` gets a dedicated message; SecurityException/IllegalStateException fall into the generic outer log, i.e. log-only misattribution. |
+| 42 | maintainability | VpnController.kt:527 | NEEDS_VERIFY | Per-session flags do live in the companion (527-532) and are reset in multiple paths (932/1102), but `VpnController` is `@Singleton` so production lifetime matches and only test isolation is at risk. |
+| 43 | bug | AesGcmCipher.kt:20 | NEEDS_VERIFY | Write path lets the provider choose the IV while read hardcodes 12 (line 33); both paths use the same in-process provider today (12-byte default), so divergence needs a provider change. |
+| 44 | maintainability | AesGcmCipher.kt:38 | NEEDS_VERIFY | Blanket `catch (e: Exception) { null }` hides AEAD/base64/provider failures without logging, but the KDoc (line 12) explicitly specifies null-on-decrypt-failure, so the impact is diagnostic only. |
+| 45 | bug | SshInjectorApplication.kt:39 | NEEDS_VERIFY | `catch (Exception)` could swallow cancellation at the suspend call, but `appScope` is never cancelled in production; dropped stack trace is diagnostic-only. |
+| 46 | bug | ChannelCandidateOrdering.kt:29 | NEEDS_VERIFY | `compareBy` re-reads live `activeChannels.get()`/`lastOpenStallAtMs` per comparison while IO threads mutate them (JschSshClient:1275,1331), so ordering can be inconsistent; a TimSort contract failure needs a larger pool with concurrent churn. |
+| 49 | maintainability | AndroidKeyStoreIdentity.kt:299 | NEEDS_VERIFY | The documented tags `0x80/0x81` contradict `require(tag == 0x02)` at 309, but Android Keystore returns raw 64 bytes (size==64 branch at 268), so this fallback is effectively unreachable. |
+| 50 | maintainability | AndroidKeyStoreIdentity.kt:106 | NEEDS_VERIFY | The companion flag is non-volatile and read on signing threads, but no production code ever sets it (grep shows only SshKeyManager's unused property), so no stale read today. |
+| 51 | bug | AndroidKeyStoreIdentity.kt:222 | NEEDS_VERIFY | `ssh-rsa` maps to `SHA1withRSA` and hardware keys may reject it, but AGENTS notes `ssh-rsa` is removed from the algorithm whitelist, so this only bites if JSch negotiates the legacy name. |
+| 52 | performance | CredentialCrypto.kt:21 | NEEDS_VERIFY | Code does call @Synchronized getOrCreateKey (containsAlias+getEntry IPC) on every encrypt/decrypt and AesGcmCipher is stateless, but the "dominates AES work" perf impact is unmeasured, not a correctness defect. |
+| 54 | maintainability | RemoteCommandExecutor.kt:8 | NEEDS_VERIFY | ServerProvisioner:263 indeed passes keyAlias=null making JschSshClient.execSingleShot:1851 key branch unreachable, but this is dead-code/design only with no runtime impact. |
+| 57 | bug | RoundTripProbe.kt:22 | NEEDS_VERIFY | Predicate literally misses "timed out", but the only caller uses HEARTBEAT_EXEC_TIMEOUT_MS=5000 > ROUND_TRIP_SLOW_FAIL_MS=2500, so elapsed-threshold usually catches real timeouts; impact depends on actual exception text. |
+| 58 | bug | RemoteResolvePlanner.kt:30 | NEEDS_VERIFY | Budget really uses System.currentTimeMillis(), but corruption requires an NTP/manual clock jump inside the 5s window, a runtime condition not provable from code. |
+| 60 | bug | RemoteResolvePlanner.kt:43 | NEEDS_VERIFY | null is indeed mapped to Failed even when attemptMs was truncated by the 5s total budget (3 sessions x 3 DNS candidates), but DomainIpResolver:101-108 handles Failed and Unavailable identically as INFO fallback, so only the detail text is misleading. |
+| 61 | bug | RemoteResolvePlanner.kt:38 | NEEDS_VERIFY | left<=0 can return Failed with initial detail "无可用候选" after only Unavailable results, but caller DomainIpResolver:105-108 still just logs INFO and falls back, so impact is misleading diagnostics only. |
+| 62 | maintainability | AppModule.kt:41 | NEEDS_VERIFY | provideAppUsageDao is indeed the only unscoped DAO provider, but Room caches the DAO internally so there is no current functional impact. |
+| 63 | bug | JschSshClient.kt:754 | NEEDS_VERIFY | currentConfig is a plain var written by connect/disconnect (778,1529) and read on pooled Dispatchers.IO scopes (940,1442), but it is set before sessions launch so stale-null visibility depends on scheduling, not statically provable. |
+| 65 | performance | JschSshClient.kt:1382 | NEEDS_VERIFY | isSessionWritable does a blocking sendKeepAliveMsg on the caller thread at 1722; a stall requires a full TCP send buffer (SO_TIMEOUT only bounds reads), so runtime-dependent. |
+| 67 | maintainability | TunnelModule.kt:20 | NEEDS_VERIFY | "socks5" is duplicated here and in Socks5TunnelPluginFactory:51; both currently equal, so only future drift can cause the runtime "Unknown tunnel" failure. |
+| 69 | maintainability | DomainModels.kt:15 | NEEDS_VERIFY | isActive/updatedAt are var, but grep shows no direct assignment anywhere (all updates via copy in ServerRepository), so mutation risk is theoretical only. |
+| 70 | maintainability | DomainModels.kt:16 | NEEDS_VERIFY | java.util.Date is mutable, but no code mutates these fields; breaking equals/hashCode requires external reference mutation that does not occur in production. |
+| 71 | bug | DomainModels.kt:13 | NEEDS_VERIFY | keyAlias "" sentinel and nullable password coexist, but ServerFormValidator:104-105 blocks empty keyAlias and SshVpnService:391 placeholder is only for the foreground notification, not a connect. |
+| 73 | bug | SshKeyManager.kt:595 | NEEDS_VERIFY | substring(aliasPrefix.length) would throw on a <8-char file name and generatedKeysDir is not scanned, but all normal writes use the "ssh_key_" prefix, so a stray/legacy file is required. |
+| 74 | security | SshKeyManager.kt:335 | NEEDS_VERIFY | GCM auth failure returns raw bytes as text, which getPublicKey:481 can return as a key, but this needs a corrupted/tampered .meta file (normal decrypt succeeds). |
+| 75 | bug | SshKeyManager.kt:426 | NEEDS_VERIFY | getPrivateKeyForAuth returns null for imported PEM so canAccessKey:555 would be false, but grep shows no production callers of canAccessKey/sign, so no visible impact. |
+| 76 | bug | ResourceProfile.kt:149 | NEEDS_VERIFY | validateQuotas checks only sums and would accept 105/-5 or negative minConns, but percents come from categoryPercents CSV fed by bounded UI sliders, so corruption requires invalid persisted input. |
+| 77 | bug | ResourceProfile.kt:123 | NEEDS_VERIFY | uplinkBound uses advertised return window (65535 shl windowScale) and relayBufferBytes rather than an MSS-sized slot, so the worst-case budget estimate may undercount, but only estimation is affected. |
+| 78 | bug | ResourceProfile.kt:147 | NEEDS_VERIFY | No init/require enforces pendingReturnBytes>=65535 shl windowScale, but ProfileLimits is constructed only in three fixed presets (176/197/215) and ResourceProfileTest checks it; no arbitrary override reaches production. |
+| 79 | maintainability | ServerProvisioning.kt:32 | NEEDS_VERIFY | StepResult is referenced only in its own file (grep), duplicating ProvisionEvent, but dead code has no runtime impact. |
+| 80 | performance | StrictModeReporter.kt:71 | NEEDS_VERIFY | Frame string is built on every violation before compareAndSet, but only minor per-violation garbage is at stake and no measured performance impact is shown. |
+| 82 | bug | ServerDeleter.kt:29 | NEEDS_VERIFY | The read-modify-write sequence is unsynchronized so concurrent deletes can interleave, but it requires two delete calls racing (UI does not serialize them). |
+| 83 | bug | ServerDeleter.kt:38 | NEEDS_VERIFY | clearLastServerId is indeed last, so an exception/kill after deleteServer leaves lastServerId dangling, but this needs a mid-sequence failure. |
+| 85 | bug | AppMetrics.kt:94 | NEEDS_VERIFY | resetSession mutates counts/summaryEmitted without the synchronized(this) used by summaryOnce, but a race requires connect() concurrent with a teardown summary. |
+| 87 | maintainability | ProxyExitRepository.kt:102 | NEEDS_VERIFY | setEnabled/delete discard the DAO affected-row count and return Unit, so a stale id silently succeeds, but this depends on a caller passing an invalid id. |
+| 88 | bug | ServerDeletionPlan.kt:18 | NEEDS_VERIFY | deletedId is unused, but the only production caller (ServerDeleter:30) already filters it from remainingIds; promotion of a deleted row needs a different caller with a stale list. |
+| 89 | bug | SystemDnsNetwork.kt:43 | NEEDS_VERIFY | Filter indeed misses 169.254/0.0.0.0/::/::ffff:127 and drops "::1234" via startsWith("::1"), but impact depends on which DNS hosts Android actually reports. |
+| 90 | bug | StatsListApplier.kt:69 | NEEDS_VERIFY | reload() runs after writeState without NonCancellable, so cancellation after the DataStore commit leaves the overlay/matcher stale, but requires cancellation in that narrow window. |
+| 92 | bug | BootReceiver.kt:25 | NEEDS_VERIFY | goAsync work has no timeout and a bare CoroutineScope(Dispatchers.IO) with no Job, but a broadcast ANR requires a slow DataStore cold read beyond the ~10s window. |
+| 93 | bug | SshVpnService.kt:85 | NEEDS_VERIFY | scope is SupervisorJob-only with no CoroutineExceptionHandler and disconnectInternal:989-991 has unguarded Room/DataStore calls, but process crash requires one of those calls to throw. |
+| 96 | performance | VpnController.kt:1479 | NEEDS_VERIFY | shouldBypassVpnRaw's Log.d is ungated by IS_DEBUG and allocates the string on each excluded-route match, but only bypassed packets pay and the perf impact is unmeasured. |
+| 97 | bug | VpnController.kt:2243 | NEEDS_VERIFY | catch(Exception) does swallow CancellationException, but the loop also exits via isRunning=false set by teardown, so no actual leak today; this is structured-concurrency hygiene only. |
+| 99 | performance | VpnController.kt:352 | NEEDS_VERIFY | executor is an unbounded cached pool and each bypass task (2070) can hold a socket for the 5s timeout, but thread growth needs a DNS burst or silent upstream drop. |
+| 101 | maintainability | VpnController.kt:1119 | NEEDS_VERIFY | setVpnInterface overwrites streams without closing them, but both callers (524,1461) follow a teardown that nulls/closes streams; a leak needs a second call without teardown. |
+
+### 第二批 medium/low — FALSE_POSITIVE
+
+| ID | OCR 类别 | 位置 | 结论 | 依据 |
+|---|---|---|---|---|
+| 13 | maintainability | RemoteResolvePlanner.kt:42 | FALSE_POSITIVE | The production `probe` awaits `runDnsLookup`, which catches all non-cancellation exceptions into `Unavailable`/`Failed` (JschSshClient:1321-1327); only cancellation propagates by design. |
+| 15 | maintainability | JschSshClient.kt:1938 | FALSE_POSITIVE | The `withContext(Dispatchers.IO)` try block has no suspension points (only blocking JSch calls and `Thread.sleep`), so cancellation cannot surface as `CancellationException` inside it; `withContext` handles it outside. |
+| 19 | maintainability | DomainModels.kt:4 | FALSE_POSITIVE | Intentional per AGENTS i18n invariant: HealthStep/ConnectStage carry `@StringRes labelRes` and MainViewModelFormatTest resolves them via R.string without Robolectric. |
+| 32 | bug | ServerDeletionPlan.kt:19 | FALSE_POSITIVE | Promoting a successor while clearing `lastServerId` is the intended test-locked policy (ServerDeletionPlanTest:12-16, AGENTS "提升默认 + 清 lastServerId"). |
+| 47 | bug | AndroidKeyStoreIdentity.kt:113 | FALSE_POSITIVE | Misclassifying P-384 as P-256 needs `affineX.bitLength() <= 320` (>=64 leading zero bits of a 384-bit coordinate, ~2^-64); ordinary leading zero bytes leave it >320, so blob and `getAlgName` stay consistent. |
+| 53 | bug | ChannelOpenPlanner.kt:67 | FALSE_POSITIVE | With CHANNEL_BUDGET_MS=9000 and SESSION_POOL_SIZE=3 every candidate gets share 3000ms >= OPEN_STALL_MIN_MS=1000, so timeout truncation below the stall threshold cannot occur in production. |
+| 55 | bug | JschTunnelChannel.kt:17 | FALSE_POSITIVE | Production factory already calls channel.connect at JschSshClient:1683 then wraps at 1695, so wrapper.connect short-circuits on channel.isConnected (line 16); no re-open/exception swallowing path is reached. |
+| 56 | bug | RemoteLookup.kt:124 | FALSE_POSITIVE | readFramed (JschSshClient:1359-1367) reads exactly expected=2+declared length, so trailing bytes never reach unframe and strict equality is correct there. |
+| 59 | bug | RemoteResolvePlanner.kt:41 | FALSE_POSITIVE | Production attemptTimeoutMs is the positive constant 1500 (JschSshClient:627) and left>0 is checked first, so minOf(left,1500) is always >0; zero/negative budget is unreachable. |
+| 81 | bug | StrictModeReporter.kt:46 | FALSE_POSITIVE | StrictMode ThreadPolicy is per-thread by design and AGENTS.md explicitly documents install at attachBaseContext for cold-start main-thread IO; data-plane threads doing IO/network are intentional, not missed targets. |
+| 95 | bug | VpnController.kt:1129 | FALSE_POSITIVE | rebuildTunInterface and disconnect both run under connectMutex (SshVpnService:685/705 and 958), the documented session-serialization invariant, so teardown cannot interleave after the isRunning check. |
+| 100 | bug | VpnController.kt:562 | FALSE_POSITIVE | Both production callers of vpnController.connect run inside connectMutex (SshVpnService:491,1422), the AGENTS.md session serialization invariant, so concurrent connect() calls cannot both pass the guard. |
+| 102 | bug | VpnController.kt:1171 | FALSE_POSITIVE | inputStream/outputStream are declared @Volatile at lines 136/138, and teardown sets isRunning=false before nulling so the catch's isRunning guard prevents the claimed miscount. |
+
+
+## 优先修复清单：功能性 bug（57 条，全部来自 CONFIRMED 且 OCR 类别 bug/security）
+
+按子系统分组，**不删减**。第一批 high/critical 的 15 条确认项见前文 A 表。
+
+
+### SSH / 密钥 / 加密（10 条）
+
+| ID | 位置 | 问题摘要 |
+|---|---|---|
+| B2-0 | AesGcmCipher.kt:19 | `encrypt` returns a prefix-matching plaintext verbatim, then `decrypt` base64-decodes the remainder (line 31) and returns null on failure, so such a password is silently destroyed. |
+| B2-48 | AndroidKeyStoreIdentity.kt:178 | Only one leading zero is stripped, so an X/Y with two leaves `trimmed.size == targetSize + 1`, making `offset = -1` and `System.arraycopy` throw (185-187), surfacing as an opaque sign/auth failure. |
+| B2-64 | JschSshClient.kt:246 | findHostLine reads known_hosts via readText() without the 'lock' used by saveHostKey/removeHostKey truncate-and-rewrite (184,204), while 3 sessions connect in parallel (792) and each can TOFU-save, so |
+| B2-66 | JschSshClient.kt:1321 | catch(Exception) catches CancellationException thrown by delay inside readFramed when awaitOrCancel cancels the probe (1166-1168), logging a bogus WARNING and returning a value while cancelled instead |
+| B2-106 | JschSshClient.kt:1466 | `createSession` is a blocking, non-cancellable call, so if `disconnect()`/`handleError()` sets `isConnectedFlag=false` and `drainPool()` cancels `pooled.scope` (1541/1565) during it, the resumed code  |
+| B2-107 | JschSshClient.kt:1684 | On `channel.connect` failure the catch only decrements `activeChannels` and rethrows, never calling `channel.disconnect()`, unlike `runDnsLookup`'s `finally` at 1328-1331 whose comment explicitly stat |
+| B2-72 | SshKeyManager.kt:173 | importPrivateKey checks only the private-key file while importPublicKey:206-209 checks file, .pub and Keystore, and generateKeyPair:63 checks only Keystore, so the same alias silently shadows a genera |
+| B2-110 | SshKeyManager.kt:347 | `getOrCreateImportWrapperKey()` does an unsynchronized `containsAlias` → `generateKey` check-then-act, and Android Keystore replaces an existing alias (the exact hazard already guarded with `@Synchron |
+| B2-22 | SshKeyManager.kt:385 | `require(payload.size <= MAX_IMPORTED_KEY_SIZE)` runs after `cipher.doFinal()` (384), so it cannot bound decryption allocation, and `runCatching{}.getOrNull()` silently rejects large legitimate PEMs a |
+| B2-20 | SshKeyManager.kt:700 | The comment is `android-generated@System.currentTimeMillis()` (line 841) while provisioning matches whole lines with `grep -qFf` (ssh_setup_script.sh:140), so regeneration/cache invalidation appends d |
+
+### VPN Service / 会话编排（3 条）
+
+| ID | 位置 | 问题摘要 |
+|---|---|---|
+| B2-41 | SshVpnService.kt:275 | Plain `var exitIpFetchAttempts` is read/incremented from two `Dispatchers.IO` coroutines (`healthJob` and `eventProbeJob`, lines 214-237), so concurrent probes can both pass the cap and double-fetch;  |
+| B2-94 | SshVpnService.kt:583 | pendingSwitch is assigned after an isReconnecting check while the only drain in autoReconnect's finally (1483-1488) sets reconnecting=false first and is not under reconnectLock, so an interleaving fin |
+| B2-115 | SshVpnService.kt:706 | `rebuildVpnInterfaceInternal` runs directly inside `collectLatest` (744) and `updateDnsMode()` (suspends on `dnsMode.first()` at 1030) lies between `establishVpnInterface()` — which already closed the |
+
+### 仓储 / 用例 / 数据层（8 条）
+
+| ID | 位置 | 问题摘要 |
+|---|---|---|
+| B2-33 | DomainIpResolver.kt:60 | `resolveLocally` trims the host (DnsInterceptor:951) but remote `RemoteLookup.isValidHost` rejects trailing dots (RemoteLookup:65-68), so `"example.com."` yields LOCAL_FALLBACK with a bogus "域名不合法" ca |
+| B2-86 | ProxyExitRepository.kt:59 | runCatching catches Throwable including CancellationException from suspending Room insert (Daos.kt:135), converting cancellation into Result.failure instead of propagating (same at rename:86). |
+| B2-112 | ProxyExitRepository.kt:89 | `rename` loads the whole entity with `getAllBlocking().firstOrNull` then `dao.update(current.copy(...))` (full-row `@Update`, Daos.kt:137-138), so a concurrent targeted `setEnabled`/`setPriority` UPDA |
+| B2-114 | ServerRepository.kt:85 | `mergeForEdit` (98-117) copies `hostKeyFingerprint` from the stale entity read at 81 and `insertOrUpdateAndActivate` performs a whole-row `@Update` (Daos.kt:56-67) with no re-read or conditional finge |
+| B2-113 | ServerRepository.kt:133 | The loop has no per-row try/catch despite the comment at 131 promising per-row resilience, so one `credentialCrypto.encrypt` failure aborts migration of all later legacy plaintext rows and the startup |
+| B2-116 | VpnController.kt:577 | The per-session reset at 569-580 clears other counters but never resets `consecutiveReadFailures` (only written at 1176/1193) or `watchdogTightened` (1985/1998), while `applyResourceProfile()` re-arms |
+| B2-117 | VpnController.kt:774 | `++tunGeneration` is evaluated inside the `launch` lambda, so a synchronous `rebuildTunInterface` (1138) can capture an earlier generation and cancel that job before it starts while its own loop runs, |
+| B2-98 | VpnController.kt:1061 | updateDnsMode resets excludedRoutes to baseExcludedRoutes, dropping the SYSTEM-mode DNS host routes added at 723-739, so isSystemDnsQuery:1417-1419 still true but bypassVpn at 1350 is false and SYSTEM |
+
+### 多出口 / 路由（9 条）
+
+| ID | 位置 | 问题摘要 |
+|---|---|---|
+| B1-65 | ExitRuleParser.kt:125 | overflow issue is reported at hardcoded `MAX_RULES+1=513` instead of the actual `lineNo`, so with comments/blanks the UI marks the wrong line. |
+| B1-69 | ExitRuleText.kt:66 | for `"a\n\n"` lineSequence+join yields `"a\n"`, which already ends with `\n`, so one trailing newline is lost despite the "逐字节保留" contract. |
+| B1-184 | ExitRuleText.kt:85 | `prependAppRule` skips only an identical whole line; appending `app:com.foo -> jp` when `hk` exists creates a duplicate, and the parser keeps the first (`:116-117`) so the user's exit is silently igno |
+| B1-74 | RoutingProbe.kt:20 | placeholder `0.0.0.0` can be matched by accepted low-prefix CIDRs such as `0.1.2.3/1` (parser rejects only prefix 0 and literal 0.0.0.0), producing a false hit for domain/app queries. |
+| B1-73 | RoutingProbe.kt:47 | URL stripping stops at `/` and `?` but not `#`, so `https://example.com#anchor` becomes `example.com#anchor` and fails `isValidDomain` with "域名非法". |
+| B1-186 | RoutingProbe.kt:85 | `parseBracketed` accepts any `parseIpLiteral` result, while `ExitRuleParser:200` requires `Inet6Address` — the test box reports a hit for `[1.2.3.4]` that the real parser rejects. |
+| B1-89 | RoutingRuleText.kt:63 | neither upsert checks `ExitRuleParser.MAX_RULES`; inserting the 513th rule makes parse return an empty rule list (ExitRuleParser.kt:91-93,125-127), silently disabling all routing. |
+| B1-188 | RoutingTableStore.kt:89 | `refresh()` has no error handling and the exit-reconcile collector (`VpnController:217-237`) has no try/catch, so a DataStore/Room exception kills it and stale exits are never reclaimed. |
+| B1-192 | SimpleRoutingPolicy.kt:164 | `toText` puts all app lines before domain lines while `RoutingTable:39` is first-match-wins and `TcpStateMachine:1140-1146` sets both `pkg` and `domain` — a round trip flips example.com routing from j |
+
+### 数据面 / 其他（24 条）
+
+| ID | 位置 | 问题摘要 |
+|---|---|---|
+| B2-1 | SshInjectorApplication.kt:35 | `migrateLegacyPlaintextPasswords()` returns `legacy.size` (candidate count, ServerRepository:138) and ignores CAS update results, so the log at line 37 can claim rows were migrated while they remain p |
+| B2-68 | ConnectFailureState.kt:16 | Early-failure callers (VpnController:2318-2320) bypass connect()'s state reset that clears exitIp/error (582-591), so this copy leaves stale exitIp/error visible in the terminal Failed frame. |
+| B1-95 | AppCategoryRules.kt:56 | the `FLAG_SYSTEM` check returns SYSTEM before the built-in table is consulted, while `app_categories.txt:8,15,20,45` declares `BROWSER com.chrome.beta`, `com.android.browser`, `com.sec.android.app.sbr |
+| B1-99 | AppUidProbe.kt:171 | `Socket(host, port)` uses the OS-default (effectively unbounded) connect timeout, and DomainStatsViewModel.kt:489 runs `probe()` under `Dispatchers.Default`, so a stalled loopback connect pins a share |
+| B1-12 | CidrRoute.kt:21 | `val networkBytes: ByteArray = network.address` is a public mutable array read by both `matches` (line 48) and `matchesRaw` (line 88), with no copy/accessor guarding against caller mutation. |
+| B1-17 | ConnectivityAppUidResolver.kt:56 | `DisableWindow(DISABLE_WINDOW_MS) { System.currentTimeMillis() }` uses non-monotonic wall time for the 30s pause, so clock/NTP jumps can expire or extend it. |
+| B1-18 | ConnectivityProber.kt:308 | `readLine` returns a truncated line at `MAX_STATUS_LINE` without draining to `\n`, leaving the tail to be parsed as a header at line 222 or desyncing `httpExchange` (line 146). |
+| B1-120 | DataPlaneSnapshot.kt:61 | `$ipv6Diagnostics · $tunnelDiagnostics` is unconditional, so empty `tunnelStats` (VpnController.kt:1701 when no active plugin) leaves a trailing ` · ` in the sole diagnostic log. |
+| B1-126 | DnsInterceptor.kt:1047 | `onDnsResponse` trusts the caller-supplied `queryId` and never checks `response.header.id`, so any UDP packet arriving on the unconnected socket can be cached and mapped as the pending answer. |
+| B1-125 | DomainStatsCsv.kt:99 | `escape` only RFC4180-quotes commas/quotes/newlines, so attacker-influenced `domain`/`app` values starting with `=`/`+`/`-`/`@` are exported as live spreadsheet formulas. |
+| B1-148 | ResourceArbiter.kt:90 | `diagnostics()` prints `limits.limits.maxConnections` instead of the enforced `min(forcedMaxConnections, maxConnections)`, misleading the "分类配额已满" rejection log at TcpStateMachine.kt:2633. |
+| B1-153 | ResourceLimits.kt:97 | `apply()` (:93) and `applyQuotas()` (:98) both do unsynchronized volatile `state` read-modify-write; UI `ResourceProfileViewModel:172` and `VpnController.autoOptimize:1895` can interleave and lose tie |
+| B1-38 | ResourceLimits.kt:105 | `summary()` reads volatile `state` three times, so a concurrent `apply()` can mix tier/limits/targetPss from different snapshots (same in `snapshotText()` line 102). |
+| B1-154 | SessionTeardown.kt:29 | `disconnect` (:930) and `forceReset` (:1100) both call `runSessionTeardown` with no guard, and `SshVpnService.forceDisconnect:1037-1045` explicitly tears down WITHOUT the mutex when it is busy — chain |
+| B1-46 | Socks5ProxyServer.kt:838 | `String(bytes)` decodes SOCKS5 domain bytes with the platform default charset rather than an explicit US_ASCII/UTF-8. |
+| B1-159 | Socks5ProxyServer.kt:1453 | Handshake/AuthMethods timeout uses `elapsed = now - lastActivity` (:1450) refreshed on every read (:585) with no absolute `openedAt` cap — a local app dripping 1B/<3s holds a `MAX_CONNECTIONS` slot in |
+| B1-42 | SshIoDispatcher.kt:70 | `callerRunsCount.incrementAndGet()` runs before `if (!pool.isShutdown)`, so tasks discarded after shutdown are counted as "饱和回执" while the comment at line 69 claims no tasks are dropped. |
+| B1-163 | StageHealthEvaluator.kt:71 | `null` verdict is a no-op leaving `consecutiveFailures`; two isolated failures separated by idle windows reach the threshold, contradicting KDoc "连续 failThreshold 个失败窗口才降级". |
+| B1-164 | StageHealthEvaluator.kt:98 | FAIL needs `delivered == errors`, but `DnsInterceptor:1368` increments errors before enqueue while `onDnsDelivered` fires only on successful TUN write (`VpnController:1508`) — a failed error response  |
+| B1-162 | StatsListOps.kt:53 | A second identical `REMOVE` finds no `//d^` and appends `@@//d^` (:57), contradicting `StatsListApplier:34` "同一批应用两次结果相同" and the class KDoc idempotency claim. |
+| B1-48 | StatsSuggestionStore.kt:77 | `toggle` returns false both for an empty normalized domain and for "cancelled", while `DomainStatsViewModel` pre-normalizes; the boolean conflates three outcomes. |
+| B1-53 | TunWriter.kt:137 | enqueue deadline uses `System.currentTimeMillis()`, so wall-clock jumps stretch/skip the 10s bound; a monotonic `nanoTime()` is required. |
+| B1-172 | TuningAdvisor.kt:69 | `peak = maxOf` over per-uid `AppUsageStore.peakConns` is compared against the global `maxConnections`; 4 apps×30 under cap 96 gives peak 30 ≤ 38.4 → false "建议调小" and possible BULK→DAY downgrade. |
+| B1-60 | UdpRelay.kt:164 | exception path calls `stats.addError()` then returns false; PacketProcessor.kt:143/181-183 turns that into `dropUnhandled()` → a second `stats.addError()` for the same packet. |
+
+### 观测 / 统计（3 条）
+
+| ID | 位置 | 问题摘要 |
+|---|---|---|
+| B2-30 | AppMetrics.kt:66 | `containsKey` + `size` + `merge` is a non-atomic check-then-act on ConcurrentHashMap, so concurrent new keys can exceed MAX_KEYS=64 (a soft diagnostic bound). |
+| B2-84 | AppMetrics.kt:88 | summaryOnce sets summaryEmitted=true even when summary() returns "", so an early empty call (e.g. VpnController:908/2320) permanently suppresses the session's later genuine summary, unlike the callers |
+| B2-27 | StrictModeReporter.kt:81 | `drain()` swaps the three counters and `firstFrame` in separate atomics (81-85), so a concurrent violation can split its count and frame across lines, and the frame carries no Kind. |
