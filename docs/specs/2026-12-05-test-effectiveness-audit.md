@@ -125,3 +125,24 @@ python3 scripts/mutation_smoke.py
 JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew createDebugUnitTestCoverageReport -Pcoverage
 python3 scripts/check_coverage.py
 ```
+
+## 7. P0 进展 (2026-12-05 续)
+
+编排层不做整块网关重构, 先落**可安全切片**: 把生产里已经存在、但混在 Android 回调里的
+决策/顺序抽成纯逻辑, 再接回原路径。
+
+| 切片 | 产物 | 覆盖 |
+|---|---|---|
+| SSH 池失败退避 | `PoolFailReconnectDecision.kt` (`decidePoolFailReconnect`) | `PoolFailReconnectPolicyTest` 10 条: 首次失败 / 窗口内补跑 / 恰好到点 / 时钟回拨 / 非正窗口 |
+| 会话清理顺序 | `SessionTeardown.kt` (`disconnect()` 与 `forceReset()` 共用) | `SessionTeardownTest` 5 条: 全序 / 单步失败不跳过 / 错误归因 / 取消上抛 / 落盘前后各一次 |
+| 接线守卫 | `SessionTeardownWiringTest` | 两条路径都调 `runSessionTeardown()`; `forceReset()` 不得重新内联清理步骤 |
+
+同时修掉一处真实漂移: `forceReset()` 旧实现没有 `resource.usage.flush()`, 强制断开 (看门狗
+超 3s 兜底路径) 会丢失本会话用量统计; 现在两条路径共用同一份清理段。
+
+总数 828 → **844**; `ktlintCheck` / `detekt` / `lintDebug` 全绿; 基线上调到 844,
+覆盖率 28.79% → **28.96%** (35 包)。
+
+仍未执行 (明确): `VpnController.connect()` / `SshVpnService` 生命周期整链的端到端测试
+(仍需 `VpnServiceGateway` + Robolectric/Hilt runner), 以及 `domain.usecase` / `ui.viewmodel`
+的覆盖率绝对下限。
