@@ -76,6 +76,13 @@ MUTATIONS = [
         "val attemptMs = attemptTimeoutMs",
         "*RemoteResolvePlannerTest*",
     ),
+    (
+        "Channel open failure session evidence",
+        "app/src/main/java/cn/srv0/sshinjector/data/remote/ssh/ChannelOpenPlanner.kt",
+        "if (!sessionConnected || suspect || !sessionWritable) return ChannelOpenFailureKind.SESSION_DEAD",
+        "if (!sessionConnected || !sessionWritable) return ChannelOpenFailureKind.SESSION_DEAD",
+        "*ChannelOpenPlannerTest*",
+    ),
 ]
 
 
