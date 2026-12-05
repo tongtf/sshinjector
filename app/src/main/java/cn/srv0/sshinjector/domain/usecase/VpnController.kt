@@ -2285,37 +2285,25 @@ class VpnController
          * 非白名单模式 App 被 `addDisallowedApplication` 排除, 取到的本来就是物理网络 ——
          * 过滤对它是恒等变换, 无行为变化。
          */
-        private fun getSystemDnsServers(): List<String> {
-            val dnsList = mutableListOf<String>()
+        private fun getSystemDnsServers(): List<String> =
             try {
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                val isVpn = { net: Network ->
-                    cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+                fun candidate(net: Network): SystemDnsNetwork {
+                    val caps = cm.getNetworkCapabilities(net)
+                    val linkProps = cm.getLinkProperties(net)
+                    return SystemDnsNetwork(
+                        id = net.networkHandle,
+                        isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
+                        isValidated =
+                            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+                        dnsHosts = linkProps?.dnsServers.orEmpty().mapNotNull { it.hostAddress },
+                    )
                 }
-                val isValidated = { net: Network ->
-                    cm.getNetworkCapabilities(net)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-                }
-                // App 实际会用的那条网络优先 (非 VPN 时), 其余物理网络按"已通过系统校验"排前
-                val active = cm.activeNetwork?.takeIf { !isVpn(it) }
-                val ordered =
-                    buildList {
-                        active?.let { add(it) }
-                        cm.allNetworks
-                            .filter { it != active && !isVpn(it) }
-                            .sortedByDescending { isValidated(it) }
-                            .forEach { add(it) }
-                    }
-                val (v4, v6) =
-                    ordered
-                        .flatMap { cm.getLinkProperties(it)?.dnsServers.orEmpty() }
-                        .map { it.hostAddress }
-                        .filterNotNull()
-                        .filter { host ->
-                            !host.startsWith("fe80") && !host.startsWith("::1") && !host.startsWith("127.")
-                        }.distinct()
-                        .partition { it.contains(':') }
-                dnsList.addAll(v4)
-                dnsList.addAll(v6)
+                orderSystemDnsServers(
+                    activeNetwork = cm.activeNetwork?.let { candidate(it) },
+                    allNetworks = cm.allNetworks.map { candidate(it) },
+                )
             } catch (e: Exception) {
                 Log.w("VpnController", "获取系统 DNS 失败: ${e.message}")
                 appLogThrottled(
@@ -2323,9 +2311,8 @@ class VpnController
                     level = LogLevel.WARNING,
                     throttleKey = "获取系统 DNS 失败",
                 )
+                emptyList()
             }
-            return dnsList
-        }
 
         fun isVpnRunning(): Boolean = isRunning
 
