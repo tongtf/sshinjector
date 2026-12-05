@@ -179,7 +179,8 @@ class DnsInterceptor
         /**
          * 该域名是否应走隧道: 域名分流名单命中 **或** 命中出口规则 (D-5 提升)。
          *
-         * 只看名单以外的提升, 不改 REMOTE/WHITELIST 的判定 (它们的 `cachePolicyTag` 恒为 tunnel)。
+         * 只看名单以外的提升, 不改 REMOTE/WHITELIST 的判定 (它们对 A/AAAA 的 `cachePolicyTag`
+         * 恒为 tunnel; 非 A/AAAA 一律直连, 见该函数)。
          */
         internal fun domainRoutesToTunnel(name: String): Boolean {
             if (domainListManager?.matches(name) == true) return true
@@ -235,9 +236,17 @@ class DnsInterceptor
             tag: String,
         ) = "$tag|$dnsKey"
 
-        /** 当前策略下该查询应走隧道还是直连 (仅用于读取侧缓存键, 与 useSystemDns 同判定)。 */
-        private fun cachePolicyTag(question: Record): String =
-            when (transportMode) {
+        /**
+         * 当前策略下该查询应走隧道还是直连 (仅用于读取侧缓存键, 与 useSystemDns 同判定)。
+         *
+         * **非 A/AAAA (MX/TXT/PTR…) 恒为直连**: 它们在所有传输模式下都落到
+         * [handleRemoteDnsFakery] 的"改走系统 DNS"分支 (受保护 socket 真实解析),
+         * 应答由 [onDnsResponse] 固定写 [CACHE_TAG_DIRECT]。若这里仍按模式判成 tunnel,
+         * 写入/读取标签不一致, 这类应答**永远命中不了缓存** (每次查询都要真解析一遍)。
+         */
+        private fun cachePolicyTag(question: Record): String {
+            if (question.type != Type.A && question.type != Type.AAAA) return CACHE_TAG_DIRECT
+            return when (transportMode) {
                 DnsTransport.SYSTEM -> CACHE_TAG_DIRECT
                 DnsTransport.DOMAIN_SPLIT ->
                     if (domainRoutesToTunnel(question.name.toString(true))) {
@@ -247,6 +256,7 @@ class DnsInterceptor
                     }
                 else -> CACHE_TAG_TUNNEL
             }
+        }
 
         private fun cacheDns(
             key: String,
@@ -886,26 +896,36 @@ class DnsInterceptor
                 try {
                     Log.d(TAG, "[$queryId] >>> SYSTEM 模式: 准备查询 $dnsServer:53")
 
-                    // 先检查 protectSocket 是否已设置
-                    if (protectSocket == null) {
+                    // protectSocket 未注入 (未连接 / 平台拒绝) 时, 未保护的 socket 会把查询送回本 VPN
+                    // 的 TUN (自环) 或被物理网络黑洞 —— 两者都只是白等一个超时。必须**终止该查询**
+                    // (pending 已在表里, onDnsResponse 回 SERVFAIL 让客户端快速失败), 不能只警告一条
+                    // 然后照发: 白名单模式下发出的查询会绕回本栈自己的 TUN。
+                    val protect = protectSocket
+                    if (protect == null) {
                         Log.e(TAG, "[$queryId] protectSocket 为 null！VPN 保护函数未设置")
-                        VpnController.appLog(
-                            "DNS 保护函数未设置 · 系统 DNS 查询可能绕回 VPN 形成自环",
+                        VpnController.appLogThrottled(
+                            "DNS 保护函数未设置 · 查询已放弃 (未保护的 socket 会绕回 VPN)",
                             level = LogLevel.WARNING,
+                            throttleKey = "DNS 保护函数未设置",
                         )
+                        onDnsResponse(queryId, ByteArray(0))
+                        return@submit
                     }
 
                     val socket = DatagramSocket()
                     try {
-                        // 关键：使用 VpnService.protect() 让此 socket 绕过 VPN
-                        val protected = protectSocket?.invoke(socket) ?: false
-                        if (!protected) {
-                            Log.w(TAG, "[$queryId] VpnService.protect() 返回 false，socket 可能仍走 VPN")
+                        // 关键：使用 VpnService.protect() 让此 socket 绕过 VPN。
+                        // 返回 false = socket 仍挂在 VPN 上, 发出去只会打到本机 TUN (自环) 或
+                        // 物理网卡上不存在的上游 → 静默超时, 因此不发送。
+                        if (!protect(socket)) {
+                            Log.w(TAG, "[$queryId] VpnService.protect() 返回 false，socket 仍走 VPN")
                             VpnController.appLogThrottled(
-                                "DNS protect 返回 false · 查询可能绕回 VPN 形成自环 ($dnsServer)",
+                                "DNS protect 失败 · $dnsServer — 查询已放弃 (未保护的 socket 会绕回 VPN)",
                                 level = LogLevel.WARNING,
                                 throttleKey = "DNS protect 失败",
                             )
+                            onDnsResponse(queryId, ByteArray(0))
+                            return@submit
                         }
 
                         socket.soTimeout = CONNECT_TIMEOUT
@@ -974,11 +994,23 @@ class DnsInterceptor
             // 每个类型一个独立 socket: 任一失败不影响另一个, 部分结果照常返回;
             // LinkedHashSet 去重保序 (A 在前)。姿势照抄 sendDnsOverProtectedSocket。
             val out = LinkedHashSet<String>()
+            var protectFailed = false
             for (type in LOCAL_RESOLVE_TYPES) {
                 val socket = DatagramSocket()
                 try {
                     socket.soTimeout = timeoutMs
-                    protectSocket?.invoke(socket)
+                    // protect=false 的 socket 仍走 VPN: 查询会送回本机 TUN 上游 (白名单模式下
+                    // 就是自环), 一个报文都收不到。必须直接放弃 —— 旧实现忽略返回值, 用户看到
+                    // 的是"解析不到 IP", 日志里却没有可归因的细节。
+                    if (protectSocket?.invoke(socket) != true) {
+                        protectFailed = true
+                        VpnController.appLog(
+                            "本地解析不可用 · $name — protect 失败 (查询未发出, 未保护的 socket 会绕回 VPN)" +
+                                " · 上游 $server:$DNS_QUERY_PORT",
+                            level = LogLevel.INFO,
+                        )
+                        break
+                    }
 
                     // Message() + 随机 id + RD (递归请求) —— 与既有查询组包方式一致
                     val message = Message()
@@ -1013,10 +1045,13 @@ class DnsInterceptor
                 }
             }
             if (out.isEmpty()) {
-                VpnController.appLog(
-                    "本地解析无结果 · $name — 上游 $server 无应答 (超时 ${timeoutMs}ms × ${LOCAL_RESOLVE_TYPES.size})",
-                    level = LogLevel.INFO,
-                )
+                // protect 失败时上面已给出成因 (INFO), 不能再补一条"无应答"误导成超时
+                if (!protectFailed) {
+                    VpnController.appLog(
+                        "本地解析无结果 · $name — 上游 $server 无应答 (超时 ${timeoutMs}ms × ${LOCAL_RESOLVE_TYPES.size})",
+                        level = LogLevel.INFO,
+                    )
+                }
             } else {
                 VpnController.appLog("本地解析完成 · $name — ${out.joinToString()}", level = LogLevel.DEBUG)
             }

@@ -6,6 +6,7 @@ import cn.srv0.sshinjector.data.local.AdBlockManager
 import cn.srv0.sshinjector.data.local.AdBlockRemoteState
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +36,10 @@ class AdBlockSettingsViewModel
         // 搜索关键字 (对规则做子串过滤, 仅影响展示与统计)
         private val _query = MutableStateFlow("")
         val query: StateFlow<String> = _query.asStateFlow()
+
+        // 初始读取是否失败: 失败时草稿为空只代表"没读到", 不代表磁盘上没有规则;
+        // 此时 setRules(空) 绝不能落库 null (会把用户已保存的规则抹掉)。
+        private var initialLoadFailed = false
 
         // 过滤后的命中行数 (用于统计)
         val visibleRuleCount: StateFlow<Int> =
@@ -78,9 +83,14 @@ class AdBlockSettingsViewModel
             val saved =
                 try {
                     settingsDataStore.adBlockRules.first().takeIf { it.isNotBlank() }
-                } catch (e: Exception) {
-                    null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 读取失败: 保留空草案供编辑, 但记下"没读到"以免后续保存用空值覆盖磁盘内容。
+                    initialLoadFailed = true
+                    return
                 }
+            initialLoadFailed = false
             _rulesText.value = saved.orEmpty()
         }
 
@@ -94,16 +104,24 @@ class AdBlockSettingsViewModel
         fun setRules(text: String) {
             val trimmed = text.trimEnd('\n')
             viewModelScope.launch {
+                if (initialLoadFailed && trimmed.isBlank()) {
+                    // 初始加载失败时空草案是"没读到"而不是"用户清空": 落库 null 会抹掉磁盘上未知的规则。
+                    // 保持草案 (仍可见可编辑), 等用户写入非空规则或点"恢复内置默认"再解除保护。
+                    _rulesText.value = trimmed
+                    return@launch
+                }
                 settingsDataStore.setAdBlockRules(trimmed.ifBlank { null })
-                _rulesText.value = trimmed.orEmpty()
+                initialLoadFailed = false
+                _rulesText.value = trimmed
             }
         }
 
         /** 恢复内置默认并清除运行时覆盖标记。 */
         fun resetToDefault() {
-            // 清空自定义查漏补缺规则, 回退到远程/内置基础清单。
+            // 清空自定义查漏补缺规则, 回退到远程/内置基础清单 (显式重置, 允许抹掉未知内容)。
             viewModelScope.launch {
                 settingsDataStore.setAdBlockRules(null)
+                initialLoadFailed = false
                 _rulesText.value = ""
             }
         }
@@ -155,14 +173,21 @@ class AdBlockSettingsViewModel
             query: String,
         ): List<String> {
             val needle = query.lowercase()
-            val result = ArrayList<String>()
-            for (line in text.lineSequence()) {
-                val t = line.trim()
-                if (t.isEmpty() || isComment(t)) continue
-                if (needle.isBlank() || t.lowercase().contains(needle)) result.add(t)
-            }
-            return result
+            // 只保留展示上限内的命中行: 本地规则可达上万条, 全量建表 + 逐条 compose 会明显卡顿。
+            // 命中总数由 countRules 单独统计 (不建表), UI 据此提示"命中 N / 共 M"。
+            return text
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !isComment(it) }
+                .filter { needle.isBlank() || it.lowercase().contains(needle) }
+                .take(MAX_FILTERED_LINES)
+                .toList()
         }
 
         private fun isComment(line: String): Boolean = line.startsWith("!") || line.startsWith("[")
+
+        private companion object {
+            /** 搜索命中行的展示上限 (只截断预览, 计数仍为全量)。 */
+            const val MAX_FILTERED_LINES = 200
+        }
     }

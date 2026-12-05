@@ -882,17 +882,6 @@ fun ServerListItem(
                 "Authenticating",
                 "Disconnecting",
             )
-    val infiniteTransition = rememberInfiniteTransition(label = "pulse")
-    val pulseScale by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = if (isTransitioning) 1.2f else 1f,
-        animationSpec =
-            infiniteRepeatable(
-                animation = tween(600, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-        label = "pulseScale",
-    )
     val containerColor by animateColorAsState(
         targetValue =
             when {
@@ -969,11 +958,8 @@ fun ServerListItem(
                     modifier = Modifier.size(48.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp).scale(pulseScale),
-                        color = MaterialTheme.colorScheme.primary,
-                        strokeWidth = 2.dp,
-                    )
+                    // 动画只在这一分支里创建: 空闲行不进无限动画, 不保留动画帧。
+                    PulsingProgressIndicator()
                 }
             } else {
                 TextButton(
@@ -1010,6 +996,30 @@ fun ServerListItem(
             }
         }
     }
+}
+
+/**
+ * 连接过渡态专用的呼吸指示器。刻意作为独立 composable 只在 [isTransitioning]
+ * 分支里调用 —— 空闲行不创建 [rememberInfiniteTransition], 不会持续请求动画帧。
+ */
+@Composable
+private fun PulsingProgressIndicator() {
+    val infiniteTransition = rememberInfiniteTransition(label = "pulse")
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.2f,
+        animationSpec =
+            infiniteRepeatable(
+                animation = tween(600, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+        label = "pulseScale",
+    )
+    CircularProgressIndicator(
+        modifier = Modifier.size(20.dp).scale(pulseScale),
+        color = MaterialTheme.colorScheme.primary,
+        strokeWidth = 2.dp,
+    )
 }
 
 @Composable

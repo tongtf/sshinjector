@@ -62,6 +62,9 @@ fun AdBlockSettingsScreen(
     val query by viewModel.query.collectAsState()
     val visibleCount by viewModel.visibleRuleCount.collectAsState()
     val filteredLines by viewModel.filteredLines.collectAsState()
+    // 命中行预览: ViewModel 已按搜索上限预截断, 这里再兜一层渲染上限 ——
+    // 上千条 Text 一次性 compose 会明显掉帧 (保存/重置语义不受影响)。
+    val matchPreview = remember(filteredLines) { filteredLines.take(FILTERED_MATCH_RENDER_LIMIT) }
 
     val remoteUrl by viewModel.remoteUrl.collectAsState()
     val refreshInterval by viewModel.refreshInterval.collectAsState()
@@ -332,7 +335,7 @@ fun AdBlockSettingsScreen(
                         Spacer(modifier = Modifier.height(4.dp))
                         // 随外层主可滚Column整体滚动; 内部不再嵌套verticalScroll(否则触发 infinite-height crash)
                         Column {
-                            filteredLines.forEach { line ->
+                            matchPreview.forEach { line ->
                                 Text(
                                     text = line,
                                     fontSize = 12.sp,
@@ -340,6 +343,20 @@ fun AdBlockSettingsScreen(
                                     modifier = Modifier.padding(vertical = 2.dp),
                                 )
                             }
+                        }
+                        if (visibleCount > matchPreview.size) {
+                            // 命中过多时只渲染前 N 条, 复用"命中 N / 共 M"文案提示还有多少未展示。
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text =
+                                    stringResource(
+                                        R.string.settings_ad_block_filtered,
+                                        matchPreview.size,
+                                        visibleCount,
+                                    ),
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
@@ -349,6 +366,9 @@ fun AdBlockSettingsScreen(
         }
     }
 }
+
+/** 搜索命中行的渲染上限 (与 ViewModel 的搜索上限同量级); 计数与保存语义不受影响。 */
+private const val FILTERED_MATCH_RENDER_LIMIT = 200
 
 private fun countVisibleRules(text: String): Int {
     var n = 0

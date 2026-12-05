@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.ui.screen.server
 
+import android.os.Looper
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.R
@@ -11,6 +12,10 @@ import cn.srv0.sshinjector.domain.model.ServerProvisionerContract
 import cn.srv0.sshinjector.domain.model.ServerProvisioning
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -91,6 +96,21 @@ class ServerWizardViewModel
         private val _error = MutableSharedFlow<String>(extraBufferCapacity = 1)
         val error = _error.asSharedFlow()
 
+        /**
+         * 保存编排状态。只服务 [onCleared] 的"能不能删向导密钥"判断:
+         * - [SaveState.IN_FLIGHT]: 仓库写可能已经提交、只是 [_saved] 还没置位 (置位在写成功
+         *   之后, 中间有窗口)。销毁时绝不能删别名 —— 删掉的可能是已落库服务器引用的私钥。
+         * - [SaveState.FAILED]: 确定没提交, 可以回收。
+         */
+        private enum class SaveState { IDLE, IN_FLIGHT, COMMITTED, FAILED }
+
+        @Volatile
+        private var saveState = SaveState.IDLE
+
+        /** onCleared 已执行: 在途 save 的失败分支据此补回收 (此后不会再有人重试)。 */
+        @Volatile
+        private var cleared = false
+
         fun setServerName(value: String) {
             _serverName.value = value
         }
@@ -128,15 +148,37 @@ class ServerWizardViewModel
             _result.value = WizardResult.None
         }
 
-        /** 删除向导生成但未落库的 key (幂等)。 */
+        /**
+         * 删除向导生成但未落库的 key (幂等: 别名先摘除, 重复调用不会再删)。
+         *
+         * `deleteKey` 是阻塞的 Keystore + 文件 IO, 不能在主线程同步执行; 也不能挂
+         * `viewModelScope` —— [onCleared] 时它已被取消, 清理会静默不执行。
+         * 非主线程调用 (单元测试 / 已在线程池上) 就地执行, 便于观察结果。
+         */
         private fun discardProvisionAlias() {
-            provisionAlias?.let { runCatching { keyManager.deleteKey(it) } }
+            val alias = provisionAlias ?: return
             provisionAlias = null
+            val delete = { runCatching { keyManager.deleteKey(alias) } }
+            if (isMainThread()) {
+                keyCleanupScope.launch { delete() }
+            } else {
+                delete()
+            }
+        }
+
+        private fun isMainThread(): Boolean {
+            val looper = Looper.myLooper() ?: return false
+            return looper == Looper.getMainLooper()
         }
 
         override fun onCleared() {
-            // 用户放弃向导 (未 save) 时不留无主密钥; 已保存的由服务器引用, 不能删
-            if (!_saved.value) discardProvisionAlias()
+            cleared = true
+            // 用户放弃向导 (未 save) 时不留无主密钥; 已保存 / 保存可能已提交 (IN_FLIGHT) 的
+            // 绝不能删: 仓库写成功与 _saved 置位之间有窗口, 期间销毁会删掉已落库服务器
+            // 引用的密钥 (该服务器此后永久无法认证)。
+            if (!_saved.value && saveState != SaveState.IN_FLIGHT && saveState != SaveState.COMMITTED) {
+                discardProvisionAlias()
+            }
             // 登录密码只服务本次 provisioning: 不随 ViewModel 继续留在内存 (页面也在 collect)
             _loginPassword.value = ""
             super.onCleared()
@@ -271,7 +313,8 @@ class ServerWizardViewModel
 
         /** 保存服务器（username 固定为隧道账号，keyAlias 来自向导生成的密钥） */
         fun save(onDone: () -> Unit) {
-            if (_saved.value) return
+            // 已保存, 或上一次写入仍在途: 不重复提交 (失败后允许重试)
+            if (_saved.value || saveState == SaveState.IN_FLIGHT) return
             val alias =
                 (_result.value as? WizardResult.Success)?.keyAlias
                     ?: (_result.value as? WizardResult.LocalOnly)?.keyAlias
@@ -279,6 +322,7 @@ class ServerWizardViewModel
             val account =
                 (_result.value as? WizardResult.Success)?.account
                     ?: ServerProvisioning.TUNNEL_ACCOUNT
+            saveState = SaveState.IN_FLIGHT
             viewModelScope.launch {
                 try {
                     serverRepository.saveServerEdit(
@@ -294,16 +338,31 @@ class ServerWizardViewModel
                         ),
                         setAsDefault = false,
                     )
+                } catch (e: CancellationException) {
+                    // 页面销毁取消: 写是否已提交未知 → 状态留在 IN_FLIGHT, onCleared 保守不删别名
+                    throw e
                 } catch (e: Exception) {
                     // 加密失败不降级为明文——保存中止并提示重试，绝不落明文
+                    saveState = SaveState.FAILED
                     _error.tryEmit("加密失败，请重试: ${e.message}")
+                    // 向导已关闭: 不会再有重试, 这个别名永远不会被引用 → 回收
+                    if (cleared) discardProvisionAlias()
                     return@launch
                 }
+                saveState = SaveState.COMMITTED
                 _saved.value = true
                 // 保存成功后凭证使命结束, 不留在内存
                 _loginPassword.value = ""
                 onDone()
             }
+        }
+
+        private companion object {
+            /**
+             * 独立的清理 scope: onCleared 时 viewModelScope 已取消, 但未落库的向导密钥
+             * 仍必须删掉。进程级、不随页面销毁取消, best-effort。
+             */
+            val keyCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         }
     }
 

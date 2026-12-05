@@ -153,14 +153,21 @@ class AdBlockManager
                     writeChecksum(decoded)
                     AdBlockRemoteState.Ready(decoded, now).also { _state.value = it }
                 }
+            } catch (e: CancellationException) {
+                // 取消不是失败: 不能把状态改成 Error (更不能走缓存回退), 必须原样上抛。
+                throw e
             } catch (e: IOException) {
                 // Network failure (reset/timeout/DNS): fall back to the verified local cache, not the raw socket error.
                 val state = fallbackToCached() ?: AdBlockRemoteState.Error("网络不可达，暂时无法刷新广告规则")
                 _state.value = state
                 state
             } catch (e: Exception) {
-                // Content-level problem (empty / HTML / no valid rules): report clearly, never degrade.
-                AdBlockRemoteState.Error(e.message ?: "远程刷新失败").also { _state.value = it }
+                // 内容层问题 (空/HTML/无有效规则) 同样不能丢掉已校验过的本地缓存:
+                // 有缓存就继续用 (Ready), 只有完全没有可用缓存时才报错。否则 currentRules() 变 null,
+                // VpnController 会静默回退内置清单, 用户配置的远程规则一直失效到下次刷新成功。
+                val state = fallbackToCached() ?: AdBlockRemoteState.Error(e.message ?: "远程刷新失败")
+                _state.value = state
+                state
             }
         }
 

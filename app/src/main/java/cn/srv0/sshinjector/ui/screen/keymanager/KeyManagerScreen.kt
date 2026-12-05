@@ -137,8 +137,8 @@ fun KeyManagerScreen(
                     .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            if (activeKey != null) {
-                val key = activeKey!!
+            val key = activeKey
+            if (key != null) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -359,6 +359,8 @@ fun KeyManagerScreen(
                                 createdAt = key.createdAt,
                                 kind = key.kind,
                                 isBiometricProtected = key.isBiometricProtected,
+                                isActive = key.alias == activeKey?.alias,
+                                onSelect = { viewModel.selectKey(key.alias) },
                                 onCopy = {
                                     val success =
                                         viewModel.copyPublicKey(
@@ -452,14 +454,15 @@ fun KeyManagerScreen(
                     Button(
                         onClick = {
                             guard {
-                                viewModel.deleteKey(keyToDelete)
+                                val alias = keyToDelete
                                 showDeleteDialog = false
-                                val msg =
-                                    context.resources.getString(
-                                        R.string.key_deleted,
-                                    )
                                 scope.launch {
-                                    snackbarHostState.showSnackbar(msg)
+                                    // 只有真正删除成功才提示; 失败已由 error 流弹出。
+                                    if (viewModel.deleteKey(alias).await()) {
+                                        snackbarHostState.showSnackbar(
+                                            context.resources.getString(R.string.key_deleted),
+                                        )
+                                    }
                                 }
                             }
                         },
@@ -489,14 +492,14 @@ fun KeyManagerScreen(
                     Button(
                         onClick = {
                             guard {
-                                viewModel.deleteAllKeys()
                                 showDeleteAllDialog = false
-                                val msg =
-                                    context.resources.getString(
-                                        R.string.key_cleared_all,
-                                    )
                                 scope.launch {
-                                    snackbarHostState.showSnackbar(msg)
+                                    // 只有真正删除成功才提示; 失败已由 error 流弹出。
+                                    if (viewModel.deleteAllKeys().await()) {
+                                        snackbarHostState.showSnackbar(
+                                            context.resources.getString(R.string.key_cleared_all),
+                                        )
+                                    }
                                 }
                             }
                         },
@@ -527,11 +530,21 @@ fun KeyListItem(
     isBiometricProtected: Boolean,
     onCopy: () -> Unit,
     onDelete: () -> Unit,
+    isActive: Boolean = false,
+    onSelect: () -> Unit = {},
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clickable { onSelect() },
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+        color =
+            if (isActive) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
+            },
     ) {
         Row(
             modifier =

@@ -9,6 +9,7 @@ import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.usecase.ServerDeleter
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -148,8 +149,15 @@ class ServerEditViewModel
         ) {
             if (serverId == -1L) return
             viewModelScope.launch {
-                val config = serverRepository.getServerById(serverId)
-                config?.let { onLoaded(it) }
+                try {
+                    val config = serverRepository.getServerById(serverId)
+                    config?.let { onLoaded(it) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 读失败 (Room 关闭/迁移异常/Keystore 解密失败) 只提示, 不让页面崩
+                    _error.tryEmit(e.message ?: "读取服务器配置失败")
+                }
             }
         }
 
@@ -179,7 +187,17 @@ class ServerEditViewModel
             onDone: () -> Unit,
         ) {
             viewModelScope.launch {
-                serverDeleter.delete(serverId)
+                try {
+                    serverDeleter.delete(serverId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Room/Keystore 失败时不能让异常逃出 viewModelScope (进程崩溃 +
+                    // onDone 永不触发 → 列表页一直停在"删除中")。与 save() 同口径:
+                    // 提示原因并中止, 只有真正删掉才回调。
+                    _error.tryEmit(e.message ?: "删除失败")
+                    return@launch
+                }
                 onDone()
             }
         }

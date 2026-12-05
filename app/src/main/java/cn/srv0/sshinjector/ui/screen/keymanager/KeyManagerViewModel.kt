@@ -10,7 +10,9 @@ import cn.srv0.sshinjector.data.remote.ssh.KeyKind
 import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -72,8 +74,10 @@ class KeyManagerViewModel
                             }
                         }
                     }
+                val previousAlias = _activeKey.value?.alias
                 _keys.value = list
-                _activeKey.value = list.firstOrNull()
+                // 当前选中项仍在列表里就保留; 被删除或首次加载时回落到第一把密钥。
+                _activeKey.value = list.firstOrNull { it.alias == previousAlias } ?: list.firstOrNull()
             } catch (e: Exception) {
                 _error.tryEmit("读取密钥列表失败: ${e.message}")
             }
@@ -127,27 +131,40 @@ class KeyManagerViewModel
             }
         }
 
-        fun deleteKey(alias: String) {
-            viewModelScope.launch {
+        /** 选中一把密钥作为「当前密钥」; alias 不在列表里时保持原选择。 */
+        fun selectKey(alias: String) {
+            val key = _keys.value.firstOrNull { it.alias == alias } ?: return
+            _activeKey.value = key
+        }
+
+        /**
+         * 删除单把密钥。返回 [Deferred] 让调用方等到真正成功后再提示;
+         * 失败已通过 [error] 上报, 这里只返回 false, 不额外弹成功。
+         */
+        fun deleteKey(alias: String): Deferred<Boolean> =
+            viewModelScope.async {
                 try {
                     withContext(Dispatchers.IO) { keyManager.deleteKey(alias) }
                     refreshNow()
+                    true
                 } catch (e: Exception) {
                     _error.tryEmit("删除失败: ${e.message}")
+                    false
                 }
             }
-        }
 
-        fun deleteAllKeys() {
-            viewModelScope.launch {
+        /** 删除全部密钥; 语义同 [deleteKey]。 */
+        fun deleteAllKeys(): Deferred<Boolean> =
+            viewModelScope.async {
                 try {
                     withContext(Dispatchers.IO) { keyManager.deleteAllKeys() }
                     refreshNow()
+                    true
                 } catch (e: Exception) {
                     _error.tryEmit("删除失败: ${e.message}")
+                    false
                 }
             }
-        }
 
         fun copyPublicKey(text: String): Boolean =
             try {
