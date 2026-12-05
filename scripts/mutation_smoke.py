@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """变异冒烟测试 (mutation smoke)。
 
-对**已提交的 HEAD** 在临时 worktree 里定点改坏 3 处关键生产逻辑, 断言对应用例必须变红。
+对**已提交的 HEAD** 在临时 worktree 里定点改坏若干处关键生产逻辑, 断言对应用例必须变红。
 与 PIT 的区别: 不追求覆盖率/全量变异, 只验证"这几条最贵的防线真的在拦人"。
 适合 nightly / 手动, 不放在 PR 快路径。
 
@@ -40,6 +40,27 @@ MUTATIONS = [
         "!changed -> RoutingApplyFeedback(RoutingApplyOutcome.UNCHANGED, canUndo = false)",
         "!changed && enabled -> RoutingApplyFeedback(RoutingApplyOutcome.UNCHANGED, canUndo = false)",
         "*RoutingApplyFeedbackTest*",
+    ),
+    (
+        "Pool-fail reconnect backoff boundary",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/PoolFailReconnectDecision.kt",
+        "return if (elapsedMs >= backoffMs) {",
+        "return if (elapsedMs > backoffMs) {",
+        "*PoolFailReconnectPolicyTest*",
+    ),
+    (
+        "SessionTeardown drop after-tunnel usage flush",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/SessionTeardown.kt",
+        "step(STEP_FLUSH_AFTER) { flushUsage() }",
+        "// mutation: after-tunnel usage flush dropped",
+        "*SessionTeardownTest*",
+    ),
+    (
+        "Channel candidate stalled-session demotion",
+        "app/src/main/java/cn/srv0/sshinjector/data/remote/ssh/ChannelCandidateOrdering.kt",
+        "{ ChannelOpenBudget.isRecentlyStalled(it.lastOpenStallAtMs, nowMs) },",
+        "{ false },",
+        "*ChannelCandidateOrderingTest*",
     ),
 ]
 
