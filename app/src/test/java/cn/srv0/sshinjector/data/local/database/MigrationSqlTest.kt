@@ -1,6 +1,7 @@
 package cn.srv0.sshinjector.data.local.database
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -146,11 +147,52 @@ class MigrationSqlTest {
     }
 
     @Test
+    fun `v3 to v4 rebuild matches the exported schema and keeps existing rows`() {
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { connection ->
+            val createSql =
+                parseTables(schemaFile(3).readText())
+                    .first { it.first == "servers" }
+                    .second
+                    .replace(TABLE_NAME_PLACEHOLDER, "servers")
+            connection.createStatement().use { it.execute(createSql) }
+            connection.createStatement().use {
+                it.execute(
+                    "INSERT INTO `servers` (`name`,`host`,`port`,`username`,`keyAlias`,`keyAlgorithm`," +
+                        "`isActive`,`mtu`,`keepAliveInterval`,`enableIPv6`,`dnsMode`,`remoteDnsServer`," +
+                        "`tunnelType`,`createdAt`,`updatedAt`) VALUES " +
+                        "('n','example.com',22,'u','k','ECDSA_P256',0,1500,30,1,'REMOTE','','socks5',1,2)",
+                )
+            }
+
+            // 库已经是 v3 (含 tunnelType/tunnelConfigJson), 只需跑 3→4
+            run(connection, MigrationSql.M3_4)
+
+            val cols = columns(connection, "servers")
+            assertTrue("v4 必须有 socksPort", cols.contains("socksPort"))
+            assertFalse("v4 不得再保留 tunnelType", cols.contains("tunnelType"))
+            assertFalse("v4 不得再保留 tunnelConfigJson", cols.contains("tunnelConfigJson"))
+            connection.createStatement().use { statement ->
+                statement.executeQuery("SELECT `name`, `socksPort` FROM `servers`").use { rows ->
+                    assertTrue(rows.next())
+                    assertEquals("n", rows.getString("name"))
+                    assertEquals(1080, rows.getInt("socksPort"))
+                }
+            }
+        }
+    }
+
+    @Test
     fun `newSyntaxIsNotUsedInRecentMigrations`() {
         // Android 13 的 SQLite 是 3.32: 3.35 才有的 DROP COLUMN / STRICT / RETURNING 会直接
         // 报语法错 (升级崩在用户手机上, 无补救)。开发机的 3.47 不报, 所以只能靠文本守卫。
         val forbidden = listOf("DROP COLUMN", "STRICT", "RETURNING")
-        val recent = mapOf("M5_6" to MigrationSql.M5_6, "M6_7" to MigrationSql.M6_7)
+        val recent =
+            mapOf(
+                "M2_3" to MigrationSql.M2_3,
+                "M3_4" to MigrationSql.M3_4,
+                "M5_6" to MigrationSql.M5_6,
+                "M6_7" to MigrationSql.M6_7,
+            )
         for ((name, statements) in recent) {
             for (sql in statements) {
                 val normalized = sql.uppercase()

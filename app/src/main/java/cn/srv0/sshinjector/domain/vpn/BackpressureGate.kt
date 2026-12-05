@@ -3,6 +3,7 @@ package cn.srv0.sshinjector.domain.vpn
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import java.util.ArrayDeque
 
 /**
  * 出向背压闸 (Channel + 连接级单槽挂起): 生产者 [enqueue] 双检 trySend,
@@ -33,31 +34,45 @@ internal class BackpressureGate(
 
     @Volatile private var full = false
 
-    /** 写协程消费入口: 无数据时挂起 (不占线程)。 */
-    val outgoing: ReceiveChannel<ByteArray>
-        get() = channel
+    /**
+     * 单槽被占用后, 后来的数据进这个锁内后备队列 (而不是覆盖 pending 造成静默丢字节)。
+     * 闸已挂起时调用方会暂停 OP_READ, 因此正常路径下最多只有来自 sshIoDispatcher 的
+     * 预连接数据和本线程尚未消费的数据, 不会无界增长。
+     */
+    private val backlog = ArrayDeque<ByteArray>()
 
     /** 单槽当前是否挂起中 (仅测试/诊断用)。 */
     val isBlocked: Boolean
         get() = full
 
+    /** 写协程消费入口: 无数据时挂起 (不占线程)。 */
+    val outgoing: ReceiveChannel<ByteArray>
+        get() = channel
+
     /**
      * 出向入队: 双检 trySend, 失败时锁内挂单槽 + 触发背压回调。
-     * 返回 true = 数据已进 Channel; false = 已挂单槽 (仍不丢)。
+     * 返回 true = 数据已进 Channel; false = 已挂单槽/后备队列 (仍不丢)。
      */
     fun enqueue(data: ByteArray): Boolean {
-        if (channel.trySend(data).isSuccess) return true
+        // full 时必须走锁内分支: 否则后到数据会越过已挂起的旧数据 (字节流乱序)
+        if (!full && channel.trySend(data).isSuccess) return true
         synchronized(lock) {
-            if (channel.trySend(data).isSuccess) return true
-            pending = data
+            if (!full && channel.trySend(data).isSuccess) return true
+            val wasFull = full
+            if (pending != null || backlog.isNotEmpty()) {
+                backlog.addLast(data)
+            } else {
+                pending = data
+            }
             full = true
-            onBlocked()
+            // 只在"首次挂起"时暂停本地读; 后续入队不重复触发回调
+            if (!wasFull) onBlocked()
         }
         return false
     }
 
     /**
-     * 写协程腾出空间后: 锁内回填单槽, 成功后解除背压。
+     * 写协程腾出空间后: 锁内先回填单槽 (最旧), 再按 FIFO 回填后备队列。
      * Channel 仍满时保持挂起, 下次消费后再试 (由调用方循环调用)。
      */
     fun resumeIfSpace() {
@@ -68,8 +83,12 @@ internal class BackpressureGate(
                 if (!channel.trySend(p).isSuccess) return
                 pending = null
             }
-            full = false
-            onResumed()
+            while (backlog.isNotEmpty()) {
+                if (!channel.trySend(backlog.first()).isSuccess) break
+                backlog.removeFirst()
+            }
+            full = pending != null || backlog.isNotEmpty()
+            if (!full) onResumed()
         }
     }
 }

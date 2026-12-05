@@ -5,7 +5,7 @@
     "cn.srv0.sshinjector.data.local": 0.2831,
     "cn.srv0.sshinjector.data.local.converter": 1.0,
     "cn.srv0.sshinjector.data.local.dao": 0.0,
-    "cn.srv0.sshinjector.data.local.database": 0.096,
+    "cn.srv0.sshinjector.data.local.database": 0.115,
     "cn.srv0.sshinjector.data.local.entity": 0.8507,
     "cn.srv0.sshinjector.data.local.preferences": 0.1167,
     "cn.srv0.sshinjector.data.remote.config": 0.8707,
