@@ -1226,29 +1226,22 @@ class JschSshClient
             candidates: List<PooledSession>,
             domain: String,
             timeoutMs: Long,
-        ): RemoteResolveOutcome {
-            val deadlineAt = System.currentTimeMillis() + timeoutMs
-            var lastDetail = "无可用候选"
-            for (pooled in candidates) {
-                for (server in REMOTE_RESOLVE_DNS_SERVERS) {
-                    val left = deadlineAt - System.currentTimeMillis()
-                    if (left <= 0) return RemoteResolveOutcome.Failed("总预算 ${timeoutMs}ms 用尽 ($lastDetail)")
-                    val attemptMs = minOf(left, REMOTE_RESOLVE_ATTEMPT_MS)
-                    val probe =
-                        pooled.scope.async(Dispatchers.IO) {
-                            runDnsLookup(pooled, server, domain, attemptMs)
-                        }
-                    // 给执行体一点余量, 让它自己先到点并给出人话原因 (撑满 = 真黑洞)
-                    when (val outcome = awaitOrCancel(probe, attemptMs + REMOTE_RESOLVE_AWAIT_SLACK_MS)) {
-                        null -> return RemoteResolveOutcome.Failed("查询无响应 ($server 撑满 ${attemptMs}ms)")
-                        is RemoteResolveOutcome.Ok -> return outcome
-                        is RemoteResolveOutcome.Unavailable -> lastDetail = outcome.detail
-                        is RemoteResolveOutcome.Failed -> return outcome
+        ): RemoteResolveOutcome =
+            // 遍历/预算/归因全在纯逻辑 RemoteResolvePlanner (有 JVM 单测); 这里只做真实 I/O。
+            RemoteResolvePlanner.resolve(
+                candidateCount = candidates.size,
+                dnsServers = REMOTE_RESOLVE_DNS_SERVERS,
+                totalTimeoutMs = timeoutMs,
+                attemptTimeoutMs = REMOTE_RESOLVE_ATTEMPT_MS,
+            ) { index, server, attemptMs ->
+                val pooled = candidates[index]
+                val probe =
+                    pooled.scope.async(Dispatchers.IO) {
+                        runDnsLookup(pooled, server, domain, attemptMs)
                     }
-                }
+                // 给执行体一点余量, 让它自己先到点并给出人话原因 (撑满 = 真黑洞)
+                awaitOrCancel(probe, attemptMs + REMOTE_RESOLVE_AWAIT_SLACK_MS)
             }
-            return RemoteResolveOutcome.Unavailable(lastDetail)
-        }
 
         /**
          * 一次 DNS over TCP 查询 (**阻塞**: 只允许在 `Dispatchers.IO` 上跑, 与 [verifySessionRoundTrip] 一致)。
