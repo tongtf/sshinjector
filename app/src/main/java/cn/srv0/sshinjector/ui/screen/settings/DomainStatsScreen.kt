@@ -52,6 +52,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,7 +95,9 @@ fun DomainStatsScreen(
 ) {
     val state by viewModel.state.collectAsState()
     val context = LocalContext.current
-    var expanded by remember { mutableStateOf<String?>(null) }
+    // 展开的域名 (行内详情) 用 rememberSaveable: 旋转后不该把用户展开的那一行收起来。
+    // 菜单/确认弹窗/出口下拉都是瞬时交互态, 保持普通 remember (旋转即收起, 不恢复)。
+    var expanded by rememberSaveable { mutableStateOf<String?>(null) }
     var showMore by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     val snackbarHost = remember { SnackbarHostState() }

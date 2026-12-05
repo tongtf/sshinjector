@@ -28,6 +28,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
@@ -55,9 +57,18 @@ fun AdBlockSettingsScreen(
     viewModel: AdBlockSettingsViewModel = hiltViewModel(),
 ) {
     val rules by viewModel.rulesText.collectAsState()
-    var draft by remember { mutableStateOf(rules) }
+    // 规则草稿: 未保存的编辑要熬过旋转 (rememberSaveable), 但这是自由文本编辑器, 粘贴上万行时
+    // 直接进 saved state 会撞 Binder 事务上限 (~1MB) → TransactionTooLargeException; 故用
+    // 有上限的 Saver (超限只丢草稿不崩)。
+    var draft by rememberSaveable(stateSaver = RuleDraftSaver) { mutableStateOf(rules) }
+    // 记录"上次已同步的持久值": 旋转后首次组合不能用持久值覆盖已恢复的草稿;
+    // 只有持久值真的变化 (保存/恢复默认/外部写入) 才回写。
+    var lastSyncedRules by remember { mutableStateOf(rules) }
     LaunchedEffect(rules) {
-        draft = rules
+        if (rules != lastSyncedRules) {
+            lastSyncedRules = rules
+            draft = rules
+        }
     }
     val query by viewModel.query.collectAsState()
     val visibleCount by viewModel.visibleRuleCount.collectAsState()
@@ -70,16 +81,25 @@ fun AdBlockSettingsScreen(
     val refreshInterval by viewModel.refreshInterval.collectAsState()
     val remoteState by viewModel.remoteState.collectAsState()
     val remoteText by viewModel.remoteText.collectAsState()
-    var urlInput by remember { mutableStateOf(remoteUrl) }
+    // 远程 URL 草稿用 rememberSaveable: 旋转后未保存的输入不丢; lastSyncedRemoteUrl 记录
+    // "上次已同步过的持久值", 只有持久值真变化且草稿未被用户改过时才回写 (与 DomainListSettingsScreen 同款守卫)。
+    var urlInput by rememberSaveable { mutableStateOf(remoteUrl) }
+    var lastSyncedRemoteUrl by rememberSaveable { mutableStateOf(remoteUrl) }
     LaunchedEffect(remoteUrl) {
-        urlInput = remoteUrl
+        if (remoteUrl != lastSyncedRemoteUrl) {
+            val draftUnmodified = urlInput == lastSyncedRemoteUrl
+            lastSyncedRemoteUrl = remoteUrl
+            if (draftUnmodified) urlInput = remoteUrl
+        }
     }
     // 刷新间隔输入框: 编辑期间本地文本是唯一来源, 只在 IME 完成/失焦时提交并夹到 [MIN, MAX];
     // lastPersistedInterval 区分"自己刚写入的值"与外部变更, 避免持久值回流把正在输入的内容改写。
+    // 输入文本与 lastPersistedInterval 都用 rememberSaveable, 旋转后草稿与"已同步"基线一起恢复,
+    // 于是 LaunchedEffect 不会把未提交的输入当成外部变更冲掉。
     val minIntervalMinutes = SettingsDataStore.MIN_ADBLOCK_REFRESH_MINUTES.toInt()
     val maxIntervalMinutes = SettingsDataStore.MAX_ADBLOCK_REFRESH_MINUTES.toInt()
-    var intervalInput by remember { mutableStateOf(refreshInterval.toString()) }
-    var lastPersistedInterval by remember { mutableStateOf(refreshInterval) }
+    var intervalInput by rememberSaveable { mutableStateOf(refreshInterval.toString()) }
+    var lastPersistedInterval by rememberSaveable { mutableStateOf(refreshInterval) }
     var intervalFocused by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
 
@@ -107,7 +127,8 @@ fun AdBlockSettingsScreen(
     val totalRules =
         remember(rules, remoteText) { countVisibleRules(rules) + countVisibleRules(remoteText) }
 
-    var showHelp by remember { mutableStateOf(false) }
+    // 帮助卡片展开/收起: 旋转后保持
+    var showHelp by rememberSaveable { mutableStateOf(false) }
 
     val showHints = rememberFieldHintsEnabled()
 
@@ -369,6 +390,19 @@ fun AdBlockSettingsScreen(
 
 /** 搜索命中行的渲染上限 (与 ViewModel 的搜索上限同量级); 计数与保存语义不受影响。 */
 private const val FILTERED_MATCH_RENDER_LIMIT = 200
+
+/** 规则草稿可进 saved state 的最大长度 (字符): 再大就有撞 Binder 事务上限的风险, 宁可不保存。 */
+private const val MAX_SAVED_DRAFT_CHARS = 100_000
+
+/**
+ * 规则草稿的 saved-state 编码: 超过 [MAX_SAVED_DRAFT_CHARS] 返回 null (= 本次不保存),
+ * 旋转/进程重建后草稿回落到持久值 `rules`, 但不会因 `TransactionTooLargeException` 崩溃。
+ */
+private val RuleDraftSaver =
+    Saver<String, String>(
+        save = { if (it.length <= MAX_SAVED_DRAFT_CHARS) it else null },
+        restore = { it },
+    )
 
 private fun countVisibleRules(text: String): Int {
     var n = 0

@@ -99,13 +99,23 @@ fun SettingsScreen(
     var showKeepAliveInput by remember { mutableStateOf(false) }
     // 滑杆位置只在本地状态里跟手, 松手 (onValueChangeFinished) 才落 DataStore ——
     // 旧实现每帧拖拽 (~60/s) 都 DataStore.edit + 重组。
-    var mtuSliderPosition by remember { mutableFloatStateOf((mtu ?: 1500).toFloat()) }
-    var keepAliveSliderPosition by remember { mutableFloatStateOf((keepAlive ?: 30).toFloat()) }
+    // 位置本身是未提交的草稿 (旋转/进程重建后应保留), 所以走 rememberSaveable;
+    // lastSynced* 记录"已同步过的持久值", 首次组合 (含恢复后) 不覆盖草稿, 只有持久值真的变了才回写。
+    var mtuSliderPosition by rememberSaveable { mutableFloatStateOf((mtu ?: 1500).toFloat()) }
+    var keepAliveSliderPosition by rememberSaveable { mutableFloatStateOf((keepAlive ?: 30).toFloat()) }
+    var lastSyncedMtu by rememberSaveable { mutableStateOf(mtu) }
+    var lastSyncedKeepAlive by rememberSaveable { mutableStateOf(keepAlive) }
     LaunchedEffect(mtu) {
-        mtuSliderPosition = (mtu ?: 1500).coerceIn(576, 1500).toFloat()
+        if (mtu != lastSyncedMtu) {
+            lastSyncedMtu = mtu
+            mtuSliderPosition = (mtu ?: 1500).coerceIn(576, 1500).toFloat()
+        }
     }
     LaunchedEffect(keepAlive) {
-        keepAliveSliderPosition = (keepAlive ?: 30).coerceIn(0, 3600).toFloat()
+        if (keepAlive != lastSyncedKeepAlive) {
+            lastSyncedKeepAlive = keepAlive
+            keepAliveSliderPosition = (keepAlive ?: 30).coerceIn(0, 3600).toFloat()
+        }
     }
     // probe URL 草稿: 只在失焦/初始时与存储同步 — 旧实现每敲一键写一次 DataStore 且立即
     // 生效, 半截 URL 会让 ConnectivityProber 误判 invalid endpoint → 2 连败降级显示"连接异常"。
@@ -113,10 +123,15 @@ fun SettingsScreen(
     var probeDraft by rememberSaveable { mutableStateOf(probeUrl ?: "") }
     var probeFocused by remember { mutableStateOf(false) }
     var probeError by rememberSaveable { mutableStateOf(false) }
+    // lastSyncedProbeUrl = 上次已同步过的持久值: 旋转/进程重建后首次组合不覆盖已恢复的草稿,
+    // 只有持久值真的变化、且草稿没被用户改过时才回写 (与 DomainListSettingsScreen 同款守卫)。
+    var lastSyncedProbeUrl by rememberSaveable { mutableStateOf(probeUrl ?: "") }
     LaunchedEffect(probeUrl) {
-        if (!probeFocused) {
-            val stored = probeUrl ?: ""
-            if (probeDraft != stored) {
+        val stored = probeUrl ?: ""
+        if (stored != lastSyncedProbeUrl) {
+            val draftUnmodified = probeDraft == lastSyncedProbeUrl
+            lastSyncedProbeUrl = stored
+            if (draftUnmodified) {
                 probeDraft = stored
                 probeError = false
             }

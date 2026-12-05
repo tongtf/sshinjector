@@ -275,33 +275,46 @@ class ServerProvisioner
                     "$sudoPrefix $command"
                 }
             // sudo -S 需要从 stdin 首行读密码；将密码置于实际数据之前，避免 sudo 误读数据。
-            val effectiveStdin =
-                if (sudoPrefix == SUDO_WITH_PASSWORD) {
-                    val pass = login.password.orEmpty().toByteArray(Charsets.UTF_8)
-                    val nl = byteArrayOf('\n'.code.toByte())
-                    val prefix = ByteArray(pass.size + nl.size)
-                    System.arraycopy(pass, 0, prefix, 0, pass.size)
-                    System.arraycopy(nl, 0, prefix, pass.size, nl.size)
-                    if (stdin != null) {
-                        prefix + stdin
+            // 密码是登录口令的内存副本: 与 JSch 侧 (`execSingleShot` 的 passwordBytes) 一致,
+            // 无论成功/取消/异常都在 finally 里清零。[login.password] 是 String (不可清零),
+            // 不在本函数范围内; 调用方传入的 [stdin] 不归本函数所有, 不得改写。
+            var pass: ByteArray? = null
+            var generatedStdin: ByteArray? = null
+            try {
+                val effectiveStdin =
+                    if (sudoPrefix == SUDO_WITH_PASSWORD) {
+                        val passBytes = login.password.orEmpty().toByteArray(Charsets.UTF_8)
+                        pass = passBytes
+                        val data = stdin
+                        // 直接分配最终数组 (密码行 + 可选数据), 不产生只含密码的中间副本
+                        val target = ByteArray(passBytes.size + 1 + (data?.size ?: 0))
+                        System.arraycopy(passBytes, 0, target, 0, passBytes.size)
+                        target[passBytes.size] = '\n'.code.toByte()
+                        if (data != null) {
+                            System.arraycopy(data, 0, target, passBytes.size + 1, data.size)
+                        }
+                        generatedStdin = target
+                        target
                     } else {
-                        prefix
+                        stdin
                     }
-                } else {
-                    stdin
-                }
-            return commandExecutor.execSingleShot(
-                target =
-                    SshConnectionTarget(
-                        host = login.host,
-                        port = login.port,
-                        username = login.username,
-                        password = login.password,
-                        keyAlias = null,
-                    ),
-                stdinData = effectiveStdin,
-                command = effective,
-            )
+                return commandExecutor.execSingleShot(
+                    target =
+                        SshConnectionTarget(
+                            host = login.host,
+                            port = login.port,
+                            username = login.username,
+                            password = login.password,
+                            keyAlias = null,
+                        ),
+                    stdinData = effectiveStdin,
+                    command = effective,
+                )
+            } finally {
+                pass?.fill(0)
+                // 本函数构造的 stdin 副本 (含密码行) 用完即清; 只有当它是我们自己分配的数组时才清
+                generatedStdin?.fill(0)
+            }
         }
 
         private companion object {

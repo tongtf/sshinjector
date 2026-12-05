@@ -1149,6 +1149,9 @@ class JschSshClient
                         // connect 能等到通道建立并收到收发 = 真正的往返证据 (exit-status 不必等,
                         // 'true' 在部分受限 shell 上拿不到, 但通道能开就足以证明会话活着)
                         ROUND_TRIP_OK
+                    } catch (e: CancellationException) {
+                        // 探针被取消 (会话重建/上层超时): 不能把它折算成一次"探活失败"
+                        throw e
                     } catch (e: Exception) {
                         Log.w(TAG, "round-trip heartbeat failed: ${e.message}")
                         // 撑到慢失败阈值 = 服务器没回应 (黑洞); 秒级被拒 = 服务器不支持 exec。
@@ -1973,6 +1976,9 @@ class JschSshClient
                     }
                     val exitCode = exec.exitStatus
                     ExecResult(exitCode, stdout.toString(Charsets.UTF_8.name()), stderr.toString(Charsets.UTF_8.name()))
+                } catch (e: CancellationException) {
+                    // withContext(Dispatchers.IO) 的取消不能被折成 ExecResult(-1, …, "exec failed")
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "execSingleShot failed: ${e.message}")
                     ExecResult(-1, "", e.message ?: "exec failed")

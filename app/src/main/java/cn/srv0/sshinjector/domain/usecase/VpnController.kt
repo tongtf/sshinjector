@@ -264,6 +264,9 @@ class VpnController
         private suspend fun readRules(reader: suspend () -> String): String? =
             try {
                 reader().takeIf { it.isNotBlank() }
+            } catch (e: CancellationException) {
+                // Flow.first() 是挂起点: 取消必须原样上抛, 不能被当成"读取失败"吞掉
+                throw e
             } catch (e: Exception) {
                 Log.w("VpnController", "读取广告规则失败: ${e.message}")
                 null
@@ -288,6 +291,9 @@ class VpnController
             try {
                 adBlocker.setMatcher(loadAdBlockRules())
                 addLog("广告名单已重载 — 命中规则即时生效 (无需重连)", LogLevel.INFO)
+            } catch (e: CancellationException) {
+                // loadAdBlockRules 会在挂起点读取 DataStore: 取消不能被记成"重载失败"
+                throw e
             } catch (e: Exception) {
                 addLog("广告名单重载失败 — ${e.message}", LogLevel.WARNING)
             }
@@ -683,6 +689,9 @@ class VpnController
                         try {
                             adBlocker.setMatcher(loadAdBlockRules())
                             addLog("广告过滤规则已加载", LogLevel.INFO)
+                        } catch (e: CancellationException) {
+                            // 会话被取消/重建时 loadAdBlockRules 会抛出取消, 不能降级成"加载失败"
+                            throw e
                         } catch (e: Exception) {
                             addLog(
                                 "广告规则加载失败, 将仅使用可用清单: ${e.message}",
@@ -815,6 +824,9 @@ class VpnController
             val server =
                 try {
                     serverRepository.getServerById(exit.serverId)
+                } catch (e: CancellationException) {
+                    // Room 挂起查询: 会话取消不能被当成"读取服务器失败"而继续建出口
+                    throw e
                 } catch (e: Exception) {
                     addLog("出口 ${exit.name} 跳过 · 读取服务器失败 (${e.message})", LogLevel.WARNING)
                     null
@@ -1821,6 +1833,9 @@ class VpnController
                     "资源档位已生效 · ${resource.limits.summary()}",
                     LogLevel.INFO,
                 )
+            } catch (e: CancellationException) {
+                // DataStore.first() 是挂起点: 建连被取消时不得回退默认档继续往下走
+                throw e
             } catch (e: Exception) {
                 // 档位读取失败不能阻断连接: 回退默认档 (DAY) 并留一条可判读的日志
                 resource.limits.apply(ResourceTier.DAY)
@@ -1962,6 +1977,9 @@ class VpnController
                     resource.limits.setAutoSummary(summaryText)
                     addLog("自动优化 · $summaryText (${AUTO_WINDOW_DAYS} 天样本)", LogLevel.INFO)
                 }
+            } catch (e: CancellationException) {
+                // 会话取消/重建: 不能被归成一次"自动优化失败"并吞掉取消语义
+                throw e
             } catch (e: Exception) {
                 appLogThrottled(
                     "自动优化失败 · ${e.message} — 本次沿用现有配置",
@@ -2249,6 +2267,9 @@ class VpnController
                     kotlinx.coroutines.delay(CONNECTION_CLEANUP_INTERVAL_MS)
                     if (!isRunning) break
                     packetProcessor.cleanupStaleConnections(STALE_CONNECTION_TIMEOUT_MS)
+                } catch (e: CancellationException) {
+                    // delay 是挂起点: 取消必须退出循环, 否则被 cancel 的清理协程会继续跑
+                    throw e
                 } catch (e: Exception) {
                     if (isRunning) {
                         Log.e("VpnController", "Connection cleanup error: ${e.message}")

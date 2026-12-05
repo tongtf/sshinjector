@@ -110,6 +110,8 @@ class ServerListViewModel
             viewModelScope.launch {
                 try {
                     serverDeleter.delete(id)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("删除失败: ${e.message}")
                 }
@@ -120,6 +122,8 @@ class ServerListViewModel
             viewModelScope.launch {
                 try {
                     serverRepository.setActiveServer(id)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("设为默认失败: ${e.message}")
                 }
@@ -140,6 +144,8 @@ class ServerListViewModel
                             serverRepository.setActiveServer(id)
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("切换默认服务器失败: ${e.message}")
                 }

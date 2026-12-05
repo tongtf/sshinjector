@@ -372,6 +372,17 @@ class ResourceProfileViewModel
 
         private suspend fun refresh() {
             _state.value = _state.value.copy(busy = true)
+            try {
+                loadState()
+            } finally {
+                // 取消/失败也必须收起 busy: 否则页面永久停在"处理中", 所有按钮不可再点。
+                // 成功路径已在 loadState() 里发布 busy=false, 这里是无副作用兜底。
+                _state.update { if (it.busy) it.copy(busy = false) else it }
+            }
+        }
+
+        /** [refresh] 的读取段; 失败/取消由 [refresh] 的 finally 负责收起 busy。 */
+        private suspend fun loadState() {
             val tier =
                 settings.resourceTierOrNull.first()?.let(ResourceTier::fromName)
                     ?: recommendedTierForDevice()

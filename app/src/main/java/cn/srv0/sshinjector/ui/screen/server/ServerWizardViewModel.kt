@@ -251,6 +251,8 @@ class ServerWizardViewModel
                     // 永远不带生物识别保护, 设置里的开关对这批服务器静默无效
                     val useBiometric = settingsDataStore.biometricUnlock.first()
                     keyManager.generateKeyPair(alias, 0, requireBiometric = useBiometric)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _currentStep.value = WizardStep.RESULT
                     _result.value = WizardResult.Failed("密钥生成失败: ${e.message}")

@@ -393,7 +393,8 @@ class ServerProvisionerTest {
             val seen = mutableListOf<Pair<String, ByteArray?>>()
             val executor =
                 mockExecutor { cmd, stdin ->
-                    seen += cmd to stdin
+                    // exec() 在 finally 里会擦除密码字节; 测试必须在调用时拷贝快照
+                    seen += cmd to stdin?.copyOf()
                     when {
                         cmd == "id -u" -> ExecResult(1, "", "not root")
                         cmd == "sudo -n -p '' true" -> ExecResult(1, "", "password required")

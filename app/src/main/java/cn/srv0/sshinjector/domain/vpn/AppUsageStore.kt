@@ -59,7 +59,12 @@ class AppUsageStore
         @Volatile
         private var lastRetentionDay: Int = 0
 
-        /** 连接关闭时调用 (uid 未知 -> -1 直接跳过, 不建条目)。 */
+        /**
+         * 连接关闭时调用 (uid 未知 -> -1 直接跳过, 不建条目)。
+         *
+         * 只接收 uid: 调用方 (`TcpStateMachine.closeTcpConnection`) 手上也只有 uid,
+         * 包名需要 `AppIdentity.packageOf(uid)` 才拿得到 —— 见 [flushLocked] 里 `pkg` 处的 TODO。
+         */
         fun recordClose(
             uid: Int,
             upBytes: Long,
@@ -145,6 +150,12 @@ class AppUsageStore
                         conns = acc?.conns ?: 0,
                         peak = peak,
                         activeMs = acc?.activeMs ?: 0,
+                        // TODO(stats): `pkg` 恒为 NULL —— recordClose 的调用方 (TcpStateMachine) 只有 uid,
+                        // 能解析 uid→包名的 AppIdentity 也只注入在那里, 本类 (Hilt 构造) 读不到它。
+                        // 正确接法: recordClose 增加 `pkg: String?`, 调用方传 `appIdentity?.packageOf(uid)`,
+                        // 这里写该值 (DAO 的 `pkg = COALESCE(excluded.pkg, pkg)` 已是"空值不覆盖",
+                        // 无需改 schema/DAO)。在那之前 summaries() 的 pkg 为 null, UI 继续按 uid 展示;
+                        // 不在这里凭空造包名 —— 错误归属比空值更糟。
                         pkg = null,
                         now = now,
                     )

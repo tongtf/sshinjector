@@ -80,6 +80,8 @@ class ServerEditViewModel
         private suspend fun refreshKeysNow() {
             try {
                 _keyAliases.value = withContext(Dispatchers.IO) { keyManager.listKeyAliases() }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _error.tryEmit("读取密钥列表失败: ${e.message}")
             }
@@ -101,6 +103,8 @@ class ServerEditViewModel
                                 knownHostsManager.getStoredFingerprint(h, port)
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         _error.tryEmit("读取主机指纹失败: ${e.message}")
                         null
@@ -123,6 +127,8 @@ class ServerEditViewModel
                     // T-11: 重置后 UI 立即回到「尚未信任」, 无需等下次进页
                     _storedFingerprint.value = null
                     _message.tryEmit("已重置服务器指纹（含已保存的信任记录），下次连接将重新信任该服务器")
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("重置指纹失败: ${e.message}")
                 }
@@ -137,6 +143,8 @@ class ServerEditViewModel
                     withContext(Dispatchers.IO) { keyManager.generateKeyPair(newAlias, 0, useBiometric) }
                     refreshKeysNow()
                     onGenerated(newAlias)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("生成失败: ${e.message}")
                 }
@@ -170,6 +178,8 @@ class ServerEditViewModel
             viewModelScope.launch {
                 try {
                     serverRepository.saveServerEdit(serverId, config, setAsDefault)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     // I-7/R9: 异常文案已是人话 ("服务器已被删除" / 加密失败的具体原因),
                     // 统一提示原文; 不再固定套"加密失败"前缀 (会把并发删除说成加密问题)。

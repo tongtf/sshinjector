@@ -124,18 +124,36 @@ class AdBlockManager
         }
 
         private suspend fun loadFromDisk() {
-            val file = remoteFile()
-            if (file.exists() && verifyChecksum(file.readText())) {
-                val text = file.readText().trim()
-                if (text.isNotBlank()) {
-                    _state.value = AdBlockRemoteState.Ready(text, null)
-                }
+            val text = readVerifiedCache()
+            if (text != null) {
+                _state.value = AdBlockRemoteState.Ready(text, null)
             } else {
-                file.delete()
+                // 无缓存 / 校验失败 / 内容为空: 删掉脏文件 (delete 对不存在的文件是 no-op)
+                remoteFile().delete()
             }
         }
 
         private fun remoteFile(): File = File(context.filesDir, REMOTE_FILE_NAME)
+
+        /**
+         * 读缓存并校验**同一个字符串**, 校验通过且非空才返回。
+         *
+         * 必须只读一次: 旧实现先 `verifyChecksum(file.readText())` 再 `file.readText()`,
+         * 两次读之间 updateLocked 可能刚落盘了新内容 —— 被校验的是旧串, 被解析/上报的是新串,
+         * 未校验 (甚至只写了一半) 的内容因此会进 Ready。读失败按"无缓存"处理。
+         */
+        private fun readVerifiedCache(): String? {
+            val file = remoteFile()
+            if (!file.exists()) return null
+            val content =
+                try {
+                    file.readText()
+                } catch (_: IOException) {
+                    return null
+                }
+            if (!verifyChecksum(content)) return null
+            return content.trim().ifBlank { null }
+        }
 
         private suspend fun updateLocked(url: String): AdBlockRemoteState {
             _state.value = AdBlockRemoteState.Loading
@@ -173,14 +191,8 @@ class AdBlockManager
 
         /** Fall back to the verified local cache on network failure; returns null when no cache is available. */
         private fun fallbackToCached(): AdBlockRemoteState? {
-            val file = remoteFile()
-            if (file.exists() && verifyChecksum(file.readText())) {
-                val text = file.readText().trim()
-                if (text.isNotBlank()) {
-                    return AdBlockRemoteState.Ready(text, null)
-                }
-            }
-            return null
+            val text = readVerifiedCache() ?: return null
+            return AdBlockRemoteState.Ready(text, null)
         }
 
         private fun fetch(url: String): String = fetchListText(url)

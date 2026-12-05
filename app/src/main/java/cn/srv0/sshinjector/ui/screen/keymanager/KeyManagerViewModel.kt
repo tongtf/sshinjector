@@ -10,6 +10,7 @@ import cn.srv0.sshinjector.data.remote.ssh.KeyKind
 import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -78,6 +79,8 @@ class KeyManagerViewModel
                 _keys.value = list
                 // 当前选中项仍在列表里就保留; 被删除或首次加载时回落到第一把密钥。
                 _activeKey.value = list.firstOrNull { it.alias == previousAlias } ?: list.firstOrNull()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _error.tryEmit("读取密钥列表失败: ${e.message}")
             }
@@ -94,6 +97,8 @@ class KeyManagerViewModel
                     withContext(Dispatchers.IO) { keyManager.generateKeyPair(alias, algorithm, useBiometric) }
                     refreshNow()
                     _success.tryEmit(Unit)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("生成失败: ${e.message}")
                 }
@@ -110,6 +115,8 @@ class KeyManagerViewModel
                     withContext(Dispatchers.IO) { keyManager.importPrivateKey(alias, pem, passphrase) }
                     refreshNow()
                     _success.tryEmit(Unit)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("导入失败: ${e.message}")
                 }
@@ -125,6 +132,8 @@ class KeyManagerViewModel
                     withContext(Dispatchers.IO) { keyManager.importPublicKey(alias, pubKey) }
                     refreshNow()
                     _success.tryEmit(Unit)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("导入失败: ${e.message}")
                 }
@@ -147,6 +156,8 @@ class KeyManagerViewModel
                     withContext(Dispatchers.IO) { keyManager.deleteKey(alias) }
                     refreshNow()
                     true
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("删除失败: ${e.message}")
                     false
@@ -160,6 +171,8 @@ class KeyManagerViewModel
                     withContext(Dispatchers.IO) { keyManager.deleteAllKeys() }
                     refreshNow()
                     true
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _error.tryEmit("删除失败: ${e.message}")
                     false
