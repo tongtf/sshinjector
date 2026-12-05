@@ -170,7 +170,11 @@ class SshKeyManager
         ): String {
             val fullAlias = "$aliasPrefix$alias"
             val safeName = fullAlias.replace("/", "_")
-            if (File(importedKeysDir, safeName).exists()) {
+            // 查全三处: 只查私钥文件会让同名 .pub / Keystore 生成密钥被静默遮蔽
+            if (File(importedKeysDir, safeName).exists() ||
+                File(importedKeysDir, "$safeName.pub").exists() ||
+                keyStore.containsAlias(fullAlias)
+            ) {
                 error("密钥别名已存在: $fullAlias")
             }
 

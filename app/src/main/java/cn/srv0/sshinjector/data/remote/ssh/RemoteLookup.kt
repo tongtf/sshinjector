@@ -6,6 +6,7 @@ import org.xbill.DNS.DClass
 import org.xbill.DNS.Flags
 import org.xbill.DNS.Message
 import org.xbill.DNS.Name
+import org.xbill.DNS.Rcode
 import org.xbill.DNS.Record
 import org.xbill.DNS.Section
 import java.util.concurrent.ThreadLocalRandom
@@ -131,10 +132,30 @@ internal object RemoteLookup {
      * **顺序即答案**: 不重排 v4/v6 —— 首个地址就是这一侧解析器给出的偏好 (双栈域名通常 v6 优先)。
      * 解析失败 (垃圾/截断应答) 返回空表 = "远端给不出答案", 调用方回退本地视角且**不报错**。
      */
-    fun parseAnswers(wire: ByteArray): List<String> {
+    @Suppress("ReturnCount") // 每条校验一个早退出口, 合并会掩盖"为什么丢弃应答"
+    fun parseAnswers(
+        wire: ByteArray,
+        expectedId: Int? = null,
+        expectedName: String? = null,
+        expectedType: Int? = null,
+    ): List<String> {
         if (wire.isEmpty()) return emptyList()
         return try {
-            Message(wire)
+            val message = Message(wire)
+            // 只接受"对本次查询的应答": 其它查询的应答/垃圾包不能被当成 A/AAAA 结果
+            if (!message.header.getFlag(Flags.QR.toInt())) return emptyList()
+            if (expectedId != null && message.header.id != expectedId) return emptyList()
+            if (message.header.rcode != Rcode.NOERROR) return emptyList()
+            if (expectedName != null || expectedType != null) {
+                val question = message.getSection(Section.QUESTION).firstOrNull() ?: return emptyList()
+                if (expectedName != null &&
+                    !question.name.toString(true).equals(expectedName.trimEnd('.'), ignoreCase = true)
+                ) {
+                    return emptyList()
+                }
+                if (expectedType != null && question.type != expectedType) return emptyList()
+            }
+            message
                 .getSection(Section.ANSWER)
                 .asSequence()
                 .mapNotNull {

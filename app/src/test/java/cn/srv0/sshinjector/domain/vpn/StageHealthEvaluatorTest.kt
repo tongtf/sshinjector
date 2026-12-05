@@ -69,6 +69,17 @@ class StageHealthEvaluatorTest {
     }
 
     @Test
+    fun `idle window breaks the consecutive failure streak`() {
+        val evaluator = StageHealthEvaluator()
+        assertNull(evaluator.evaluate(idle))
+        assertNull(evaluator.evaluate(idle.copy(packetLoopActive = false)))
+        // 空闲窗口保持"未降级"原判, 但必须中断连续失败计数
+        assertNull(evaluator.evaluate(idle))
+        assertNull(evaluator.evaluate(idle.copy(packetLoopActive = false)))
+        assertEquals(HealthStep.TUN, evaluator.evaluate(idle.copy(packetLoopActive = false)))
+    }
+
+    @Test
     fun `too few dns queries is no signal`() {
         val evaluator = StageHealthEvaluator()
         assertNull(evaluator.evaluate(idle))

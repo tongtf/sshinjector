@@ -10,6 +10,7 @@ import cn.srv0.sshinjector.domain.model.ServerProvisionerContract
 import cn.srv0.sshinjector.domain.model.ServerProvisioning
 import cn.srv0.sshinjector.domain.model.ServerProvisioning.Step
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -58,6 +59,9 @@ class ServerProvisioner
                         try {
                             val outcome = runProvision(login, publicKey, ::trySend)
                             trySend(ServerProvisioning.ProvisionEvent.Finished(outcome))
+                        } catch (e: CancellationException) {
+                            // 取消是正常收尾, 不能伪装成一次失败并把 ERROR 写进归因
+                            throw e
                         } catch (e: Exception) {
                             Log.w(tag, "provision failed", e)
                             trySend(
@@ -186,6 +190,18 @@ class ServerProvisioner
             val scriptPath = "/tmp/sshinjector_setup_$runId.sh"
             val writeScriptCmd = "cat > $scriptPath && chmod 700 $scriptPath && sha256sum $scriptPath"
             val upload = exec(login, sudoPrefix, writeScriptCmd, script.toByteArray(Charsets.UTF_8))
+            if (upload.exitCode != 0) {
+                // 上传失败 (连接断/权限拒绝) 不等于内容被篡改: 不能误报 TamperDetected
+                Log.e(tag, "script upload failed: exit=${upload.exitCode} ${upload.stderr}")
+                exec(login, sudoPrefix, "rm -f $scriptPath")
+                return ScriptUpload(
+                    null,
+                    ServerProvisioning.Outcome.Failed(
+                        Step.UPLOAD_SCRIPT,
+                        upload.stderr.ifBlank { "上传脚本失败 (exit ${upload.exitCode})" },
+                    ),
+                )
+            }
             val remoteHash = extractSha256(upload.stdout)
             if (remoteHash != scriptHash) {
                 Log.e(tag, "remote script hash mismatch: remote=$remoteHash expected=$scriptHash")
@@ -205,11 +221,19 @@ class ServerProvisioner
         private suspend fun detectSudoPrefix(login: LoginCredential): String? {
             // root 直接执行
             val id = exec(login, null, "id -u")
+            if (id.exitCode < 0) {
+                // exec 的 -1 = SSH 连接/认证失败, 不是"没有 root": 必须冒泡成可重试失败,
+                // 否则用户会看到误导性的「账户无 root/sudo 权限」
+                error("SSH 连接或认证失败: ${id.stderr}")
+            }
             if (id.exitCode == 0 && id.stdout.trim() == "0") {
                 return ""
             }
             // sudo 免密
             val sudoNopass = exec(login, null, "sudo -n -p '' true")
+            if (sudoNopass.exitCode < 0) {
+                error("SSH 连接或认证失败: ${sudoNopass.stderr}")
+            }
             if (sudoNopass.exitCode == 0) {
                 return "sudo -n"
             }
@@ -218,6 +242,9 @@ class ServerProvisioner
                 // 必须传 SUDO_WITH_PASSWORD 作为 prefix：exec() 仅在 prefix == SUDO_WITH_PASSWORD 时
                 // 把密码前置进 stdin；传 null 会导致 `sudo -S` 读到 EOF、探测恒失败 → 永远落 LocalOnly。
                 val sudoPass = exec(login, SUDO_WITH_PASSWORD, "true")
+                if (sudoPass.exitCode < 0) {
+                    error("SSH 连接或认证失败: ${sudoPass.stderr}")
+                }
                 if (sudoPass.exitCode == 0) {
                     return SUDO_WITH_PASSWORD
                 }

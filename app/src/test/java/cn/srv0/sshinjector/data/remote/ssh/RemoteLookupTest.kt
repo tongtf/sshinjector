@@ -11,6 +11,7 @@ import org.xbill.DNS.DClass
 import org.xbill.DNS.Flags
 import org.xbill.DNS.Message
 import org.xbill.DNS.Name
+import org.xbill.DNS.Rcode
 import org.xbill.DNS.Record
 import org.xbill.DNS.Section
 import org.xbill.DNS.Type
@@ -145,6 +146,47 @@ class RemoteLookupTest {
         assertTrue(RemoteLookup.parseAnswers(ByteArray(8)).isEmpty())
         // 只有问题、没有答案 (NXDOMAIN/空应答) → 远端给不出答案
         assertTrue(RemoteLookup.parseAnswers(response()).isEmpty())
+    }
+
+    @Test
+    fun `parse answers rejects responses for a different transaction or question`() {
+        val wire = response(a = listOf("142.250.66.78"))
+        assertTrue(RemoteLookup.parseAnswers(wire, expectedId = 0x9999).isEmpty())
+        assertTrue(
+            RemoteLookup
+                .parseAnswers(wire, expectedId = 0x1234, expectedName = "other.com", expectedType = Type.A)
+                .isEmpty(),
+        )
+        assertTrue(
+            RemoteLookup
+                .parseAnswers(wire, expectedId = 0x1234, expectedName = "example.com", expectedType = Type.AAAA)
+                .isEmpty(),
+        )
+        assertEquals(
+            listOf("142.250.66.78"),
+            RemoteLookup.parseAnswers(wire, expectedId = 0x1234, expectedName = "example.com", expectedType = Type.A),
+        )
+    }
+
+    @Test
+    fun `parse answers rejects queries and error responses`() {
+        val args = Triple(0x1234, "example.com", Type.A)
+        // 没有 QR 位 = 查询报文, 不是应答
+        val query = Message()
+        query.header.setID(0x1234)
+        query.addRecord(
+            Record.newRecord(Name.fromString("example.com", Name.root), Type.A, DClass.IN),
+            Section.QUESTION,
+        )
+        assertTrue(RemoteLookup.parseAnswers(query.toWire(), args.first, args.second, args.third).isEmpty())
+
+        // SERVFAIL 应答不能当成功答案
+        val fail = Message()
+        fail.header.setID(0x1234)
+        fail.header.setFlag(Flags.QR.toInt())
+        fail.header.setRcode(Rcode.SERVFAIL)
+        fail.addRecord(Record.newRecord(Name.fromString("example.com", Name.root), Type.A, DClass.IN), Section.QUESTION)
+        assertTrue(RemoteLookup.parseAnswers(fail.toWire(), args.first, args.second, args.third).isEmpty())
     }
 
     @Test

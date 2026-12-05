@@ -68,7 +68,9 @@ class StageHealthEvaluator(
                 consecutiveFailures.remove(step)
                 degraded.remove(step)
             }
-            null -> Unit // 空闲窗口: 保持原判
+            // 空闲窗口: 保持已降级状态 (不恢复), 但必须中断"连续失败"计数 ——
+            // 否则两个被空闲窗口隔开的孤立失败也会凑成"连续 N 个失败窗口"而误降级。
+            null -> consecutiveFailures.remove(step)
         }
     }
 
@@ -94,9 +96,12 @@ class StageHealthEvaluator(
         val delivered = cur.dnsDelivered - before.dnsDelivered
         val errors = cur.dnsErrors - before.dnsErrors
         return when {
-            // 有查询却零有效应答: 完全没回包, 或回的全是错误应答 (上游解析全挂)
-            queries >= MIN_DNS_QUERIES && delivered == errors -> Verdict.FAIL
+            // 有查询却零成功投递: 完全没回包, 或错误应答连 TUN 都没写出去
+            // (旧判据 delivered == errors 在 errors > delivered 时返回 null, 归因静默失效)
+            queries >= MIN_DNS_QUERIES && delivered == 0L -> Verdict.FAIL
             delivered > errors -> Verdict.OK
+            // 有投递但错误应答不少于成功应答 = 上游解析基本全挂
+            errors > 0L && delivered <= errors -> Verdict.FAIL
             else -> null
         }
     }

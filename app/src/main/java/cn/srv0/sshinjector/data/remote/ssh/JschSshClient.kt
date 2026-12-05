@@ -246,7 +246,16 @@ class KnownHostsManager
         private fun findHostLine(
             host: String,
             port: Int,
-        ): String? = knownHostsFile.readText().lines().firstOrNull { it.startsWith("$host,$port ") }
+        ): String? =
+            try {
+                // 写路径持 lock 做 truncate+rewrite; 读不持锁会读到半写文件或抛 IOException,
+                // 而 3 条会话并行 KEX 时读与 TOFU 写入是常态。I/O 失败按"无记录"处理。
+                synchronized(lock) {
+                    knownHostsFile.readText().lines().firstOrNull { it.startsWith("$host,$port ") }
+                }
+            } catch (_: Exception) {
+                null
+            }
 
         private fun extractFingerprint(line: String): String {
             // 格式: host,port keytype base64key SHA256:fingerprint
@@ -1285,10 +1294,18 @@ class JschSshClient
                     type: Int,
                     budgetLeftMs: Long,
                 ): String? {
-                    output.write(RemoteLookup.queryWire(domain, type, RemoteLookup.nextQueryId()))
+                    val queryId = RemoteLookup.nextQueryId()
+                    output.write(RemoteLookup.queryWire(domain, type, queryId))
                     output.flush()
                     val wire = readFramed(input, budgetLeftMs) ?: return "无应答或应答被截断 ($server:$DNS_QUERY_PORT)"
-                    out.addAll(RemoteLookup.parseAnswers(wire))
+                    out.addAll(
+                        RemoteLookup.parseAnswers(
+                            wire,
+                            expectedId = queryId,
+                            expectedName = domain,
+                            expectedType = type,
+                        ),
+                    )
                     return null
                 }
 
