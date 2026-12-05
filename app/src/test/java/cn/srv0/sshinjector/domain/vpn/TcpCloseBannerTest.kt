@@ -188,9 +188,9 @@ class TcpCloseBannerTest {
     }
 
     /**
-     * `graceful=false` 是代理层"本栈主动关闭 / 回程异常"的唯一出口:
+     * `TargetEof.LOCAL_ABORT` 是代理层"本栈主动关闭 / 回程异常"的出口:
      * Socks5Connection.close() 与 relay catch 分支都靠它把关闭原因传过来。
-     * 少了它 (或者误传 true) 会把隧道侧的断开伪装成远端正常收尾 —— 截断的下载
+     * 误传 `REMOTE_CLEAN` 会把隧道侧的断开伪装成远端正常收尾 —— 截断的下载
      * 被浏览器当成正常结束静默接受, 或者反过来纯下行连接挂着等 300s 陈旧清理。
      */
     @Test
@@ -209,8 +209,8 @@ class TcpCloseBannerTest {
             )
 
             plugin.targetEofCallback!!.invoke(TargetEof.LOCAL_ABORT)
-            assertTrue("graceful=false must emit RST", awaitUntil { tunPackets.any(::isRst) })
-            assertTrue("graceful=false must not emit FIN", tunPackets.none(::isFinAck))
+            assertTrue("LOCAL_ABORT must emit RST", awaitUntil { tunPackets.any(::isRst) })
+            assertTrue("LOCAL_ABORT must not emit FIN", tunPackets.none(::isFinAck))
 
             tunPackets.clear()
             sendSyn(sm)

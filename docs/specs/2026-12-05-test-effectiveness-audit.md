@@ -69,8 +69,8 @@
 - `AppMetricsSummaryOnceTest` 只断言 `isNotEmpty()`。
 - `ResourceProfileTest` 未钉住审计值 48/96/144、300/400/500。
 - `JschAlgorithmWhitelistTest` 未断言 `ssh-rsa` 被排除。
-- `TuningAdvisorTest.kt:40` 期望值取自生产 `preset()`。
-- `ServerProvisionerTest.kt:321` 仅作循环守卫。
+- `TuningAdvisorTest.kt:40` 期望值取自生产 `preset()`。✅ 已改为字面量 `144` (与档位定义一起漂移时用例会红)。
+- `ServerProvisionerTest.kt:321` 仅作循环守卫。✅ 已补「流程确实上传了 setup 脚本」断言, token 检查不再可能扫到无关命令。
 - `PacketChecksumPropertyTest` / `PacketWriterTest` TCP 校验和自指 (已由 `ChecksumCalculatorTest` 独立实现兜底)。
 
 ### P3 — 门禁盲点 / 文档漂移
@@ -78,7 +78,7 @@
 - `TestHygieneTest`: `assertTrue(true)` 仅字面量; 自比较漏 `foo()`/3 参数/多行; `runCatching…isSuccess` 仅单行; 跳过自身与注释行; 不查无断言/条件断言。
 - `AGENTS.md` 架构段仍写 `max=128`, 实际 `SshIoDispatcher.MAX_THREADS=176` —— **已修正** (保留 `上限 128→176` 的历史说明)。
 - `coverage-baseline.json` overall 28.41% vs 方案 §8 的 29.09%。
-- `TcpCloseBannerTest` / `TcpWindowGateTest` 注释仍提旧 `graceful` / `synAckSeq`。
+- `TcpCloseBannerTest` / `TcpWindowGateTest` 注释仍提旧 `graceful` / `synAckSeq`。✅ 已改为 `TargetEof.LOCAL_ABORT` / `synAckWritten` 的真实语义 (`synAckSeq` 字段本身仍在用, 只修了把它当闸门的旧说法)。
 
 ## 4. 10 条关键不变量映射
 
@@ -138,6 +138,7 @@ python3 scripts/check_coverage.py
 | 接线守卫 | `SessionTeardownWiringTest` | 两条路径都调 `runSessionTeardown()`; `forceReset()` 不得重新内联清理步骤 |
 | 候选排序去重 | `ChannelCandidateOrdering.kt` (`createDirectChannel` 与 `resolveIps` 共用) | `ChannelCandidateOrderingTest` 7 条: 过滤 / 超时后置 / 30s 边界 / 活跃数升序 / 稳定排序 / 组内排序 / 不改入参 |
 | 变异锚点 | `scripts/mutation_smoke.py` 3 → 6 条 | 新增退避边界 / after-flush 删除 / 超时后置失效, 断言新用例真的变红 |
+| P2 收尾 | 自指断言 / 循环守卫 / 旧注释 | `TuningAdvisorTest` 期望值改字面量 144; `ServerProvisionerTest` 补 setup 脚本上传断言; `TcpCloseBannerTest`/`TcpWindowGateTest` 注释改为 `TargetEof.LOCAL_ABORT`/`synAckWritten` |
 
 同时修掉一处真实漂移: `forceReset()` 旧实现没有 `resource.usage.flush()`, 强制断开 (看门狗
 超 3s 兜底路径) 会丢失本会话用量统计; 现在两条路径共用同一份清理段。

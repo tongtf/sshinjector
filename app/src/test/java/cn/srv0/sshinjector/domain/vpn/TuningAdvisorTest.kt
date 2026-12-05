@@ -37,7 +37,8 @@ class TuningAdvisorTest {
             )
 
         assertEquals(ResourceTier.BULK, report.suggestedTier)
-        assertEquals(ResourceTier.BULK.preset().maxConnections, report.suggestedMaxConns)
+        // 字面量而不是 BULK.preset(): 否则调大建议与档位定义一起漂移时用例仍绿 (自指断言)
+        assertEquals(144, report.suggestedMaxConns)
         assertTrue(
             "必须给出调大依据",
             report.signals.any { it.messageRes == cn.srv0.sshinjector.R.string.tuning_signal_cap_up },

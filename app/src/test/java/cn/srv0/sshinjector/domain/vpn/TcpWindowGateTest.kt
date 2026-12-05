@@ -507,13 +507,13 @@ class TcpWindowGateTest {
      * 旧实现队列满时**静默丢** (无 else 分支), 表现为"各丢弃计数全 0 但数据真的丢了",
      * 客户端只能无限重传 —— 这是排障最大的盲点。本用例锁死: 溢出必须计入快照。
      *
-     * 数据注入发生在 SYN-ACK 发出前 (synAckSeq < 0) → 必定走缓存路径; 缓存上限 512KB,
+     * 数据注入发生在 SYN-ACK 写出前 (synAckWritten=false) → 必定走缓存路径; 缓存上限 512KB,
      * 所以灌 600KB 必然溢出。
      */
     @Test
     fun `pendingReturn overflow is counted and reported instead of silently dropped`() {
         val server = FakeSocksServer()
-        // 不回 CONNECT 应答 → 握手永不完成 (synAckSeq < 0), 回程数据必然全部走缓存路径
+        // 不回 CONNECT 应答 → 握手永不完成 (synAckWritten=false), 回程数据必然全部走缓存路径
         server.stallConnectReply = true
         val plugin = FakeSocksPlugin(server.port)
         val tunPackets = CopyOnWriteArrayList<ByteArray>()
@@ -963,7 +963,7 @@ class TcpWindowGateTest {
 
         /**
          * 吞掉 CONNECT 应答 (不回 success): 让被测连接永远停在握手未就绪态。
-         * 回程缓存溢出用例靠它保证数据必然走缓存路径 (synAckSeq < 0), 不依赖时序运气。
+         * 回程缓存溢出用例靠它保证数据必然走缓存路径 (synAckWritten=false), 不依赖时序运气。
          *
          * 用例可用 [releaseConnectReply] 放行 (语义仍是"放行前不回 success"): 排队顺序用例要先
          * 在 SYN-ACK 之前把回程数据灌进 pendingReturn, 再放行握手完成 flush。

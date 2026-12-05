@@ -319,6 +319,12 @@ class ServerProvisionerTest {
             provisioner.provision(login, validPubKey).toList()
 
             assertTrue("expected at least one command captured", seenCommands.isNotEmpty())
+            // 不能只拿"非空"当循环守卫: 还要证明流程真的上传了脚本, 否则 forEach 可能
+            // 扫的是一批无关命令 (如探测/预检), token 检查就成了假绿。
+            assertTrue(
+                "pipeline must actually upload the setup script: $seenCommands",
+                seenCommands.any { SETUP_PATH_REGEX.containsMatchIn(it) },
+            )
             seenCommands.forEach { cmd ->
                 assertFalse("command must not contain \$\$: $cmd", cmd.contains(SHELL_PID_TOKEN))
                 assertFalse("command must not contain \$RANDOM: $cmd", cmd.contains(SHELL_RANDOM_TOKEN))
