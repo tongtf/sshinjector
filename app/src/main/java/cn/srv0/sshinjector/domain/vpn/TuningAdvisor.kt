@@ -50,7 +50,7 @@ object TuningAdvisor {
     private const val DOWNGRADE_BYTES = 128L * 1024 * 1024
     private const val CUSTOM_HEADROOM = 8
 
-    @Suppress("LongParameterList", "CyclomaticComplexMethod") // 一次性输入: 用量/当前配置/设备能力; 拆成多头对象反而更难调用
+    @Suppress("LongParameterList", "CyclomaticComplexMethod", "LongMethod") // 一次性输入: 用量/当前配置/设备能力
     fun advise(
         usage: List<AppUsageSummary>,
         currentTier: ResourceTier,
@@ -90,13 +90,20 @@ object TuningAdvisor {
         val base = suggestedTier.preset()
         val suggestedMax =
             if (suggestedTier == ResourceTier.CUSTOM) {
-                (peak + CUSTOM_HEADROOM).coerceIn(ResourceProfileConstants.MIN_CUSTOM, SshIoDispatcher.MAX_THREADS)
+                if (!hasData) {
+                    // 无数据时保留用户自定义容量, 不能把 120 悄悄降到 48
+                    currentLimits.maxConnections
+                } else {
+                    (peak + CUSTOM_HEADROOM).coerceIn(ResourceProfileConstants.MIN_CUSTOM, SshIoDispatcher.MAX_THREADS)
+                }
             } else {
                 base.maxConnections
             }
         val limits =
             if (suggestedTier == ResourceTier.CUSTOM) {
-                base.copy(maxConnections = suggestedMax)
+                // CUSTOM 的 preset() 是 DAY: 必须基于 currentLimits, 否则一键应用会把
+                // windowScale/pendingReturnBytes/buffer 等自定义参数全部重置成 DAY
+                currentLimits.copy(maxConnections = suggestedMax)
             } else {
                 base
             }
@@ -105,7 +112,8 @@ object TuningAdvisor {
             usage.groupBy { categoryOf(it.uid) }.mapValues { entry -> entry.value.sumOf { it.conns }.toLong() }
         val suggestedQuotas =
             if (!manualQuotas && hasData) {
-                AutoTuner.quotasFromUsage(categoryConns, currentQuotas, limits) ?: currentQuotas
+                AutoTuner.quotasFromUsage(categoryConns, currentQuotas, limits)
+                    ?: if (suggestedTier != currentTier) suggestedTier.defaultQuotas() else currentQuotas
             } else {
                 currentQuotas
             }
@@ -126,7 +134,13 @@ object TuningAdvisor {
                         ).associate { it.uid to it.maxConns }
                         .toMutableMap()
                 // AutoTuner 只管"新建/撤销"; 已有上限的**只升不降**由 UsageRecommendation 负责。
-                UsageRecommendation.recommend(usage, currentCaps).forEach { rec ->
+                val recs =
+                    UsageRecommendation.recommend(
+                        summaries = usage,
+                        currentCaps = currentCaps,
+                        manualUids = manualAppUids,
+                    )
+                for (rec in recs) {
                     if (rec.uid !in changes && rec.suggestedMaxConns > (currentCaps[rec.uid] ?: 0)) {
                         changes[rec.uid] = rec.suggestedMaxConns
                     }

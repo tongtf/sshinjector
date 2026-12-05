@@ -59,9 +59,11 @@ object UsageRecommendation {
     fun recommend(
         summaries: List<AppUsageSummary>,
         currentCaps: Map<Int, Int>,
+        manualUids: Set<Int> = emptySet(),
     ): List<AppRecommendation> {
         val out = ArrayList<AppRecommendation>()
         for (summary in summaries) {
+            if (summary.uid in manualUids) continue
             if (!eligible(summary)) {
                 // 样本不足: 不出建议 (避免"2 天数据"把上限定死)
             } else {

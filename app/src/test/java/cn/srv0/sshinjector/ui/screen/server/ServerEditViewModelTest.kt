@@ -26,6 +26,7 @@ import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.timeout
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
@@ -139,11 +140,13 @@ class ServerEditViewModelTest {
         runTest {
             Dispatchers.setMain(StandardTestDispatcher(testScheduler))
 
+            whenever(serverRepository.resetHostKeyFingerprint(7)).thenReturn(Unit)
             viewModel.resetHostKey(serverId = 7, host = " example.com ", port = 2222)
             testScheduler.advanceUntilIdle()
 
-            // DB 指纹是 check() 的权威源, 必须清; known_hosts 也要删 (host 需 trim)
-            verify(serverRepository).resetHostKeyFingerprint(7)
-            verify(knownHostsManager).removeHostKey(eq("example.com"), eq(2222))
+            // DB 指纹是 check() 的权威源, 必须清; known_hosts 也要删 (host 需 trim)。
+            // 清理已移到 Dispatchers.IO, 用有界 timeout 等待真实 IO 完成。
+            verify(serverRepository, timeout(2_000)).resetHostKeyFingerprint(7)
+            verify(knownHostsManager, timeout(2_000)).removeHostKey(eq("example.com"), eq(2222))
         }
 }

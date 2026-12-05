@@ -67,13 +67,21 @@ class ServerListViewModel
 
         fun delete(id: Long) {
             viewModelScope.launch {
-                serverDeleter.delete(id)
+                try {
+                    serverDeleter.delete(id)
+                } catch (e: Exception) {
+                    _error.tryEmit("删除失败: ${e.message}")
+                }
             }
         }
 
         fun setActive(id: Long) {
             viewModelScope.launch {
-                serverRepository.setActiveServer(id)
+                try {
+                    serverRepository.setActiveServer(id)
+                } catch (e: Exception) {
+                    _error.tryEmit("设为默认失败: ${e.message}")
+                }
             }
         }
 
@@ -82,11 +90,15 @@ class ServerListViewModel
          */
         fun toggleDefault(id: Long) {
             viewModelScope.launch {
-                val server = serverRepository.getServerById(id)
-                if (server?.isActive == true) {
-                    serverRepository.deactivateAllServers()
-                } else {
-                    serverRepository.setActiveServer(id)
+                try {
+                    val server = serverRepository.getServerById(id)
+                    if (server?.isActive == true) {
+                        serverRepository.deactivateAllServers()
+                    } else {
+                        serverRepository.setActiveServer(id)
+                    }
+                } catch (e: Exception) {
+                    _error.tryEmit("切换默认服务器失败: ${e.message}")
                 }
             }
         }

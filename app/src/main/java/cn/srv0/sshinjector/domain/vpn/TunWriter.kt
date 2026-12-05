@@ -201,31 +201,44 @@ class TunWriter(
     }
 
     private fun writeOne(item: Pending) {
+        val single = item.data
+        var success = false
         try {
             val out = stream
             if (out == null) {
                 onWriteFailed(null)
                 return
             }
-            val single = item.data
             if (single != null) {
                 out.write(single)
-                item.written = true
-                onWritten(single.size)
             } else {
-                // 批量: 顺序写, 逐包回调 (packetsSentCounter/StageCounters 按包计数, 不能合并成一次)
-                for (packet in item.batch.orEmpty()) {
-                    out.write(packet)
-                    onWritten(packet.size)
-                }
-                item.written = true
+                // 批量: 顺序写; 回调移到 try 外, 避免计数回调抛异常把已写成功的包判成失败
+                for (packet in item.batch.orEmpty()) out.write(packet)
             }
+            item.written = true
+            success = true
         } catch (e: Exception) {
             item.written = false
             onWriteFailed(e)
             Log.e(TAG, "TUN 写入失败: ${e::class.simpleName}: ${e.message}", e)
         } finally {
             item.done?.countDown()
+        }
+        if (success) {
+            // 数据已在 TUN 上: 回调 (计数/日志) 抛异常只能记 logcat, 不能二次触发失败
+            if (single != null) {
+                safeOnWritten(single.size)
+            } else {
+                item.batch.orEmpty().forEach { safeOnWritten(it.size) }
+            }
+        }
+    }
+
+    private fun safeOnWritten(size: Int) {
+        try {
+            onWritten(size)
+        } catch (e: Exception) {
+            Log.e(TAG, "TUN 写入回调异常: ${e::class.simpleName}: ${e.message}", e)
         }
     }
 

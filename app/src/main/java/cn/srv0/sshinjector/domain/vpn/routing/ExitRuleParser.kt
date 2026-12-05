@@ -336,6 +336,15 @@ object ExitRuleParser {
         val looksV4 = text.count { it == '.' } == 3 && text.all { it.isDigit() || it == '.' }
         val looksV6 = text.contains(':') && text.all { it.isDigit() || it in "abcdefABCDEF:." }
         if (!looksV4 && !looksV6) return null
+        if (looksV4) {
+            // 只看"3 个点+全数字"会把 300.1.1.1 / 192.168.1. 交给 getByName, 后者按主机名
+            // 走真实 DNS (编辑器每次按键都触发)。先逐段校验 0..255。
+            val parts = text.split('.')
+            if (parts.size != 4) return null
+            if (parts.any { p -> p.isEmpty() || p.length > 3 || p.toIntOrNull()?.let { it in 0..255 } != true }) {
+                return null
+            }
+        }
         return try {
             InetAddress.getByName(text)
         } catch (_: Exception) {

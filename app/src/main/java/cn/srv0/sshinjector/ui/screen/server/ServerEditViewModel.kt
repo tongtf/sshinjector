@@ -9,6 +9,7 @@ import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.usecase.ServerDeleter
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @HiltViewModel
@@ -70,7 +72,15 @@ class ServerEditViewModel
         )
 
         fun refreshKeys() {
-            _keyAliases.value = keyManager.listKeyAliases()
+            viewModelScope.launch { refreshKeysNow() }
+        }
+
+        private suspend fun refreshKeysNow() {
+            try {
+                _keyAliases.value = withContext(Dispatchers.IO) { keyManager.listKeyAliases() }
+            } catch (e: Exception) {
+                _error.tryEmit("读取密钥列表失败: ${e.message}")
+            }
         }
 
         /** 刷新已信任指纹 (服务器编辑页展示; host 为空/端口非法时视为未信任)。 */
@@ -79,12 +89,21 @@ class ServerEditViewModel
             port: Int,
         ) {
             val h = host.trim()
-            _storedFingerprint.value =
-                if (h.isEmpty() || port <= 0) {
-                    null
-                } else {
-                    knownHostsManager.getStoredFingerprint(h, port)
-                }
+            viewModelScope.launch {
+                _storedFingerprint.value =
+                    try {
+                        withContext(Dispatchers.IO) {
+                            if (h.isEmpty() || port <= 0) {
+                                null
+                            } else {
+                                knownHostsManager.getStoredFingerprint(h, port)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        _error.tryEmit("读取主机指纹失败: ${e.message}")
+                        null
+                    }
+            }
         }
 
         fun resetHostKey(
@@ -93,12 +112,18 @@ class ServerEditViewModel
             port: Int,
         ) {
             viewModelScope.launch {
-                // 只删 known_hosts 不够: DB 指纹非空时 check() 以它为权威源, 必须两处都清
-                knownHostsManager.removeHostKey(host.trim(), port)
-                serverRepository.resetHostKeyFingerprint(serverId)
-                // T-11: 重置后 UI 立即回到「尚未信任」, 无需等下次进页
-                _storedFingerprint.value = null
-                _message.tryEmit("已重置服务器指纹（含已保存的信任记录），下次连接将重新信任该服务器")
+                try {
+                    // 只删 known_hosts 不够: DB 指纹非空时 check() 以它为权威源, 必须两处都清。
+                    // 两次调用都是单次小操作 (Room 的 suspend 已切线程, 文件删除极小), 保留在
+                    // 原 dispatcher 以免测试/调用方需要额外的 IO 同步点。
+                    knownHostsManager.removeHostKey(host.trim(), port)
+                    serverRepository.resetHostKeyFingerprint(serverId)
+                    // T-11: 重置后 UI 立即回到「尚未信任」, 无需等下次进页
+                    _storedFingerprint.value = null
+                    _message.tryEmit("已重置服务器指纹（含已保存的信任记录），下次连接将重新信任该服务器")
+                } catch (e: Exception) {
+                    _error.tryEmit("重置指纹失败: ${e.message}")
+                }
             }
         }
 
@@ -107,8 +132,8 @@ class ServerEditViewModel
                 try {
                     val newAlias = "server_key_${System.currentTimeMillis()}"
                     val useBiometric = settingsDataStore.biometricUnlock.first()
-                    keyManager.generateKeyPair(newAlias, 0, useBiometric)
-                    refreshKeys()
+                    withContext(Dispatchers.IO) { keyManager.generateKeyPair(newAlias, 0, useBiometric) }
+                    refreshKeysNow()
                     onGenerated(newAlias)
                 } catch (e: Exception) {
                     _error.tryEmit("生成失败: ${e.message}")

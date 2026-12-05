@@ -51,8 +51,12 @@ class KeyManagerViewModel
         val success = _success.asSharedFlow()
 
         fun refresh() {
-            viewModelScope.launch {
-                // F12-k: Keystore/证书查询是阻塞 IO, 不进 Main
+            viewModelScope.launch { refreshNow() }
+        }
+
+        /** 阻塞 Keystore 查询统一跑 IO; 失败必须进 error, 不能静默把列表清空。 */
+        private suspend fun refreshNow() {
+            try {
                 val list =
                     withContext(Dispatchers.IO) {
                         keyManager.listKeyAliases().mapNotNull { alias ->
@@ -69,7 +73,9 @@ class KeyManagerViewModel
                         }
                     }
                 _keys.value = list
-                _activeKey.value = _keys.value.firstOrNull()
+                _activeKey.value = list.firstOrNull()
+            } catch (e: Exception) {
+                _error.tryEmit("读取密钥列表失败: ${e.message}")
             }
         }
 
@@ -81,8 +87,8 @@ class KeyManagerViewModel
             viewModelScope.launch {
                 try {
                     val useBiometric = requireBiometric || settingsDataStore.biometricUnlock.first()
-                    keyManager.generateKeyPair(alias, algorithm, useBiometric)
-                    refresh()
+                    withContext(Dispatchers.IO) { keyManager.generateKeyPair(alias, algorithm, useBiometric) }
+                    refreshNow()
                     _success.tryEmit(Unit)
                 } catch (e: Exception) {
                     _error.tryEmit("生成失败: ${e.message}")
@@ -97,8 +103,8 @@ class KeyManagerViewModel
         ) {
             viewModelScope.launch {
                 try {
-                    keyManager.importPrivateKey(alias, pem, passphrase)
-                    refresh()
+                    withContext(Dispatchers.IO) { keyManager.importPrivateKey(alias, pem, passphrase) }
+                    refreshNow()
                     _success.tryEmit(Unit)
                 } catch (e: Exception) {
                     _error.tryEmit("导入失败: ${e.message}")
@@ -112,8 +118,8 @@ class KeyManagerViewModel
         ) {
             viewModelScope.launch {
                 try {
-                    keyManager.importPublicKey(alias, pubKey)
-                    refresh()
+                    withContext(Dispatchers.IO) { keyManager.importPublicKey(alias, pubKey) }
+                    refreshNow()
                     _success.tryEmit(Unit)
                 } catch (e: Exception) {
                     _error.tryEmit("导入失败: ${e.message}")
@@ -122,13 +128,25 @@ class KeyManagerViewModel
         }
 
         fun deleteKey(alias: String) {
-            keyManager.deleteKey(alias)
-            refresh()
+            viewModelScope.launch {
+                try {
+                    withContext(Dispatchers.IO) { keyManager.deleteKey(alias) }
+                    refreshNow()
+                } catch (e: Exception) {
+                    _error.tryEmit("删除失败: ${e.message}")
+                }
+            }
         }
 
         fun deleteAllKeys() {
-            keyManager.deleteAllKeys()
-            refresh()
+            viewModelScope.launch {
+                try {
+                    withContext(Dispatchers.IO) { keyManager.deleteAllKeys() }
+                    refreshNow()
+                } catch (e: Exception) {
+                    _error.tryEmit("删除失败: ${e.message}")
+                }
+            }
         }
 
         fun copyPublicKey(text: String): Boolean =
