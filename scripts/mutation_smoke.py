@@ -62,6 +62,13 @@ MUTATIONS = [
         "{ false },",
         "*ChannelCandidateOrderingTest*",
     ),
+    (
+        "DNS AAAA gate when IPv6 disabled",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/DnsInterceptor.kt",
+        "if (question.type == org.xbill.DNS.Type.AAAA && !enableIPv6) {",
+        "if (question.type == org.xbill.DNS.Type.AAAA && enableIPv6) {",
+        "*DnsInterceptorTest*",
+    ),
 ]
 
 
