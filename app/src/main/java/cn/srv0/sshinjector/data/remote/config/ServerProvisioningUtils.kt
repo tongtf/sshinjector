@@ -22,7 +22,27 @@ internal fun isValidPublicKey(key: String): Boolean {
         return false
     }
     val b64 = parts[1]
-    return b64.length >= 32 && b64.all { it.isLetterOrDigit() || it == '+' || it == '/' || it == '=' }
+    if (b64.length < 32) return false
+    return isBase64Body(b64)
+}
+
+/**
+ * 严格 ASCII base64 (RFC 4648 §4): `A-Z a-z 0-9 + /`, `=` 只能出现在**末尾**且最多 2 个。
+ *
+ * 旧实现用 `Char.isLetterOrDigit()` —— 那是 Unicode 语义, 会放过 `é` / `٣` 这类非 ASCII
+ * 字母数字; 它们拼进 authorized_keys 后 sshd 必然拒钥 (且错误在远端、本机看不到)。
+ */
+private fun isBase64Body(value: String): Boolean {
+    var padding = 0
+    for (c in value) {
+        when {
+            c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '+' || c == '/' -> if (padding > 0) return false
+            c == '=' -> padding++
+            else -> return false
+        }
+        if (padding > 2) return false
+    }
+    return padding == 0 || value.length % 4 == 0
 }
 
 /** 计算 SHA-256 十六进制摘要 */

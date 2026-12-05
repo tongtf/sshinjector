@@ -3,6 +3,7 @@ package cn.srv0.sshinjector.domain.vpn.routing
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
 import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -83,14 +84,29 @@ class RoutingTableStore
         /** 数据面无锁读入口 (每次新建连接调一次)。 */
         override fun current(): RoutingSnapshot = current
 
-        /** 从 DataStore + Room 重新解析。连接前/规则变更后调用。 */
+        /**
+         * 从 DataStore + Room 重新解析。连接前/规则变更后调用。
+         *
+         * 读取失败 (DataStore 文件损坏/磁盘错误、Room 异常) 时**保留上一份快照**并返回它:
+         * 调用方 `VpnController` 的出口对账 collector 直接跑在 `refresh()` 上, 异常逃出去会
+         * 取消整个 collector —— 之后运行中的出口再也不会被回收 (stale exit 永久泄漏),
+         * 比"这一次没刷到新配置"严重得多。取消必须原样上抛, 否则退出会话时协程不再可取消。
+         */
         suspend fun refresh(): RoutingSnapshot =
             refreshMutex.withLock {
-                val enabled = settingsDataStore.multiExitEnabled.first()
-                val failover = settingsDataStore.multiExitFailoverEnabled.first()
-                val rules = settingsDataStore.multiExitRules.first()
-                val exits = proxyExitRepository.getEnabled()
-                val snapshot = RoutingSnapshot.build(enabled, failover, rules, exits)
+                val previous = current
+                val snapshot =
+                    try {
+                        val enabled = settingsDataStore.multiExitEnabled.first()
+                        val failover = settingsDataStore.multiExitFailoverEnabled.first()
+                        val rules = settingsDataStore.multiExitRules.first()
+                        val exits = proxyExitRepository.getEnabled()
+                        RoutingSnapshot.build(enabled, failover, rules, exits)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        return@withLock previous
+                    }
                 current = snapshot
                 snapshot
             }

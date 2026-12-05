@@ -159,9 +159,14 @@ class SettingsDataStore
             context.dataStore.data
                 .map { it[KEY_PROBE_URL]?.takeIf { url -> url.isNotBlank() } }
 
+        // 空白串与"无键"等价: 旧版本/外部编辑可能写入 "" —— 只判 null 会让下载器拿着空 URL
+        // 去 `URL("")` (MalformedURLException), 表现为"域名名单永远刷新失败"。
         val domainListUrl: Flow<String> =
             context.dataStore.data
-                .map { it[KEY_DOMAIN_LIST_URL] ?: DEFAULT_DOMAIN_LIST_URL }
+                .map { prefs ->
+                    prefs[KEY_DOMAIN_LIST_URL]?.trim()?.takeIf { url -> url.isNotEmpty() }
+                        ?: DEFAULT_DOMAIN_LIST_URL
+                }
 
         val domainListLastUpdate: Flow<Long?> =
             context.dataStore.data

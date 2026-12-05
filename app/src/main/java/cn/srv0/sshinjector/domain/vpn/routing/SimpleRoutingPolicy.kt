@@ -2,17 +2,33 @@ package cn.srv0.sshinjector.domain.vpn.routing
 
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
 
+/**
+ * 手工构造/没有原文顺序时的哨兵: 排版退回"应用块在前"的历史顺序。
+ * (见 [SimpleRoutingPolicyCodec.toText] 的优先级说明)
+ */
+internal const val UNORDERED_RULE_ORDER = Int.MAX_VALUE
+
 /** 简单模式下的应用例外: 包名 → 出口。包名精确匹配, 不含端口。 */
 data class SimpleAppRoute(
     val packageName: String,
     val exitId: String,
-)
+) {
+    /**
+     * 该"应用规则块"在原始文本里的起始行号。**不参与 equals/hashCode** —— 它是排版元数据,
+     * 不是路由语义; 保存下来只为让 [SimpleRoutingPolicyCodec.toText] 恢复应用块与域名块
+     * 谁在前 (first-match-wins 下这会改变同时命中两条规则的流量归属)。
+     */
+    internal var sourceOrder: Int = UNORDERED_RULE_ORDER
+}
 
 /** 简单模式下的域名例外: 后缀 → 出口 (`*.` 已剥掉, 与 [ExitRule.Domain] 同义)。 */
 data class SimpleDomainRoute(
     val suffix: String,
     val exitId: String,
-)
+) {
+    /** 该"域名规则块"在原始文本里的起始行号; 语义同 [SimpleAppRoute.sourceOrder]。 */
+    internal var sourceOrder: Int = UNORDERED_RULE_ORDER
+}
 
 /**
  * 简单路由模型: 一个默认出口 + 两个例外列表 (应用 / 域名)。
@@ -20,8 +36,9 @@ data class SimpleDomainRoute(
  * 它只是 `multi_exit_rules` 文本的**视图**, 不是第二份权威数据 —— 落盘仍然只有文本
  * (见 [SimpleRoutingPolicyCodec.toText])。这样数据面、匹配语义、存储格式逐字节不变。
  *
- * 列表顺序即界面顺序; `toText` 会按优先级规则重新排版 (应用保序, 域名最长后缀优先,
- * `default` 恒在最后)。`upsert*` 一律就地替换 (位置不变), 避免用户改一个出口后整行跳位。
+ * 列表顺序即界面顺序; `toText` 会按优先级规则重新排版 (应用列表保序, 域名最长后缀优先,
+ * `default` 恒在最后; 应用块与域名块之间沿用解析时的原文先后), `upsert*` 一律就地替换
+ * (位置不变), 避免用户改一个出口后整行跳位。
  */
 data class SimpleRoutingPolicy(
     val defaultExit: String = ExitId.DEFAULT,
@@ -38,6 +55,19 @@ data class SimpleRoutingPolicy(
         if (!SimpleRoutingPolicyCodec.isValidPackage(pkg)) return this
         val route = SimpleAppRoute(pkg, exit)
         val existing = apps.indexOfFirst { it.packageName == pkg }
+        if (existing >= 0) {
+            // 改出口 = 就地替换, 保持它原来的块位置 (不改与域名规则的先后)
+            route.sourceOrder = apps[existing].sourceOrder
+        } else {
+            // 新增应用例外按既有语义排到最前 (应用分流优先); 没有原文顺序时保持无序哨兵,
+            // 让 toText 回退到"应用块在前"的历史排版。
+            val firstKnown =
+                minOf(
+                    apps.minOfOrNull { it.sourceOrder } ?: UNORDERED_RULE_ORDER,
+                    domains.minOfOrNull { it.sourceOrder } ?: UNORDERED_RULE_ORDER,
+                )
+            if (firstKnown != UNORDERED_RULE_ORDER) route.sourceOrder = firstKnown - 1
+        }
         val next = if (existing < 0) apps + route else apps.toMutableList().also { it[existing] = route }
         return copy(apps = next)
     }
@@ -58,6 +88,7 @@ data class SimpleRoutingPolicy(
         val exit = normalizeExitRef(exitId) ?: return this
         val route = SimpleDomainRoute(domain, exit)
         val existing = domains.indexOfFirst { it.suffix == domain }
+        if (existing >= 0) route.sourceOrder = domains[existing].sourceOrder
         val next = if (existing < 0) domains + route else domains.toMutableList().also { it[existing] = route }
         return copy(domains = next)
     }
@@ -136,15 +167,21 @@ object SimpleRoutingPolicyCodec {
         val apps = ArrayList<SimpleAppRoute>()
         val domains = ArrayList<SimpleDomainRoute>()
         var defaultExit = ExitId.DEFAULT
+        // 记录两类规则块各自在原文里的起始行: 应用块与域名块谁在前决定 first-match 归属,
+        // 拆成两个列表后就只剩这个顺序信息可保留 (见 toText 的注释)。
+        var appBlockOrder = UNORDERED_RULE_ORDER
+        var domainBlockOrder = UNORDERED_RULE_ORDER
         for (rule in parsed.rules) {
             when (rule) {
                 is ExitRule.App -> {
                     if (rule.port != null) return ADVANCED
-                    apps += SimpleAppRoute(rule.pkg, rule.exitId)
+                    if (appBlockOrder == UNORDERED_RULE_ORDER) appBlockOrder = rule.lineNo
+                    apps += SimpleAppRoute(rule.pkg, rule.exitId).also { it.sourceOrder = appBlockOrder }
                 }
                 is ExitRule.Domain -> {
                     if (rule.port != null) return ADVANCED
-                    domains += SimpleDomainRoute(rule.suffix, rule.exitId)
+                    if (domainBlockOrder == UNORDERED_RULE_ORDER) domainBlockOrder = rule.lineNo
+                    domains += SimpleDomainRoute(rule.suffix, rule.exitId).also { it.sourceOrder = domainBlockOrder }
                 }
                 is ExitRule.Network -> return ADVANCED
                 is ExitRule.Default -> defaultExit = rule.exitId
@@ -156,19 +193,46 @@ object SimpleRoutingPolicyCodec {
     /**
      * 序列化为规则文本。
      *
-     * 排版规则即优先级: 应用行保持列表顺序 (最先匹配), 域名行按后缀长度降序
-     * (最长后缀最具体, 同长按字母保证稳定), `default` 永远最后 (否则解析时整行被丢)。
+     * 排版规则即优先级 ([RoutingTable] 是 first-match-wins):
+     * - **应用块与域名块谁在前, 沿用 [SimpleRoutingPolicy] 解析时的原文顺序**
+     *   ([SimpleAppRoute.sourceOrder] 记录块起始行)。同时命中 `app:` 与域名规则的连接只会命中
+     *   排在前面的那条; 老实现无条件先写应用行, 于是"域名规则在前"的文本过一次保存就会翻成
+     *   应用规则优先 (往返改语义)。手工构造 (没有原文顺序) 的模型保持历史排版: 应用块在前。
+     * - 块内: 应用行保持列表顺序; 域名行按后缀长度降序 (最长后缀最具体, 同长按字母保证稳定)。
+     * - `default` 永远最后 (否则解析时整行被丢)。
      */
     fun toText(policy: SimpleRoutingPolicy): String {
         val lines = ArrayList<String>(policy.apps.size + policy.domains.size + 1)
+        val appOrder = policy.apps.minOfOrNull { it.sourceOrder } ?: UNORDERED_RULE_ORDER
+        val domainOrder = policy.domains.minOfOrNull { it.sourceOrder } ?: UNORDERED_RULE_ORDER
+        val domainsFirst = domainOrder < appOrder
+        if (domainsFirst) {
+            appendDomainLines(policy, lines)
+            appendAppLines(policy, lines)
+        } else {
+            appendAppLines(policy, lines)
+            appendDomainLines(policy, lines)
+        }
+        lines += "default -> ${policy.defaultExit}"
+        return lines.joinToString("\n")
+    }
+
+    private fun appendAppLines(
+        policy: SimpleRoutingPolicy,
+        lines: MutableList<String>,
+    ) {
         for (app in policy.apps) lines += "app:${app.packageName} -> ${app.exitId}"
+    }
+
+    private fun appendDomainLines(
+        policy: SimpleRoutingPolicy,
+        lines: MutableList<String>,
+    ) {
         val sortedDomains =
             policy.domains.sortedWith(
                 compareByDescending<SimpleDomainRoute> { it.suffix.length }.thenBy { it.suffix },
             )
         for (domain in sortedDomains) lines += "${domain.suffix} -> ${domain.exitId}"
-        lines += "default -> ${policy.defaultExit}"
-        return lines.joinToString("\n")
     }
 
     /** 规范化域名: trim / 小写 / 去 `*.` 与末尾点; 非法 (空、IP、非法标签) 返回 null。 */

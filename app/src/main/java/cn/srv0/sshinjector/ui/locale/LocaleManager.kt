@@ -31,7 +31,10 @@ object LocaleManager {
                 LANGUAGE_CHINESE -> Locale.SIMPLIFIED_CHINESE
                 LANGUAGE_ENGLISH -> Locale.ENGLISH
                 LANGUAGE_RUSSIAN -> Locale("ru")
-                else -> Locale.getDefault()
+                // 跟随系统: 直接返回原 context。旧实现 `config.setLocale(Locale.getDefault())`
+                // 会把系统 LocaleList (多语言偏好) 塌缩成单一 locale, 且 `createConfigurationContext`
+                // 之后与系统语言变更脱钩 —— 系统模式下应当保持宿主配置不动。
+                else -> return base
             }
         val config = Configuration(base.resources.configuration)
         config.setLocale(locale)

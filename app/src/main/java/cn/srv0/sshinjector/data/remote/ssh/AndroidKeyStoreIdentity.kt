@@ -171,20 +171,26 @@ class AndroidKeyStoreIdentity(
             return buf.toByteArray()
         }
 
+        /**
+         * 归一到 [targetSize] 字节的**大端**坐标: 去掉所有多余的前导 0x00, 不足左侧补零。
+         *
+         * 旧实现只剥一个零 (BigInteger.toByteArray() 在最高位为 1 时会补一个符号零, 但 R/S
+         * 也可能出现多个连续前导零) → 长度仍 > targetSize 时 offset 变负, 直接
+         * `System.arraycopy` 抛 ArrayIndexOutOfBounds。这里: 尽量剥到 targetSize 为止,
+         * 超长 (数值本身放不下) 时取低 targetSize 字节兜底, 绝不越界。
+         */
         internal fun trimLeadingZero(
             bytes: ByteArray,
             targetSize: Int,
         ): ByteArray {
-            val trimmed =
-                if (bytes.size > targetSize && bytes[0].toInt() == 0) {
-                    bytes.copyOfRange(1, bytes.size)
-                } else {
-                    bytes
-                }
+            require(targetSize > 0) { "targetSize must be positive: $targetSize" }
+            var start = 0
+            while (start < bytes.size - targetSize && bytes[start].toInt() == 0) start++
+            val trimmed = if (start == 0) bytes else bytes.copyOfRange(start, bytes.size)
             if (trimmed.size == targetSize) return trimmed
+            if (trimmed.size > targetSize) return trimmed.copyOfRange(trimmed.size - targetSize, trimmed.size)
             val result = ByteArray(targetSize)
-            val offset = targetSize - trimmed.size
-            System.arraycopy(trimmed, 0, result, offset, trimmed.size)
+            System.arraycopy(trimmed, 0, result, targetSize - trimmed.size, trimmed.size)
             return result
         }
 

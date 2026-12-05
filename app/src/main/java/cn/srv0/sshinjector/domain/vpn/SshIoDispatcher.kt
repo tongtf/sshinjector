@@ -67,9 +67,13 @@ open class SshIoDispatcher
                     },
                     // 语义与 CallerRunsPolicy 完全一致, 只多一次计数: 池满时把任务跑在调用线程上
                     // (不丢弃任务 —— SSH 读协程被丢 = 该连接永久无回程)。
+                    // 计数必须放在 isShutdown 检查之后: 关闭后被丢弃的任务不是"饱和回执"
+                    // (不在调用线程上执行), 计进去会虚增 `diagnostics()` 的饱和次数。
                     RejectedExecutionHandler { r, pool ->
-                        callerRunsCount.incrementAndGet()
-                        if (!pool.isShutdown) r.run()
+                        if (!pool.isShutdown) {
+                            callerRunsCount.incrementAndGet()
+                            r.run()
+                        }
                     },
                 )
             // core 线程空闲同样回收, 完全空闲时回到 0 线程

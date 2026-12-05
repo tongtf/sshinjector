@@ -8,7 +8,6 @@ import android.os.strictmode.NetworkViolation
 import android.os.strictmode.Violation
 import cn.srv0.sshinjector.BuildConfig
 import java.util.concurrent.Executor
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -26,12 +25,21 @@ import java.util.concurrent.atomic.AtomicReference
 object StrictModeReporter {
     enum class Kind { DISK_READ, DISK_WRITE, NETWORK }
 
-    private val diskReads = AtomicLong(0)
-    private val diskWrites = AtomicLong(0)
-    private val network = AtomicLong(0)
+    /**
+     * 计数与首个栈帧的**单一快照**。分开存 (多个 AtomicLong + AtomicReference) 时
+     * `drain()` 的多次读取之间可能穿插新的 `record()`, 打出来的那一行会自相矛盾
+     * (例如计数含某次违规、首个栈帧却是另一次)。CAS 更新 + 整体 getAndSet 保证自洽。
+     */
+    private data class Snapshot(
+        val diskReads: Long = 0,
+        val diskWrites: Long = 0,
+        val network: Long = 0,
+        val firstFrame: String? = null,
+    ) {
+        val total: Long get() = diskReads + diskWrites + network
+    }
 
-    /** 第一条违规的栈 (最多 4 帧), 用来定位"是哪段代码". */
-    private val firstFrame = AtomicReference<String?>(null)
+    private val snapshot = AtomicReference(Snapshot())
 
     fun install() {
         if (!BuildConfig.DEBUG) return
@@ -62,14 +70,17 @@ object StrictModeReporter {
         kind: Kind,
         stack: Array<StackTraceElement>? = null,
     ) {
-        when (kind) {
-            Kind.DISK_READ -> diskReads.incrementAndGet()
-            Kind.DISK_WRITE -> diskWrites.incrementAndGet()
-            Kind.NETWORK -> network.incrementAndGet()
-        }
-        if (stack != null) {
-            val frame = stack.take(4).joinToString(" <- ") { it.toString() }
-            firstFrame.compareAndSet(null, frame)
+        // 栈格式化在 CAS 循环外做一次, 避免重试时重复拼接
+        val frame = stack?.take(MAX_FRAME_DEPTH)?.joinToString(" <- ") { it.toString() }
+        while (true) {
+            val cur = snapshot.get()
+            val next =
+                when (kind) {
+                    Kind.DISK_READ -> cur.copy(diskReads = cur.diskReads + 1, firstFrame = cur.firstFrame ?: frame)
+                    Kind.DISK_WRITE -> cur.copy(diskWrites = cur.diskWrites + 1, firstFrame = cur.firstFrame ?: frame)
+                    Kind.NETWORK -> cur.copy(network = cur.network + 1, firstFrame = cur.firstFrame ?: frame)
+                }
+            if (snapshot.compareAndSet(cur, next)) return
         }
     }
 
@@ -78,22 +89,20 @@ object StrictModeReporter {
      * 固定文案前缀由调用方提供, 保证 `故障归因`/节流键稳定。
      */
     fun drain(): String? {
-        val r = diskReads.getAndSet(0)
-        val w = diskWrites.getAndSet(0)
-        val n = network.getAndSet(0)
-        if (r + w + n == 0L) return null
-        val frame = firstFrame.getAndSet(null)
-        return "磁盘读 $r / 磁盘写 $w / 网络 $n" + (frame?.let { " · 首个: $it" } ?: "")
+        val s = snapshot.getAndSet(Snapshot())
+        if (s.total == 0L) return null
+        val frame = s.firstFrame
+        return "磁盘读 ${s.diskReads} / 磁盘写 ${s.diskWrites} / 网络 ${s.network}" +
+            (frame?.let { " · 首个: $it" } ?: "")
     }
 
     /** 仅供单测。 */
     internal fun resetForTest() {
-        diskReads.set(0)
-        diskWrites.set(0)
-        network.set(0)
-        firstFrame.set(null)
+        snapshot.set(Snapshot())
     }
 
     /** 当前 SDK 是否支持 penaltyListener (API 28+); minSdk 33 恒 true, 留作显式断言。 */
     fun supported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+
+    private const val MAX_FRAME_DEPTH = 4
 }

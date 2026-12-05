@@ -1,11 +1,11 @@
 package cn.srv0.sshinjector.ui.component
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.AlertDialog
@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.srv0.sshinjector.R
@@ -59,8 +60,13 @@ fun DnsModeDialog(
                         modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .clickable { onSelect(value) }
-                                .padding(vertical = 12.dp),
+                                // selectable 而不是 clickable: 让 TalkBack 读出"已选中/未选中"
+                                // 并把整行声明为单选按钮 (Role.RadioButton)。
+                                .selectable(
+                                    selected = selected == value,
+                                    role = Role.RadioButton,
+                                    onClick = { onSelect(value) },
+                                ).padding(vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

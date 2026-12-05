@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.ui.component
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
@@ -44,12 +45,16 @@ fun FloatingNavIcon(
 /**
  * 点击防抖：自上次触发起 [intervalMs] (默认 500ms) 内的重复点击只触发一次，
  * 用于确认/跳转按钮防连点。
+ *
+ * 用 [SystemClock.elapsedRealtime] (自开机起的单调时钟) 而不是 `System.currentTimeMillis()`：
+ * 后者受墙钟校正影响 (NTP 回拨/用户改时间) 可能倒退, 一次回拨就会让防抖窗口永久失效
+ * (触发时间戳跑到"未来")。窗口时长不变。
  */
 @Composable
 fun rememberClickGuard(intervalMs: Long = 500): (() -> Unit) -> Unit {
     var lastTrigger by remember { mutableStateOf(0L) }
     return { action ->
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (now - lastTrigger >= intervalMs) {
             lastTrigger = now
             action()

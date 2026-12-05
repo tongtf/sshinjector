@@ -26,12 +26,16 @@ internal fun biometricGateDecision(
     }
 
 /**
- * 设备是否具备可用的强/弱生物识别; 这是「要求认证的密钥」能否弹出认证框的前置条件。
+ * 设备是否具备**强**生物识别; 这是「要求认证的密钥」能否弹出认证框的前置条件。
+ *
+ * 必须与 [BiometricAuth] 实际使用的认证器一致 (`BIOMETRIC_STRONG`)。
+ * 旧实现用 `STRONG or WEAK`: 由于 `STRONG(15) or WEAK(255) == WEAK(255)`, 弱生物识别设备
+ * (仅人脸等, 无强生物识别) 会被判为"可用" → [biometricGateDecision] 返回 PROMPT,
+ * 而 `setAllowedAuthenticators(BIOMETRIC_STRONG)` 的认证框永远弹不出来 → fail-closed 的
+ * 门禁变成"点了没反应"。只查 STRONG 后这类设备走 DENY 兜底路径, 与认证器语义一致。
  */
 fun biometricAvailable(context: Context): Boolean =
     BiometricManager
         .from(context)
-        .canAuthenticate(
-            BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                BiometricManager.Authenticators.BIOMETRIC_WEAK,
-        ) == BiometricManager.BIOMETRIC_SUCCESS
+        .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
+        BiometricManager.BIOMETRIC_SUCCESS

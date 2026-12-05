@@ -95,8 +95,11 @@ fun AppNavGraph(
                         HelpDestination.ADD_SERVER -> navController.navigate("server/wizard")
                         HelpDestination.CONNECT ->
                             navController.navigate("dashboard") {
-                                popUpTo("dashboard") { inclusive = true }
+                                // 不能用 inclusive = true: 那会销毁既有 Dashboard 条目并重建
+                                // MainViewModel, 丢掉"连接中/待授权"状态。保留它并复用同一个条目。
+                                popUpTo("dashboard") { inclusive = false }
                                 launchSingleTop = true
+                                restoreState = true
                             }
                         HelpDestination.WHITELIST -> navController.navigate("whitelist")
                         HelpDestination.LOGS -> navController.navigate("logs")

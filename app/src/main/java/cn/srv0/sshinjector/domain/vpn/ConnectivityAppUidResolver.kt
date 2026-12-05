@@ -2,6 +2,7 @@ package cn.srv0.sshinjector.domain.vpn
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.os.SystemClock
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -52,8 +53,11 @@ class ConnectivityAppUidResolver
         /**
          * 被拒后的暂停窗口 (见 [DisableWindow]: 断开瞬间必然 `SecurityException`, 永久停用会把
          * 功能杀死到下次重启 —— 那次"修正"本身就是个新问题)。
+         *
+         * 时钟必须单调: `System.currentTimeMillis()` 在系统时间被回拨时会让窗口永不结束
+         * (功能永久停用) 或被向前跳时提前结束; `elapsedRealtime` 不受墙钟调整影响。
          */
-        private val disableWindow = DisableWindow(DISABLE_WINDOW_MS) { System.currentTimeMillis() }
+        private val disableWindow = DisableWindow(DISABLE_WINDOW_MS) { SystemClock.elapsedRealtime() }
 
         /** 惰性取一次系统服务 (构造期不碰系统服务: 单测用 mock Context 构造也不该抛)。 */
         @Volatile private var cachedConnectivity: ConnectivityManager? = null

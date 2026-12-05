@@ -13,7 +13,10 @@ import cn.srv0.sshinjector.domain.vpn.exit.ExitId
  *  - 域名规则最长后缀优先 → 插到第一个"不更长"的域名规则之前; 没有域名规则则插到
  *    `default` 之前; 连 `default` 都没有则追加到末尾。
  *
- * 入口参数非法 (出口名/包名/域名不合法) 时**原样返回** —— 调用方据此判断没写成功。
+ * 入口参数非法 (出口名/包名/域名不合法) 或新增会让规则数超过 [ExitRuleParser.MAX_RULES]
+ * 时**原样返回** —— 调用方据此判断没写成功 (`RoutingRuleEditor` 会报 `changed=false`)。
+ * 超上限必须拒绝而不是写进去: 解析器遇到第 513 行会**整份拒绝** (规则表变空), 等于把
+ * 现有路由全部静默关掉。
  */
 object RoutingRuleText {
     /**
@@ -30,17 +33,13 @@ object RoutingRuleText {
         val pkg = packageName.trim()
         val exit = exitId.trim().lowercase()
         if (!SimpleRoutingPolicyCodec.isValidPackage(pkg) || !ExitId.isValidReference(exit)) return text
-        val removed =
+        val exists = text.lineSequence().any { appPackageOf(it) == pkg }
+        if (!exists && ruleCount(text) >= ExitRuleParser.MAX_RULES) return text
+        val kept =
             text
-                .lineSequence()
+                .split("\n")
                 .filterNot { appPackageOf(it) == pkg }
                 .joinToString("\n")
-        val kept =
-            when {
-                removed.isEmpty() -> ""
-                text.endsWith("\n") && !removed.endsWith("\n") -> "$removed\n"
-                else -> removed
-            }
         return matchTrailingNewline(text, ExitRuleText.prependAppRule(kept, pkg, exit))
     }
 
@@ -59,6 +58,8 @@ object RoutingRuleText {
         val exit = exitId.trim().lowercase()
         if (!ExitId.isValidReference(exit)) return text
         val lines = text.split("\n").toMutableList()
+        val exists = lines.any { domainSuffixOf(it) == suffix }
+        if (!exists && ruleCount(text) >= ExitRuleParser.MAX_RULES) return text
         lines.removeAll { domainSuffixOf(it) == suffix }
         lines.add(domainInsertIndex(lines, suffix.length), "$suffix -> $exit")
         return matchTrailingNewline(text, lines.joinToString("\n"))
@@ -119,16 +120,23 @@ object RoutingRuleText {
     private fun isDefaultLine(line: String): Boolean = targetOf(line) == "default"
 
     /**
-     * `lineSequence()`/`split()` 会制造/吞掉末尾换行; 文本改写必须与用户原来的结尾一致
-     * (原来有就保留, 原来没有就不新增)。
+     * 与 [ExitRuleParser] 同口径的规则行数: 去掉注释/空行后的非空行, 含 `default` 与非法行
+     * (解析器的计数在语法校验之前, 超限判定看的就是这个数)。
+     */
+    private fun ruleCount(text: String): Int {
+        val lines = text.lineSequence()
+        return lines.count { it.substringBefore('#').trim().isNotEmpty() }
+    }
+
+    /**
+     * `lineSequence()` 会吃掉**所有**末尾换行; 文本改写必须与用户原来的结尾逐字节一致
+     * (原来有几个换行就保留几个, 原来没有就不新增)。
      */
     private fun matchTrailingNewline(
         original: String,
         rewritten: String,
-    ): String =
-        when {
-            original.endsWith("\n") -> if (rewritten.endsWith("\n")) rewritten else "$rewritten\n"
-            rewritten.endsWith("\n") -> rewritten.dropLast(1)
-            else -> rewritten
-        }
+    ): String {
+        val newlineCount = original.takeLastWhile { it == '\n' }.length
+        return rewritten.trimEnd('\n') + "\n".repeat(newlineCount)
+    }
 }

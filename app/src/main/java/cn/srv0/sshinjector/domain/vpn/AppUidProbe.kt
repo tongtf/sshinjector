@@ -168,7 +168,13 @@ class AppUidProbe
             connectivity: ConnectivityManager,
         ): Pair<Int, Int> =
             ServerSocket(0, LOOPBACK_BACKLOG, InetAddress.getLoopbackAddress()).use { server ->
-                Socket(InetAddress.getLoopbackAddress(), server.localPort).use { client ->
+                Socket().use { client ->
+                    // 有界 connect: `Socket(host, port)` 无超时, 回环栈异常/系统挂起时探针会永久
+                    // 占住调用线程 (UI 顶栏的 `i` 直接卡死)。回环握手正常是微秒级, 2s 足够。
+                    client.connect(
+                        InetSocketAddress(InetAddress.getLoopbackAddress(), server.localPort),
+                        CONNECT_TIMEOUT_MS,
+                    )
                     val local = client.localSocketAddress as InetSocketAddress
                     val remote = client.remoteSocketAddress as InetSocketAddress
                     query(method, connectivity, local, remote) to query(method, connectivity, remote, local)
@@ -201,5 +207,8 @@ class AppUidProbe
 
             /** 回环自测: 只用于 `connect()` 完成内核握手, 从不 `accept()` (连接已在内核表里即可查询)。 */
             const val LOOPBACK_BACKLOG = 1
+
+            /** 回环 connect 超时 (毫秒): 无超时的 `Socket(host, port)` 可能永久阻塞。 */
+            const val CONNECT_TIMEOUT_MS = 2_000
         }
     }

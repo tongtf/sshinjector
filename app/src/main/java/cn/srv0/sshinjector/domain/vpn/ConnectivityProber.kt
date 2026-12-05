@@ -296,7 +296,14 @@ class ConnectivityProber(
     }
 
     /**
-     * 读到 \n 为止 (上限 512 字节), 去掉尾部 \r\n。
+     * 读到 \n 为止 (单行保留上限 [MAX_STATUS_LINE] 字节, 去掉尾部 \r\n)。
+     *
+     * 超长行**必须继续消费到行尾** (最多再吞 [MAX_LINE_DRAIN] 字节): 旧实现到达上限就直接返回
+     * 截断文本, 同一行的剩余字节于是成为下一次 [readLine] 的"内容" —— 头部解析把续行当成下一条
+     * header (Content-Length 等), 状态行也可能被后续拼接污染。
+     * 超过 [MAX_LINE_DRAIN] 仍无换行 = 非法响应, 返回空串让调用方判失败, 不再继续解析。
+     *
+     * 读取仍走 socket 的 `soTimeout` (调用方设置), 不引入额外阻塞语义。
      *
      * @return null = **首字节即 EOF** (对端一个字节都没回)。不能折叠成空串: 空串还包含
      * "对端先回了个空行"这一种, 而 0 字节关闭恰恰是隧道断 / 远端未应答的现场 —— 折叠后
@@ -305,14 +312,20 @@ class ConnectivityProber(
     private fun readLine(input: InputStream): String? {
         val sb = StringBuilder()
         var sawByte = false
-        while (sb.length < MAX_STATUS_LINE) {
+        var consumed = 0
+        while (true) {
             val b = input.read()
             if (b < 0) return if (sawByte) sb.toString() else null
             sawByte = true
-            if (b == '\n'.code) break
-            if (b != '\r'.code) sb.append(b.toChar())
+            if (b == '\n'.code) return sb.toString()
+            consumed++
+            if (sb.length < MAX_STATUS_LINE && b != '\r'.code) {
+                sb.append(b.toChar())
+            } else if (consumed > MAX_STATUS_LINE + MAX_LINE_DRAIN) {
+                // 已吞到硬上限仍无换行 (含全 '\r' 的病态输入): 判非法响应, 别无限读
+                return ""
+            }
         }
-        return sb.toString()
     }
 
     /** 读到 EOF 为止, 上限 max 字节 (无 Content-Length 时的兜底)。 */
@@ -375,6 +388,9 @@ class ConnectivityProber(
         private const val DEFAULT_READ_TIMEOUT_MS = 5000
         private const val SOCKS_REPLY_MIN = 10
         private const val MAX_STATUS_LINE = 512
+
+        /** 超长行被截断后仍需消费的最大剩余字节 (超过则判定非法响应)。 */
+        private const val MAX_LINE_DRAIN = 4096
         private const val MAX_HEADER_LINES = 64
         private const val MAX_IP_BODY = 256
         private const val MAX_IP_LENGTH = 45

@@ -50,11 +50,13 @@ object StatsListOps {
             // 加入: 先摘掉可能残留的"统计例外行" —— 例外优先级高于命中, 不摘会出现"点了加入却没反应"
             SuggestionDirection.ADD -> StatsRuleText.addLine(StatsRuleText.removeLine(rules, exceptLine), blockLine)
             // 移出: 统计自己加的就精确删行; 命中来自基础清单/用户手写 → 加例外 (误杀救援), 同样可逆
+            // 幂等: 例外已在文本里 = 上次 REMOVE 已经救援过 (或本来就有), 再点一次必须 no-op ——
+            // 否则第二次 REMOVE 会在"无 block 行"分支重复追加例外 (文本虽去重, 但语义上会来回振荡)。
             SuggestionDirection.REMOVE ->
-                if (StatsRuleText.contains(rules, blockLine)) {
-                    StatsRuleText.removeLine(rules, blockLine)
-                } else {
-                    StatsRuleText.addLine(rules, exceptLine)
+                when {
+                    StatsRuleText.contains(rules, blockLine) -> StatsRuleText.removeLine(rules, blockLine)
+                    StatsRuleText.contains(rules, exceptLine) -> rules
+                    else -> StatsRuleText.addLine(rules, exceptLine)
                 }
         }
     }

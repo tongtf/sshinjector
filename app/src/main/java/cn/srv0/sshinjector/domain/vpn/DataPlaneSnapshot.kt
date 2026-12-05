@@ -51,16 +51,29 @@ internal data class DataPlaneSnapshot(
     val exitDiagnostics: String = "",
 ) {
     fun render(): String {
-        val head =
-            "数据面快照 · 上行 $upBytes B / 下行 $downBytes B · " +
-                "包 ↑$packetsReceived ↓$packetsSent · $rateText · " +
-                "TUN 写丢弃 $tunControlDropped 个(${tunControlDroppedBytes}B 控制包) · " +
-                "TUN 残留未解析 ${tunTrailingDropped}B · " +
-                "TUN 接口空丢包 $tunNoInterfaceDropped · " +
-                "$resourceDiagnostics · " +
-                "$tcpDiagnostics · $udpDiagnostics · $ipv6Diagnostics · $tunnelDiagnostics"
-        val withFailure = if (failureSummary.isEmpty()) head else "$head · $failureSummary"
-        return if (exitDiagnostics.isEmpty()) withFailure else "$withFailure · $exitDiagnostics"
+        // 逐节拼接后统一 join: 任一诊断串为空 (如无 UDP / 无 IPv6 / 多出口关闭) 时**整节省略**,
+        // 不留下 ` ·  · ` 这样的悬空分隔符 —— 空节既没有信息量, 还会让肉眼/正则判读误以为字段丢了。
+        // 与 failureSummary / exitDiagnostics 原本的省略语义保持一致。
+        val sections =
+            buildList {
+                add("数据面快照")
+                add("上行 $upBytes B / 下行 $downBytes B")
+                add("包 ↑$packetsReceived ↓$packetsSent")
+                add(rateText)
+                add("TUN 写丢弃 $tunControlDropped 个(${tunControlDroppedBytes}B 控制包)")
+                add("TUN 残留未解析 ${tunTrailingDropped}B")
+                add("TUN 接口空丢包 $tunNoInterfaceDropped")
+                listOf(
+                    resourceDiagnostics,
+                    tcpDiagnostics,
+                    udpDiagnostics,
+                    ipv6Diagnostics,
+                    tunnelDiagnostics,
+                    failureSummary,
+                    exitDiagnostics,
+                ).forEach { section -> if (section.isNotBlank()) add(section) }
+            }
+        return sections.joinToString(" · ")
     }
 
     companion object {

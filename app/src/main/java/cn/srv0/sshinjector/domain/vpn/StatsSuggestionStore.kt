@@ -13,6 +13,21 @@ enum class SuggestionTarget { AD_BLOCK, DOMAIN_LIST }
 enum class SuggestionDirection { ADD, REMOVE }
 
 /**
+ * [StatsSuggestionStore.toggleResult] 的结果 —— 把"取消一条已存在的建议"与"输入非法没做任何事"
+ * 分开 (Boolean 无法区分两者, 都是 false)。
+ */
+enum class ToggleOutcome {
+    /** 新插入了一条建议。 */
+    ADDED,
+
+    /** 命中去重键, 移除了原有的那条建议。 */
+    CANCELLED,
+
+    /** 输入非法 (规范化后为空), 未改动状态。 */
+    IGNORED,
+}
+
+/**
  * 建议依据 (数字原样存, 文案由 UI 按当前语言渲染 —— ViewModel 不许拼用户可见文案)。
  *
  * @param connCount 该域名的 TCP 连接数 (频率口径, 不是 DNS 查询数)。
@@ -66,6 +81,9 @@ class StatsSuggestionStore
         /**
          * 点 chip 的语义: 已有同 (domain,target) 建议 → 取消并返回 false; 否则按"与当前状态相反"
          * 建一条并返回 true。
+         *
+         * **返回值只是兼容旧调用方的布尔投影**: `false` 同时表示"取消了一条已存在建议"与
+         * "域名规范化后为空、什么都没做" (见 [toggleResult])。新调用方需要区分时用 [toggleResult]。
          */
         @Synchronized
         fun toggle(
@@ -73,17 +91,29 @@ class StatsSuggestionStore
             target: SuggestionTarget,
             currentlyInList: Boolean,
             note: SuggestionNote,
-        ): Boolean {
+        ): Boolean = toggleResult(domain, target, currentlyInList, note) == ToggleOutcome.ADDED
+
+        /**
+         * [toggle] 的显式版本: 区分 [ToggleOutcome.CANCELLED] (真的取消了一条) 与
+         * [ToggleOutcome.IGNORED] (空域名, 状态未动)。去重键仍是 `(domain, target)`。
+         */
+        @Synchronized
+        fun toggleResult(
+            domain: String,
+            target: SuggestionTarget,
+            currentlyInList: Boolean,
+            note: SuggestionNote,
+        ): ToggleOutcome {
             val d = DomainSuffixSet.normalize(domain)
-            if (d.isEmpty()) return false
+            if (d.isEmpty()) return ToggleOutcome.IGNORED
             val existing = _state.value.firstOrNull { it.domain == d && it.target == target }
             if (existing != null) {
                 _state.value = _state.value - existing
-                return false
+                return ToggleOutcome.CANCELLED
             }
             val direction = if (currentlyInList) SuggestionDirection.REMOVE else SuggestionDirection.ADD
             _state.value = _state.value + Suggestion(d, target, direction, note, System.currentTimeMillis())
-            return true
+            return ToggleOutcome.ADDED
         }
 
         /** 直接放入一条 (批量入口); 同 (domain,target) 已存在时替换。 */

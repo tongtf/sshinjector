@@ -7,8 +7,10 @@ import cn.srv0.sshinjector.domain.model.AppCategory
  * 应用分类的**纯逻辑**部分 (可 JVM 单测)。
  *
  * 规则来源按确定性从高到低:
- * 1. 系统应用 (uid < 10000 / FLAG_SYSTEM) → [AppCategory.SYSTEM];
- * 2. 内置映射表 (`assets/app_categories.txt`, 每行 `CATEGORY package`, 支持 `#` 注释) —— 覆盖实际流量的大头;
+ * 1. 内置映射表 (`assets/app_categories.txt`, 每行 `CATEGORY package`, 支持 `#` 注释) —— 覆盖实际流量的大头,
+ *    且**必须先于系统标记**: 预装/系统应用 (FLAG_SYSTEM, 如 Chrome、部分厂商浏览器) 也会出现在表里,
+ *    若先短路成 [AppCategory.SYSTEM], 这些 BROWSER/DOWNLOAD 条目永远不可达;
+ * 2. 系统应用 (uid < 10000 / FLAG_SYSTEM) → [AppCategory.SYSTEM];
  * 3. 开发者声明的 `ApplicationInfo.category` (大量应用是 UNDEFINED, 只作补充);
  * 4. 兜底 [AppCategory.OTHER]。
  *
@@ -53,8 +55,10 @@ object AppCategoryRules {
     ): AppCategory {
         // uid 未知时不猜: 归 OTHER, 只拿 5% 份额且不硬拒 (见 ResourceArbiter)
         if (uid < 0) return AppCategory.OTHER
-        if (isSystemApp || uid < FIRST_APPLICATION_UID) return AppCategory.SYSTEM
+        // 内置表优先: 预装应用同样在表里 (Chrome/YouTube/厂商浏览器), 先按系统标记短路会让
+        // 这些条目永远不可达 —— "系统" 只是兜底, 不是覆盖规则。
         packages.firstNotNullOfOrNull { rules[it] }?.let { return it }
+        if (isSystemApp || uid < FIRST_APPLICATION_UID) return AppCategory.SYSTEM
         return when (platformCategory) {
             ApplicationInfo.CATEGORY_VIDEO, ApplicationInfo.CATEGORY_AUDIO -> AppCategory.VIDEO
             ApplicationInfo.CATEGORY_SOCIAL -> AppCategory.SOCIAL
