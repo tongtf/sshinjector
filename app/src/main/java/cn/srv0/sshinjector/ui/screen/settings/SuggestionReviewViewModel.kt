@@ -36,7 +36,8 @@ data class SuggestionReviewUiState(
  * 「待确认建议」复核页 (设计 §9.3)。
  *
  * 页面只做三件事: 勾选 (默认全选)、删单条 / 全部丢弃、应用勾选项。应用后把**已应用**的条目从
- * 待确认列表移除, 未勾选的留在列表里; 撤销用 [StatsListApplier] 返回的"应用前快照"精确回写。
+ * 待确认列表移除, 未勾选的留在列表里; 撤销用 [StatsListApplier] 返回的"应用前快照"精确回写,
+ * 并把应用时移除的条目重新放回待确认列表 (否则撤销后列表空掉、这些建议再也无法被重新应用)。
  *
  * 状态映射 (i18n) 全部交给页面: 这里只有 `count` / 三个一次性布尔, 没有任何用户可见文案。
  */
@@ -50,8 +51,20 @@ class SuggestionReviewViewModel
         private val _state = MutableStateFlow(SuggestionReviewUiState())
         val state: StateFlow<SuggestionReviewUiState> = _state.asStateFlow()
 
-        /** 最近一次应用的"应用前快照" —— 撤销就是原样写回它。 */
-        private var undoToken: StatsListOps.State? = null
+        /**
+         * 最近一次应用的撤销记录。
+         *
+         * @param token "应用前快照" —— 撤销就是原样写回它。
+         * @param items 应用时从待确认列表移除的条目 —— 撤销成功后必须重新入列, 否则条目既不在
+         *   名单 (已被快照回写) 也不在待确认列表 ([applySelected] 已删), 永久丢失。
+         */
+        private data class UndoRecord(
+            val token: StatsListOps.State,
+            val items: List<Suggestion>,
+        )
+
+        /** 非空即可撤销; 只在撤销**成功**后清空 (失败要让用户重试)。 */
+        private var undoRecord: UndoRecord? = null
 
         /**
          * 应用 / 撤销串行: 两次回写交错时, 后一次会拿**同一个旧快照**覆盖前一次刚写入的结果
@@ -111,9 +124,11 @@ class SuggestionReviewViewModel
             viewModelScope.launch {
                 try {
                     opMutex.withLock {
-                        undoToken = applier.apply(chosen)
+                        val token = applier.apply(chosen)
                         // 只在写成功后移除 (失败则条目留在列表里让用户重试)
                         chosen.forEach { suggestionStore.remove(it.domain, it.target) }
+                        // 记录本次移除的条目, 撤销时按原样放回 (见 UndoRecord.items)
+                        undoRecord = UndoRecord(token, chosen)
                     }
                     _state.update { it.copy(applying = false, appliedCount = chosen.size, undone = false) }
                 } catch (e: CancellationException) {
@@ -125,16 +140,24 @@ class SuggestionReviewViewModel
             }
         }
 
-        /** 撤销最近一次应用 (精确回写应用前快照); 成功后快照作废, 不会再次回写。 */
+        /**
+         * 撤销最近一次应用 (精确回写应用前快照), 并把应用时移除的条目放回待确认列表。
+         * 成功后记录作废, 不会再次回写; 失败则保留记录供重试。
+         */
         fun undo() {
-            val token = undoToken ?: return
+            val record = undoRecord ?: return
             if (_state.value.applying) return
             _state.update { it.copy(applying = true) }
             viewModelScope.launch {
                 try {
                     opMutex.withLock {
-                        applier.restore(token)
-                        undoToken = null
+                        applier.restore(record.token)
+                        // 名单已回写, 待确认列表也要复原: 应用时移除的条目重新入列, 否则撤销后列表空掉、
+                        // 这些建议再也无法被重新应用。store 按 (domain, target) 去重, 重复入列无副作用。
+                        record.items.forEach { item ->
+                            suggestionStore.put(item.domain, item.target, item.direction, item.note)
+                        }
+                        undoRecord = null
                     }
                     _state.update { it.copy(applying = false, appliedCount = null, undone = true) }
                 } catch (e: CancellationException) {

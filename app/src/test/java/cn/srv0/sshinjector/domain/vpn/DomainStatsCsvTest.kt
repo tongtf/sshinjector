@@ -97,6 +97,32 @@ class DomainStatsCsvTest {
     }
 
     @Test
+    fun `formula-like domain and app label get an apostrophe guard and keep RFC4180 quoting`() {
+        // CSV 注入: 域名与应用名来自网络/第三方, 以 = + - @ 开头会被 Excel/Sheets 当公式执行。
+        val text =
+            DomainStatsCsv.render(
+                listOf(row(domain = "=HYPERLINK(\"http://evil\",\"x\")", appUids = listOf(10500))),
+                appLabels = mapOf(10500 to "@SUM(1+1)"),
+            )
+        assertEquals(
+            "$expectedHeader\n" +
+                "\"'=HYPERLINK(\"\"http://evil\"\",\"\"x\"\")\",,,false,2,1,100,200,1000,2000,443," +
+                "10500,'@SUM(1+1)\n",
+            text,
+        )
+    }
+
+    @Test
+    fun `every formula prefix is neutralized even when no quoting is needed`() {
+        val text = DomainStatsCsv.render(listOf("=1+1", "+1", "-1", "@x").map { row(domain = it) })
+        val lines = text.removeSuffix("\n").lines()
+        assertEquals("'=1+1,,,false,2,1,100,200,1000,2000,443,,", lines[1])
+        assertEquals("'+1,,,false,2,1,100,200,1000,2000,443,,", lines[2])
+        assertEquals("'-1,,,false,2,1,100,200,1000,2000,443,,", lines[3])
+        assertEquals("'@x,,,false,2,1,100,200,1000,2000,443,,", lines[4])
+    }
+
+    @Test
     fun `a single app uid and its label render unquoted`() {
         val text =
             DomainStatsCsv.render(

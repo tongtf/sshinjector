@@ -472,9 +472,20 @@ private class Socks5Connection(
      * 处直接 `close()`, 事件环还没把最后一段写出去就 cancel 了 selectionKey —— 客户端
      * 只收到半截响应。现场形态: 无 Content-Length 的响应 (读到 EOF 为止) 偶发整段丢失,
      * 有 Content-Length 时通常已写出所以更难复现 (CI 上 `ConnectivityProberTest` 偶发)。
+     *
+     * 客户端上行 EOF ([handleRead] 的 `read == -1`) 也走这里: 同一份队列, 同一条纪律。
      */
     @Volatile
     private var closeAfterFlush = false
+
+    /**
+     * 客户端已 EOF ([handleRead] 读到 -1), 此后不会再有上行。
+     *
+     * 置位后 [resumeLocalReadOps] 不再恢复 OP_READ: 对端 FIN 之后该 key 会**一直**可读
+     * (EOF 是电平触发的), 任何一次恢复都会让事件环反复回调、每次读回 -1 空转, 直到连接关闭。
+     */
+    @Volatile
+    private var clientReadEnded = false
 
     // 直写 channel 的互斥: eventLoop handleWrite 与 sshIoDispatcher 的 sendReplyAndClose
     // (connectToTarget 失败路径) 并发直写同一 SocketChannel 时串行化, 避免字节交错
@@ -594,7 +605,21 @@ private class Socks5Connection(
 
             if (read == -1) {
                 if (IS_DEBUG) Log.d("Socks5Proxy", "[conn=$id] handleRead: EOF (state=$state)")
-                close()
+                // 客户端不再发上行 (FIN 半关闭或整条 socket 已关)。Relaying 期不能直接 close():
+                // 回程在 callback == null 时走 pendingWrites 异步写, close() 会 cancel selectionKey,
+                // 把队列里还没写出的响应丢给事件环 —— 与远端 clean EOF 是同一个坑, 这里必须同样
+                // 先排空再关 (队列为空时 closeWhenReturnFlushed() 等价于立即 close, 所以生产客户端
+                // TcpStateMachine 整条关闭 loopback socket 的那条路行为不变)。
+                // 注意: 本栈不等待"目标之后才产生的回程" —— 生产客户端 EOF 时浏览器侧连接已被
+                // TcpStateMachine 拆掉, 再等只会白占一条 sshIoDispatcher 线程 + SSH 通道到空闲超时。
+                if (state == SocksState.Relaying) {
+                    clientReadEnded = true
+                    // EOF 是电平触发的: 先摘掉 OP_READ, 否则事件环会立刻再次报告可读并反复空转
+                    suspendLocalRead()
+                    closeWhenReturnFlushed()
+                } else {
+                    close()
+                }
                 return
             }
 
@@ -1273,6 +1298,9 @@ private class Socks5Connection(
     /**
      * 请求关闭, 但先把 [pendingWrites] 里的回程写完。
      *
+     * 两个调用点: 远端 clean EOF (`relayFromTarget` 读到 -1) 与客户端上行 EOF
+     * ([handleRead] 读到 -1) —— 两者都可能在队列里还压着写给客户端的字节。
+     *
      * 调用序: 置 [closeAfterFlush] **先于**判空 —— 这样事件环只有两种收尾方式:
      * ① 它先排空并看到标志 (关), ② 我们看到空队列 (关); 两者交叉也只会关一次
      * ([close] 幂等)。判空若在置标志之前, 事件环可能"排空 → 读标志 false → 清 OP_WRITE"
@@ -1377,6 +1405,10 @@ private class Socks5Connection(
         if (sk == null || !sk.isValid) return
         try {
             synchronized(backpressureLock) {
+                // 客户端已 EOF: 永远不该再恢复读 —— 读到的一定是又一次 -1, 恢复即事件环空转。
+                // 必须在锁内复查: 与 suspendLocalRead 的 RMW 串行, 否则"读到 flag=false →
+                // 这里 set OP_READ"可以插在 EOF 分支"置 flag → 摘 OP_READ"之间, 把位又装回去。
+                if (clientReadEnded) return
                 sk.interestOps(sk.interestOps() or SelectionKey.OP_READ)
             }
             sk.selector().wakeup()

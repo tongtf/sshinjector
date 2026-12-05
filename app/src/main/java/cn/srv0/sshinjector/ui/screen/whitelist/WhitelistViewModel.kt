@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
 @HiltViewModel
@@ -52,6 +54,20 @@ class WhitelistViewModel
         private val _dnsMode = MutableStateFlow(0)
         val dnsMode: StateFlow<Int> = _dnsMode.asStateFlow()
 
+        /**
+         * 白名单写路径的唯一串行闸 ([togglePackage] / [setPackagesEnabled])。
+         *
+         * 每条写都是「读当前集合 → 算增量 → 落库」, 而批量写是分块的 `insertAll` / `deleteAll`
+         * (见 `ServerRepository.setWhitelistPackages`), 耗时可达数秒。并发执行时, 用户刚点掉的应用
+         * 会被「全选」晚提交的分块插回去 (单条 delete 先落库、批量 insert 后落库 → 静默复原)。
+         * 所有写共用这把锁, 落库顺序 = 调用顺序; 锁内才读 [_enabledPackages], 排队期间的批量写
+         * 可能已经改过集合, 用调用时的快照会重复或反向落库。
+         *
+         * 初始化里的 flow 收集只读状态、**不进锁** —— 它只是把 DB 的权威结果同步给 UI, 进锁会被
+         * 长事务卡住 (而且收集器拿锁等自己触发的流发射没有意义)。
+         */
+        private val writeMutex = Mutex()
+
         init {
             viewModelScope.launch {
                 settingsDataStore.dnsMode.collect { _dnsMode.value = it }
@@ -69,10 +85,16 @@ class WhitelistViewModel
             enabled: Boolean,
         ) {
             viewModelScope.launch {
-                if (enabled) {
-                    serverRepository.addToWhitelist(WhitelistApp(packageName = packageName, appName = appName))
-                } else {
-                    serverRepository.removeFromWhitelist(packageName)
+                writeMutex.withLock {
+                    // 锁内取最新集合: 排在前面的批量写可能已经把它落成目标状态, 此时不该再写一次
+                    // (否则一次「取消」可能被更早排队的「全选」覆盖成重新启用)。
+                    val alreadyEnabled = packageName in _enabledPackages.value
+                    if (enabled == alreadyEnabled) return@withLock
+                    if (enabled) {
+                        serverRepository.addToWhitelist(WhitelistApp(packageName = packageName, appName = appName))
+                    } else {
+                        serverRepository.removeFromWhitelist(packageName)
+                    }
                 }
             }
         }
@@ -83,6 +105,9 @@ class WhitelistViewModel
          * **必须一次事务写完**: 逐条写会让 `enabledWhitelistFlow` 逐条发射, 而
          * `SshVpnService` 的观察者是 `collectLatest { rebuildVpnInterfaceInternal() }` ——
          * 全选几百个应用就会重建几百次 TUN (并与 disconnect 抢 `connectMutex`)。
+         *
+         * 也走 [_writeMutex]: 批量事务可能与单条 [togglePackage] 交错落库。锁内按最新集合只提交
+         * **与目标状态不同**的条目, 等待期间已被单条写处理过的应用不会被这一次批量写覆盖。
          */
         fun setPackagesEnabled(
             apps: List<InstalledApp>,
@@ -90,10 +115,18 @@ class WhitelistViewModel
         ) {
             if (apps.isEmpty()) return
             viewModelScope.launch {
-                serverRepository.setWhitelistPackages(
-                    apps.map { WhitelistApp(packageName = it.packageName, appName = it.name) },
-                    enabled = enabled,
-                )
+                writeMutex.withLock {
+                    val current = _enabledPackages.value
+                    val delta =
+                        apps
+                            .asSequence()
+                            .distinctBy { it.packageName }
+                            .filter { (it.packageName in current) != enabled }
+                            .map { WhitelistApp(packageName = it.packageName, appName = it.name) }
+                            .toList()
+                    if (delta.isEmpty()) return@withLock
+                    serverRepository.setWhitelistPackages(delta, enabled = enabled)
+                }
             }
         }
 
