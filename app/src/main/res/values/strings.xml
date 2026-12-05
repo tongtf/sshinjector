@@ -283,6 +283,7 @@ SOFTWARE.</string>
     <string name="whitelist_search_hint">搜索应用...</string>
     <string name="whitelist_search">搜索应用</string>
     <string name="whitelist_refresh">刷新应用列表</string>
+    <string name="whitelist_load_failed">应用列表加载失败，请重试</string>
     <string name="whitelist_show_system">含系统</string>
     <string name="whitelist_hide_system">隐藏系统</string>
     <string name="whitelist_select_all">全选</string>

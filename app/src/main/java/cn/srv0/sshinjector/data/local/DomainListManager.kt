@@ -93,6 +93,8 @@ class DomainListManager
                     try {
                         loadFromDisk()
                         reloadOverlay()
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         // 磁盘/DataStore 失败不能让 state 永远停在 Idle; activeMatcher 仍是内置清单
                         _state.value = DomainListState.Error(e.message ?: "域名列表加载失败")
@@ -193,6 +195,8 @@ class DomainListManager
          */
         suspend fun update(): DomainListState =
             updateMutex.withLock {
+                // 取消不是失败: 恢复刷新前状态, 否则设置页会永远停在 Loading
+                val previous = _state.value
                 _state.value = DomainListState.Loading
                 try {
                     withContext(Dispatchers.IO) {
@@ -217,7 +221,8 @@ class DomainListManager
                         }
                     }
                 } catch (e: CancellationException) {
-                    // 取消不是"列表更新失败": 吞掉会让 matcher 停在 null 视角并把取消误报成 Error
+                    // 取消不是"列表更新失败": 恢复刷新前状态, 再原样上抛。
+                    _state.value = previous
                     throw e
                 } catch (e: Exception) {
                     DomainListState.Error(e.message ?: "列表更新失败").also { _state.value = it }

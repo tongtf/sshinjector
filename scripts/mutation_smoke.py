@@ -51,7 +51,7 @@ MUTATIONS = [
     (
         "SessionTeardown drop after-tunnel usage flush",
         "app/src/main/java/cn/srv0/sshinjector/domain/vpn/SessionTeardown.kt",
-        "step(STEP_FLUSH_AFTER) { flushUsage() }",
+        "runStep(STEP_FLUSH_AFTER) { flushUsage() }",
         "// mutation: after-tunnel usage flush dropped",
         "*SessionTeardownTest*",
     ),

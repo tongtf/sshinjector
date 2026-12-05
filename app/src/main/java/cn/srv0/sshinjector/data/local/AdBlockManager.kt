@@ -67,7 +67,8 @@ class AdBlockManager
             // 配置了远程 URL 时启动周期刷新; 未配置则每隔一段时间复查一次, 以便开启后及时生效。
             scope.launch {
                 try {
-                    loadFromDisk()
+                    // 与 update/refreshOnce 共用同一把锁: 启动加载与手动刷新并发时会互相覆盖状态/文件
+                    updateMutex.withLock { loadFromDisk() }
                     while (true) {
                         // 单次刷新/读设置失败不能让周期循环永久停摆 (统计/规则会静默停在旧值)
                         try {
@@ -156,6 +157,9 @@ class AdBlockManager
         }
 
         private suspend fun updateLocked(url: String): AdBlockRemoteState {
+            // 取消不是失败: 恢复刷新前的状态, 否则页面/消费方会永远停在 Loading
+            // (currentRules() 变 null, VpnController 静默回退内置清单)。
+            val previous = _state.value
             _state.value = AdBlockRemoteState.Loading
             return try {
                 withContext(Dispatchers.IO) {
@@ -172,7 +176,8 @@ class AdBlockManager
                     AdBlockRemoteState.Ready(decoded, now).also { _state.value = it }
                 }
             } catch (e: CancellationException) {
-                // 取消不是失败: 不能把状态改成 Error (更不能走缓存回退), 必须原样上抛。
+                // 取消不是失败: 恢复刷新前状态 (不能停在 Loading), 原样上抛。
+                _state.value = previous
                 throw e
             } catch (e: IOException) {
                 // Network failure (reset/timeout/DNS): fall back to the verified local cache, not the raw socket error.

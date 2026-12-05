@@ -90,6 +90,7 @@ fun WhitelistScreen(
     val allApps by viewModel.cachedApps.collectAsState()
     val loaded by viewModel.appsLoaded.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val loadFailed by viewModel.loadFailed.collectAsState()
 
     // 初始加载与"从系统设置/安装器返回"共用这一条路径: `loadApps` 只在 ViewModel 内起协程,
     // 真正的 PackageManager 全量扫描由 InstalledAppsSource 切到 Dispatchers.IO —— 主线程
@@ -352,6 +353,27 @@ fun WhitelistScreen(
                         },
                         modifier = Modifier.weight(1f),
                     )
+                }
+            }
+
+            if (loadFailed) {
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.errorContainer)
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        stringResource(R.string.whitelist_load_failed),
+                        modifier = Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        fontSize = 13.sp,
+                    )
+                    TextButton(onClick = { viewModel.refreshApps() }) {
+                        Text(stringResource(R.string.wizard_retry))
+                    }
                 }
             }
 

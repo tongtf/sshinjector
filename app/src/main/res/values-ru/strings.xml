@@ -262,6 +262,7 @@
     <string name="whitelist_search_hint">Поиск приложений…</string>
     <string name="whitelist_search">Поиск приложений</string>
     <string name="whitelist_refresh">Обновить список</string>
+    <string name="whitelist_load_failed">Не удалось загрузить список приложений. Повторите попытку</string>
     <string name="whitelist_show_system">Показать системные</string>
     <string name="whitelist_hide_system">Скрыть системные</string>
     <string name="whitelist_select_all">Выбрать все</string>

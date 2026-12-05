@@ -36,6 +36,10 @@ class WhitelistViewModel
         private val _appsLoaded = MutableStateFlow(false)
         val appsLoaded: StateFlow<Boolean> = _appsLoaded.asStateFlow()
 
+        /** 最近一次扫描是否失败: 失败仍置 [appsLoaded] (避免永久转圈), 但页面要给出重试提示。 */
+        private val _loadFailed = MutableStateFlow(false)
+        val loadFailed: StateFlow<Boolean> = _loadFailed.asStateFlow()
+
         /**
          * 应用列表是否在加载中。页面据此禁用刷新按钮 —— 刷新与首次加载都会走
          * [loadApps] 的在途闸, 但按钮本身要给出可见反馈 (否则连点两次看起来像没反应)。
@@ -144,11 +148,13 @@ class WhitelistViewModel
             loadJob =
                 viewModelScope.launch {
                     _isLoading.value = true
+                    _loadFailed.value = false
                     try {
                         _cachedApps.value = installedAppsSource.load(forceRefresh)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        _loadFailed.value = true
                         VpnController.appLogThrottled(
                             "应用列表加载失败 · ${e.message} — 保留上次结果, 可下拉刷新重试",
                             level = LogLevel.WARNING,

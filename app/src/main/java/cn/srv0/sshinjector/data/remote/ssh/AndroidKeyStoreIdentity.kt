@@ -188,7 +188,11 @@ class AndroidKeyStoreIdentity(
             while (start < bytes.size - targetSize && bytes[start].toInt() == 0) start++
             val trimmed = if (start == 0) bytes else bytes.copyOfRange(start, bytes.size)
             if (trimmed.size == targetSize) return trimmed
-            if (trimmed.size > targetSize) return trimmed.copyOfRange(trimmed.size - targetSize, trimmed.size)
+            // 数值本身放不下: 绝不能截断低 targetSize 字节 —— 那会产生"看起来合法但签名错误"的
+            // 坐标, 且本栈没有本地可观测痕迹。抛异常让调用方明确失败。
+            require(trimmed.size < targetSize) {
+                "ECDSA coordinate does not fit $targetSize bytes (was ${trimmed.size})"
+            }
             val result = ByteArray(targetSize)
             System.arraycopy(trimmed, 0, result, targetSize - trimmed.size, trimmed.size)
             return result
