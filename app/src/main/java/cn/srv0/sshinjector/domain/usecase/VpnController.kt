@@ -2291,6 +2291,14 @@ class VpnController
         fun isVpnRunning(): Boolean = isRunning
 
         /**
+         * 单测钩子: 直接把控制器置为运行态, 用于只验证断开/强制清理链的用例
+         * (生产运行态只由 `connect()` 置位, 走完整建连会引入 Android/TUN 依赖)。
+         */
+        internal fun markRunningForTest() {
+            isRunning = true
+        }
+
+        /**
          * 上报端到端健康结果 (SshVpnService 的探测循环驱动)。
          * 相同值重复上报会被 StateFlow 的相等性去重, 无需调用方节流。
          */

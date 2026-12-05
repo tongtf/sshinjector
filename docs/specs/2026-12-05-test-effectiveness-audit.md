@@ -50,7 +50,7 @@
 
 ### P1 — 与目标不符 / 真实防线缺口
 
-- **P1-1 编排层几乎零覆盖**: `VpnController` 1/1133 (0.1%)、`SshVpnService` 0/667 (0%)、`MainViewModel` 0/258 (0%); `JschSshClient` 20.4%、`DnsInterceptor` 49.8%。连接/断开/重连/会话生命周期/网络切换接线全在 0% 区。
+- **P1-1 编排层几乎零覆盖**: `VpnController` 1/1133 (0.1%)、`SshVpnService` 0/667 (0%)、`MainViewModel` 0/258 (0%); `JschSshClient` 20.4%、`DnsInterceptor` 49.8%。连接/断开/重连/会话生命周期/网络切换接线全在 0% 区。→ **2026-12-05 部分落地**: `disconnect()` / `forceReset()` 已有真实 `VpnController` + Mockito 假协作者的编排测试 (见 §7), `connect()` / `autoReconnect()` / `SshVpnService` 生命周期仍待补。
 - **P1-2 覆盖率目标未达标且未设门槛**:
   | 包 | 方案目标 | 实际 | 强制门槛 |
   |---|---|---|---|
@@ -144,13 +144,14 @@ python3 scripts/check_coverage.py
 | 远端解析候选遍历 | `RemoteResolvePlanner.kt` (`probeCandidates` 的决策部分) | `RemoteResolvePlannerTest` 8 条: 首个成功 / 会话×DNS 轮换 / 全 Unavailable 取最后 detail / Failed 不陪跑 / 无响应 / 总预算耗尽 / 单候选被剩余预算封顶 / 零候选 |
 | 开通道候选循环 | `ChannelOpenPlanner.kt` (`createDirectChannel` 的账本/归因, 含 `classifyFailure`) | `ChannelOpenPlannerTest` 10 条: 份额 / 剩余预算 / 硬顶 / 预算耗尽不计次 / 迟滞边界 / 全秒拒 / 有迟滞不算秒拒 / 提前 break / 目标层失败 / 四类会话死亡证据 |
 | 往返探活归因 | `RoundTripProbe.kt` (`verifySessionRoundTrip` 的黑洞判据) | `RoundTripProbeTest` 6 条: 2.5s 边界 / 秒级 exec 被拒**不是**黑洞 / timeout 文案大小写 / 慢失败 / 自定义阈值 |
+| 编排断开链 (P1-1 切片) | `VpnControllerDisconnectTest` (真实 `VpnController` + Mockito 假协作者) | 3 条: `disconnect()` 全序 / `stopAll` 抛异常仍完成后续清理 / `forceReset()` 未运行时也走同一份 teardown。**未引入 Robolectric** (断开链只碰 `Log` 默认值与 mock `Context`) |
 
 同时修掉一处真实漂移: `forceReset()` 旧实现没有 `resource.usage.flush()`, 强制断开 (看门狗
 超 3s 兜底路径) 会丢失本会话用量统计; 现在两条路径共用同一份清理段。
 
-总数 828 → **886**; `ktlintCheck` / `detekt` / `lintDebug` 全绿; 基线上调到 886。
-覆盖率 **≈29.3%** (35 包; 基线 29.37%, 0.5pp 抖动容差内。`DnsInterceptor` 57.1% → 64.7%,
-`MainViewModelKt` 1/9 → 9/9, `data.remote.ssh` 26.6% → 28.7%)。
+总数 828 → **889**; `ktlintCheck` / `detekt` / `lintDebug` 全绿; 基线上调到 889。
+覆盖率 **30.22%** (35 包; `domain.usecase` 13.6% → **26.4%**, `data.remote.ssh` 26.6% → 28.7%,
+`DnsInterceptor` 57.1% → 64.7%, `MainViewModelKt` 1/9 → 9/9)。
 
 仍未执行 (明确): `VpnController.connect()` / `SshVpnService` 生命周期整链的端到端测试
 (仍需 `VpnServiceGateway` + Robolectric/Hilt runner), 以及 `domain.usecase` / `ui.viewmodel`
