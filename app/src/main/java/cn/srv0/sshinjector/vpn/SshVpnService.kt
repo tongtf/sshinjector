@@ -1361,8 +1361,15 @@ class SshVpnService : VpnService() {
             // registerNetworkCallback(NOT_VPN) + "VALIDATED 才算数"来近似"物理网络切换":
             // 打开 Wi-Fi 时蜂窝仍在, 旧实现只按 activeNetwork 过滤会把这条事件整条丢掉。
             connectivityManager?.registerNetworkCallback(request, networkCallback)
-            // 注册瞬间会对当前网络回调一次 onAvailable — 预置去重键抑制自触发
-            networkReconnect.reset(currentPhysicalNetworkId())
+            // 注册瞬间会对当前网络回调一次 onAvailable — 预置去重键抑制自触发。
+            // 同时把**当前承载 VPN 的物理网络**预置进 validatedNetworks: 注册时该网络可能还没
+            // VALIDATED (系统校验/门户探测晚于 SSH 建连), 之后校验完成会再回调一次
+            // onCapabilitiesChanged(VALIDATED) —— 旧实现把它当成"物理网络可用"触发整会话重连,
+            // 现场表现为连上 10s 后无故自断重连 (真机 2026-12-06 07:40:02)。
+            // 仅加当前物理网络 id: 新网络 (Wi-Fi/蜂窝切换) id 不同, 仍会正常触发。
+            val initialPhysical = currentPhysicalNetworkId()
+            networkReconnect.reset(initialPhysical)
+            if (initialPhysical > 0) validatedNetworks.add(initialPhysical)
         } catch (e: Exception) {
             Log.e("SshVpnService", "Failed to register network callback: ${e.message}")
             VpnController.appLogThrottled(
@@ -1373,13 +1380,39 @@ class SshVpnService : VpnService() {
         }
     }
 
-    /** 当前物理网络 id; VPN 自身是默认网络时返回 -1 (这不是"物理网络切换")。 */
+    /**
+     * 当前承载 VPN 的物理网络 id。
+     *
+     * VPN 起来后 `activeNetwork` 就是本 VPN 的 TUN, 不能直接拿它当"物理网络"；此时从
+     * `allNetworks` 里选一条非 VPN、具备 INTERNET 的 Wi-Fi/蜂窝 (VALIDATED 优先)。
+     * 找不到返回 -1。
+     */
+    @Suppress("DEPRECATION") // getAllNetworks 在 API 31+ 标记 deprecated, 但仍是在 VPN 活动时枚举物理网络的唯一途径
     private fun currentPhysicalNetworkId(): Long =
         try {
             val cm = connectivityManager ?: return -1L
-            val active = cm.activeNetwork ?: return -1L
-            val caps = cm.getNetworkCapabilities(active)
-            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) -1L else active.networkHandle
+            val active = cm.activeNetwork
+            val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
+            if (active != null && activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) {
+                return active.networkHandle
+            }
+            cm.allNetworks
+                .asSequence()
+                .filter { it.networkHandle > 0 }
+                .mapNotNull { network ->
+                    val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    ) {
+                        return@mapNotNull null
+                    }
+                    network.networkHandle to caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                }.sortedByDescending { it.second }
+                .firstOrNull()
+                ?.first
+                ?: -1L
         } catch (_: Exception) {
             -1L
         }

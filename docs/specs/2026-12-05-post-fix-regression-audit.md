@@ -69,7 +69,26 @@
 - Compose 屏幕布局、`SshVpnService` 全状态机、真机网络切换/锁屏重连、bio-metric 流程仍以 `docs/specs/2026-10-18-device-verification-checklist.md` 为准。
 - 原 627 条中的 150 条 NEEDS_VERIFY 与 149 条 FALSE_POSITIVE 未被当作缺陷修改；其中需要设备/服务端证据的项保留在 triage 文档，不靠猜测改代码。
 
-## 5. 证据与复现
+## 5. 真机日志复核（2026-12-06）
+
+Release 1.3.6 真机日志（07:39–07:40）复核结果：
+
+- **07:40:02 连上 10s 后无故“物理网络可用 → 2s 后自动重连”**：确认是启动期系统网络校验
+  晚于 SSH 建连完成。注册回调时没有把“当前承载 VPN 的物理网络”预置进 `validatedNetworks`，
+  校验完成后的 `onCapabilitiesChanged(VALIDATED)` 被当成新网络。已修：注册时预置当前物理
+  网络 id（VPN 活动时从 `allNetworks` 里排除 VPN 选取 Wi-Fi/蜂窝），只抑制同一网络的首次
+  校验回调；真正的新网络 id 不同，仍会触发重连。
+- **07:40:26 `SSH 会话创建失败 · pool-1 — Auth fail for methods 'publickey'`**：3 条池会话
+  使用同一把公钥，2 条成功、1 条被服务端拒绝，指向服务端瞬时限制/连接抖动而非应用密钥错误。
+  本次“无故重连”会额外制造 3 条新会话，已修；若复现，查服务端 `sshd` 日志中的
+  `Failed publickey` / `maximum authentication attempts` / `MaxStartups`。
+- **07:40:40 单条 `www.google.com:443` 零回程（上行 534B / 下行 0B / 存活 347ms，
+  客户端 RST/FIN）**：同一时间其它 Google 域名与另一条 `www.google.com` 连接均正常，
+  更像浏览器连接竞速中取消的备用连接，或远端单个 IPv4 端点无响应。单次不按本栈故障处理；
+  若同一域名反复出现，按 AGENTS 的 `gai.conf`/IPv4 黑洞排查流程在 VPS 侧复核。
+- **UDP 443 丢弃**：QUIC 未实现，按既有降级策略由客户端回退 TCP，属预期。
+
+## 6. 证据与复现
 
 ```bash
 JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew testDebugUnitTest ktlintCheck detekt lintDebug
