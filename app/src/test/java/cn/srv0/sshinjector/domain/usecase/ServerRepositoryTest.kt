@@ -136,12 +136,38 @@ class ServerRepositoryTest {
             // 不可编辑字段沿用既有值
             assertEquals("Ed25519", saved.keyAlgorithm)
             assertEquals("pp-enc", saved.keyPassphrase)
-            assertEquals("SHA256:abc", saved.hostKeyFingerprint)
+            // host 变了: 旧指纹不能带到新主机 (否则新主机会被判 CHANGED), 且要显式清 DB
+            assertEquals(null, saved.hostKeyFingerprint)
+            verify(serverDao).clearHostKeyFingerprint(7)
             assertEquals(DnsMode.LOCAL, saved.dnsMode)
             assertEquals("1.1.1.1", saved.remoteDnsServer)
             assertEquals("[\"com.a\"]", saved.allowedPackages)
             assertEquals("10.0.0.0/8", saved.excludedRoutes)
             assertEquals(Date(12345), saved.createdAt)
+        }
+
+    @Test
+    fun `edit with unchanged endpoint keeps the stored fingerprint`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            whenever(serverDao.getByIdBlocking(7)).thenReturn(
+                ServerEntity(
+                    id = 7,
+                    name = "old",
+                    host = "a.com",
+                    port = 22,
+                    username = "u",
+                    keyAlias = "k",
+                    hostKeyFingerprint = "SHA256:abc",
+                ),
+            )
+
+            repository.saveServerEdit(7, config(id = 7, name = "new", host = "a.com"), setAsDefault = false)
+
+            val captor = argumentCaptor<ServerEntity>()
+            verify(serverDao).update(captor.capture())
+            assertEquals("host 未变时必须保留已固定指纹", "SHA256:abc", captor.firstValue.hostKeyFingerprint)
+            verify(serverDao, times(0)).clearHostKeyFingerprint(7)
         }
 
     @Test

@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
@@ -49,6 +51,14 @@ class ServerListViewModel
 
         private val _error = MutableSharedFlow<String>(extraBufferCapacity = 1)
         val error = _error.asSharedFlow()
+
+        /**
+         * 串行化「设为默认 / 取消默认」的读-改-写。
+         *
+         * 两处都必须进锁: 连点时第二次点击若在第一次写回之前读到旧的 `isActive`, 就会把
+         * "取消默认"再算成"设为默认" —— 表现为开关卡住不动。
+         */
+        private val defaultToggleMutex = Mutex()
 
         init {
             viewModelScope.launch {
@@ -91,11 +101,13 @@ class ServerListViewModel
         fun toggleDefault(id: Long) {
             viewModelScope.launch {
                 try {
-                    val server = serverRepository.getServerById(id)
-                    if (server?.isActive == true) {
-                        serverRepository.deactivateAllServers()
-                    } else {
-                        serverRepository.setActiveServer(id)
+                    defaultToggleMutex.withLock {
+                        val server = serverRepository.getServerById(id)
+                        if (server?.isActive == true) {
+                            serverRepository.deactivateAllServers()
+                        } else {
+                            serverRepository.setActiveServer(id)
+                        }
                     }
                 } catch (e: Exception) {
                     _error.tryEmit("切换默认服务器失败: ${e.message}")

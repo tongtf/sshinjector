@@ -333,6 +333,7 @@
     <string name="domain_stats_export_ok">已导出到下载目录</string>
     <string name="domain_stats_export_failed">导出失败</string>
     <string name="domain_stats_resolve_failed">解析失败</string>
+    <string name="domain_stats_refresh_failed">刷新失败</string>
     <string name="domain_stats_ip_unavailable">未解析到真实 IP</string>
     <string name="domain_stats_use_remote_resolve">使用远端解析 (经 SSH)</string>
     <string name="domain_stats_remote_unavailable">本地视角 (远端不可用)</string>
@@ -458,6 +459,7 @@
     <string name="multi_exit_delete_rules">同时删除引用它的 %1$d 条规则</string>
     <string name="multi_exit_max_exits">最多 4 个附加出口</string>
     <string name="multi_exit_reconnect_required">已保存 · 附加出口在下次连接时启动</string>
+    <string name="multi_exit_update_failed">保存失败</string>
     <string name="multi_exit_shared_uid">共享 uid</string>
     <string name="multi_exit_shared_uid_desc">多个应用共用同一个 uid, 规则会影响同组全部应用</string>
     <string name="multi_exit_ip_rule_note">提示: 远端解析模式下域名连接使用假 IP, IP / 网段规则只对"直接连接 IP"的请求生效。</string>

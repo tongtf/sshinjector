@@ -62,6 +62,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -179,10 +180,11 @@ fun DashboardScreen(
 
     LaunchedEffect(Unit) { keyViewModel.refresh() }
 
-    var columnMode by remember { mutableStateOf(false) }
-    var showServerMenu by remember { mutableStateOf<Long?>(null) }
-    var showAddChoice by remember { mutableStateOf(false) }
-    var showDnsDialog by remember { mutableStateOf(false) }
+    var columnMode by rememberSaveable { mutableStateOf(false) }
+    var showServerMenu by rememberSaveable { mutableStateOf<Long?>(null) }
+    var showAddChoice by rememberSaveable { mutableStateOf(false) }
+    var showDnsDialog by rememberSaveable { mutableStateOf(false) }
+    // ServerConfig 不是 Parcelable/Serializable, 不进 SavedState: 旋转仅相当于"取消删除"。
     var pendingDelete by remember { mutableStateOf<ServerConfig?>(null) }
 
     val serverConnectionStatus = state.serverConnectionStatus
@@ -771,18 +773,20 @@ private fun ColumnScope.KeysSection(
                                         keyViewModel.copyPublicKey(
                                             key.publicKey,
                                         )
-                                    if (success) {
-                                        val label =
-                                            context.resources.getString(
-                                                cn.srv0.sshinjector.R.string.dashboard_key_copied,
-                                            )
-                                        android.widget.Toast
-                                            .makeText(
-                                                context,
-                                                label,
-                                                android.widget.Toast.LENGTH_SHORT,
-                                            ).show()
-                                    }
+                                    val label =
+                                        context.resources.getString(
+                                            if (success) {
+                                                cn.srv0.sshinjector.R.string.dashboard_key_copied
+                                            } else {
+                                                cn.srv0.sshinjector.R.string.dashboard_copy_failed
+                                            },
+                                        )
+                                    Toast
+                                        .makeText(
+                                            context,
+                                            label,
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
                                 },
                         contentAlignment = Alignment.Center,
                     ) {

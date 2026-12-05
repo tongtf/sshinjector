@@ -333,6 +333,7 @@
     <string name="domain_stats_export_ok">Экспортировано в «Загрузки»</string>
     <string name="domain_stats_export_failed">Ошибка экспорта</string>
     <string name="domain_stats_resolve_failed">Ошибка определения</string>
+    <string name="domain_stats_refresh_failed">Не удалось обновить</string>
     <string name="domain_stats_ip_unavailable">Реальный IP не определён</string>
     <string name="domain_stats_use_remote_resolve">Определять удалённо (через SSH)</string>
     <string name="domain_stats_remote_unavailable">Локальный вид (удалённо недоступно)</string>
@@ -458,6 +459,7 @@
     <string name="multi_exit_delete_rules">Удалить %1$d правил(а), которые на него ссылаются</string>
     <string name="multi_exit_max_exits">Не более 4 дополнительных выходов</string>
     <string name="multi_exit_reconnect_required">Сохранено · дополнительные выходы запустятся при следующем подключении</string>
+    <string name="multi_exit_update_failed">Не удалось сохранить</string>
     <string name="multi_exit_shared_uid">Общий uid</string>
     <string name="multi_exit_shared_uid_desc">Несколько приложений используют один uid; правило затронет все</string>
     <string name="multi_exit_ip_rule_note">Примечание: в режиме удалённого DNS доменные подключения используют поддельные IP, поэтому правила IP/CIDR действуют только при прямом подключении к IP.</string>

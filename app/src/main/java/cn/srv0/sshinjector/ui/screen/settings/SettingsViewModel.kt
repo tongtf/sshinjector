@@ -29,6 +29,7 @@ class SettingsViewModel
         private val settingsDataStore: SettingsDataStore,
         private val suggestionStore: StatsSuggestionStore,
         private val domainStatsStore: DomainStatsStore,
+        private val vpnController: VpnController,
     ) : ViewModel() {
         val autoConnect: StateFlow<Boolean> =
             settingsDataStore.autoConnect
@@ -112,6 +113,9 @@ class SettingsViewModel
         fun setDnsMode(mode: Int) =
             viewModelScope.launch {
                 settingsDataStore.setDnsMode(mode)
+                // 与 MainViewModel.applyDnsMode 同一判据: 未连接时没有可重建的 VPN 接口,
+                // 仍发 ACTION_REBUILD 只会把 START_STICKY 服务无意义地拉起来。
+                if (!vpnController.isVpnRunning()) return@launch
                 try {
                     val intent =
                         Intent(context, SshVpnService::class.java).apply {

@@ -82,6 +82,7 @@ fun MultiExitScreen(
     val maxExits = stringResource(R.string.multi_exit_max_exits)
     val renameFailed = stringResource(R.string.multi_exit_rename_failed)
     val reconnectRequired = stringResource(R.string.multi_exit_reconnect_required)
+    val updateFailed = stringResource(R.string.multi_exit_update_failed)
 
     LaunchedEffect(state.message) {
         val message = state.message ?: return@LaunchedEffect
@@ -92,6 +93,7 @@ fun MultiExitScreen(
                 MultiExitViewModel.MSG_MAX_EXITS -> maxExits
                 MultiExitViewModel.MSG_RENAME_FAILED -> renameFailed
                 MultiExitViewModel.MSG_RECONNECT_REQUIRED -> reconnectRequired
+                MultiExitViewModel.MSG_UPDATE_FAILED -> updateFailed
                 else -> message
             }
         snackbar.showSnackbar(text)

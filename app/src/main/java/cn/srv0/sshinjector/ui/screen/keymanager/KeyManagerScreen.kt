@@ -91,6 +91,13 @@ fun KeyManagerScreen(
     var showDeleteAllDialog by remember { mutableStateOf(false) }
     var keyToDelete by remember { mutableStateOf("") }
 
+    // 私钥明文 (importedKey) 与导入类型是屏幕级状态: 对话框关闭后必须清空,
+    // 且刻意留在 remember (不进 SavedState) —— 明文私钥不允许落盘。
+    val clearImportDraft = {
+        importedKey = ""
+        importIsPublic = false
+    }
+
     LaunchedEffect(Unit) { viewModel.refresh() }
     LaunchedEffect(Unit) {
         viewModel.error.collect { msg ->
@@ -408,6 +415,8 @@ fun KeyManagerScreen(
                 hints = rememberFieldHintsEnabled(),
                 onConfirm = { isPublic, keyContent, passphrase ->
                     showImportDialog = false
+                    // 私钥明文只活在对话框打开期间: 提交即清, 重新打开不会回填
+                    clearImportDraft()
                     val alias = "imported_${System.currentTimeMillis()}"
                     if (isPublic) {
                         viewModel.importPublicKey(alias, keyContent)
@@ -415,7 +424,10 @@ fun KeyManagerScreen(
                         viewModel.importPrivateKey(alias, keyContent, passphrase)
                     }
                 },
-                onDismiss = { showImportDialog = false },
+                onDismiss = {
+                    showImportDialog = false
+                    clearImportDraft()
+                },
                 isPublic = importIsPublic,
                 onIsPublicChange = { importIsPublic = it },
                 keyContent = importedKey,

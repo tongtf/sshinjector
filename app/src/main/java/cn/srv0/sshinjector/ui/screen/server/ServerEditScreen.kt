@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,30 +82,42 @@ fun ServerEditScreen(
     val isNew = serverId == -1L
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var name by remember { mutableStateOf("") }
-    var host by remember { mutableStateOf("") }
-    var port by remember { mutableStateOf("22") }
-    var username by remember { mutableStateOf("") }
-    var keyAlias by remember { mutableStateOf("") }
+    // 表单状态用 rememberSaveable：旋转/进程重建后未保存的编辑不再丢失。
+    // 本页没有密码/私钥输入 (密钥只存别名)，与凭据相关的只有 storedHasPassword 这个
+    // 布尔派生标记 —— 非敏感，可安全进 SavedState。
+    var name by rememberSaveable { mutableStateOf("") }
+    var host by rememberSaveable { mutableStateOf("") }
+    var port by rememberSaveable { mutableStateOf("22") }
+    var username by rememberSaveable { mutableStateOf("") }
+    var keyAlias by rememberSaveable { mutableStateOf("") }
     var showKeyDropdown by remember { mutableStateOf(false) }
-    var enableIPv6 by remember { mutableStateOf(true) }
-    var mtu by remember { mutableStateOf("1500") }
-    var keepAlive by remember { mutableStateOf("30") }
-    var setAsDefault by remember { mutableStateOf(false) }
-    var socksPort by remember { mutableStateOf("1080") }
+    var enableIPv6 by rememberSaveable { mutableStateOf(true) }
+    var mtu by rememberSaveable { mutableStateOf("1500") }
+    var keepAlive by rememberSaveable { mutableStateOf("30") }
+    var setAsDefault by rememberSaveable { mutableStateOf(false) }
+    var socksPort by rememberSaveable { mutableStateOf("1080") }
     // T-17: 老版本可能存过纯密码认证的服务器 (本页无密码输入框), 这类条目不能强行要求密钥
-    var storedHasPassword by remember { mutableStateOf(false) }
+    var storedHasPassword by rememberSaveable { mutableStateOf(false) }
+    // 一次性 DB 加载守卫：rememberSaveable 已恢复表单后不能再跑一次 load 覆盖未保存的编辑。
+    // key = serverId，真正切换服务器时守卫随 key 重置为 false, 仍会重新加载。
+    var detailLoaded by rememberSaveable(serverId) { mutableStateOf(false) }
 
     val availableKeys by viewModel.keyAliases.collectAsState()
     val globalSettings by viewModel.globalSettings.collectAsState()
     val storedFingerprint by viewModel.storedFingerprint.collectAsState()
     val guard = rememberClickGuard()
     val scope = rememberCoroutineScope()
-    var saveAttempted by remember { mutableStateOf(false) }
+    var saveAttempted by rememberSaveable { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val showHints = rememberFieldHintsEnabled()
 
     LaunchedEffect(serverId) {
+        if (detailLoaded) return@LaunchedEffect
+        if (isNew) {
+            // 新建页没有 DB 行可加载, 直接落守卫, 避免重建后重复执行。
+            detailLoaded = true
+            return@LaunchedEffect
+        }
         viewModel.load(serverId) { entity ->
             name = entity.name
             host = entity.host
@@ -117,6 +130,7 @@ fun ServerEditScreen(
             setAsDefault = entity.isActive
             socksPort = entity.socksPort.toString()
             storedHasPassword = !entity.password.isNullOrBlank()
+            detailLoaded = true
         }
     }
 

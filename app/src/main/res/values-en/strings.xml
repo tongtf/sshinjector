@@ -333,6 +333,7 @@
     <string name="domain_stats_export_ok">Exported to Downloads</string>
     <string name="domain_stats_export_failed">Export failed</string>
     <string name="domain_stats_resolve_failed">Resolution failed</string>
+    <string name="domain_stats_refresh_failed">Refresh failed</string>
     <string name="domain_stats_ip_unavailable">No real IP resolved</string>
     <string name="domain_stats_use_remote_resolve">Resolve remotely (over SSH)</string>
     <string name="domain_stats_remote_unavailable">Local view (remote unavailable)</string>
@@ -458,6 +459,7 @@
     <string name="multi_exit_delete_rules">Also delete the %1$d rules that reference it</string>
     <string name="multi_exit_max_exits">At most 4 additional exits</string>
     <string name="multi_exit_reconnect_required">Saved · additional exits start on the next connection</string>
+    <string name="multi_exit_update_failed">Failed to save</string>
     <string name="multi_exit_shared_uid">Shared uid</string>
     <string name="multi_exit_shared_uid_desc">Several apps share this uid; the rule affects all of them</string>
     <string name="multi_exit_ip_rule_note">Note: in remote-DNS mode domain connections use fake IPs, so IP/CIDR rules only match requests that connect to an IP literal.</string>

@@ -64,6 +64,8 @@ class ServerRepository
          * - 既有行已被并发删除时抛 [IllegalStateException]（旧实现静默返回 id，UI 当成功关页，
          *   用户以为改了其实什么都没落库 —— R9）。
          * - 密码仅在表单提供时重新加密，否则原样保留已加密密文（字节稳定）。
+         * - host/port 变化时清空已钉的主机指纹，让新主机重新走 TOFU —— 旧指纹是按旧端点
+         *   钉的，继续比对必然 CHANGED（或在并发 TOFU 回填下被复活）。
          * - setAsDefault 为真时将该服务器设为唯一激活项。
          */
         suspend fun saveServerEdit(
@@ -74,6 +76,7 @@ class ServerRepository
             withContext(Dispatchers.IO) {
                 val entity: cn.srv0.sshinjector.data.local.entity.ServerEntity
                 val baseId: Long
+                var endpointChanged = false
                 if (existingId <= 0L) {
                     entity = incoming.toEntity(credentialCrypto).copy(isActive = false)
                     baseId = -1L
@@ -81,26 +84,38 @@ class ServerRepository
                     val existing =
                         serverDao.getByIdBlocking(existingId)
                             ?: error("服务器已被删除")
+                    endpointChanged = existing.host != incoming.host || existing.port != incoming.port
                     // isActive 一律由事务决定: 关掉开关时必须真的取消激活 —— 旧实现
                     // `else existing.isActive` 让"设为默认"永远关不掉 (保存成功但 DB 仍是 1)。
                     entity = mergeForEdit(existing, incoming).copy(isActive = false)
                     baseId = existingId
                 }
                 // L7: 写入 + 激活单事务 — 中途失败不会留下"存了但没激活"的半状态
-                serverDao.insertOrUpdateAndActivate(entity, baseId, setAsDefault)
+                val savedId = serverDao.insertOrUpdateAndActivate(entity, baseId, setAsDefault)
+                // 换 host/port 后旧指纹必须作废, 否则新主机按旧 (host, port) 的钉值比对必失败。
+                // 上面对 entity 置 null 不够: insertOrUpdateAndActivate 在事务内会把非空的
+                // 当前 hostKeyFingerprint 强行回填 (保护并发 TOFU 写入), 所以写入后再显式清空。
+                if (endpointChanged) {
+                    serverDao.clearHostKeyFingerprint(savedId)
+                }
+                savedId
             }
 
         /**
          * 编辑合并：以既有实体为基底，仅覆盖表单可编辑字段。密码仅在提供时重新加密，
          * 否则原样保留已加密密文（字节稳定）；存量明文（无 enc:v1: 前缀）在下次保存时惰性重加密，
-         * 读端仍兼容明文。keyAlgorithm/hostKeyFingerprint/excludedRoutes/createdAt 等
-         * 表单未展示字段全部沿用既有实体值 (Room 列保留, 不参与 domain 往返)。
+         * 读端仍兼容明文。keyAlgorithm/excludedRoutes/createdAt 等表单未展示字段全部沿用既有实体值
+         * (Room 列保留, 不参与 domain 往返)。
+         *
+         * 主机指纹只在 host/port 未变时沿用：指纹是按旧 (host, port) 钉的，换主机后继续比对
+         * 必然 CHANGED（或把新主机误当首次信任的旧记录），所以端点变化时清空，让新主机重新 TOFU。
          */
         private fun mergeForEdit(
             existing: ServerEntity,
             incoming: ServerConfig,
-        ): ServerEntity =
-            existing.copy(
+        ): ServerEntity {
+            val endpointChanged = existing.host != incoming.host || existing.port != incoming.port
+            return existing.copy(
                 name = incoming.name,
                 host = incoming.host,
                 port = incoming.port,
@@ -114,8 +129,10 @@ class ServerRepository
                     incoming.password?.let { credentialCrypto.encrypt(it) }
                         ?: existing.password?.takeIf { it.startsWith(AesGcmCipher.ENCRYPTED_PREFIX) }
                         ?: existing.password?.let { credentialCrypto.encrypt(it) },
+                hostKeyFingerprint = if (endpointChanged) null else existing.hostKeyFingerprint,
                 updatedAt = Date(),
             )
+        }
 
         /**
          * 启动期一次性迁移: 加密边界启用之前入库的**明文密码**补加密 (幂等, 应用启动时调用)。

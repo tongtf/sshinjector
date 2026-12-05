@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,11 +50,12 @@ fun KeyAddScreen(
     modifier: Modifier = Modifier,
     viewModel: KeyManagerViewModel = hiltViewModel(),
 ) {
-    var showGenerateDialog by remember { mutableStateOf(false) }
-    var showImportDialog by remember { mutableStateOf(false) }
-    var generateAlgorithm by remember { mutableIntStateOf(0) }
+    var showGenerateDialog by rememberSaveable { mutableStateOf(false) }
+    var showImportDialog by rememberSaveable { mutableStateOf(false) }
+    var generateAlgorithm by rememberSaveable { mutableIntStateOf(0) }
+    // 明文私钥刻意用 remember (不进 SavedState): 旋转会丢, 但绝不会被序列化落盘。
     var importedKey by remember { mutableStateOf("") }
-    var importIsPublic by remember { mutableStateOf(false) }
+    var importIsPublic by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     // T-24: 失败必须可见 (原实现无条件返回, 导入非法 PEM 时用户看不到任何反馈)
@@ -183,6 +185,8 @@ fun KeyAddScreen(
             hints = rememberFieldHintsEnabled(),
             onConfirm = { isPublic, keyContent, passphrase ->
                 showImportDialog = false
+                // 对话框一旦关闭就丢弃明文, 复制不留存
+                importedKey = ""
                 val alias = "imported_${System.currentTimeMillis()}"
                 if (isPublic) {
                     viewModel.importPublicKey(alias, keyContent)
@@ -190,7 +194,10 @@ fun KeyAddScreen(
                     viewModel.importPrivateKey(alias, keyContent, passphrase)
                 }
             },
-            onDismiss = { showImportDialog = false },
+            onDismiss = {
+                showImportDialog = false
+                importedKey = ""
+            },
             isPublic = importIsPublic,
             onIsPublicChange = { importIsPublic = it },
             keyContent = importedKey,

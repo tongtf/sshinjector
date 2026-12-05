@@ -104,6 +104,7 @@ fun DomainStatsScreen(
     val msgCleared = stringResource(R.string.domain_stats_cleared)
     val msgExportOk = stringResource(R.string.domain_stats_export_ok)
     val msgExportFailed = stringResource(R.string.domain_stats_export_failed)
+    val msgRefreshFailed = stringResource(R.string.domain_stats_refresh_failed)
     val msgResolveFailed = stringResource(R.string.domain_stats_resolve_failed)
     val msgIpUnavailable = stringResource(R.string.domain_stats_ip_unavailable)
     val msgRemoteUnavailable = stringResource(R.string.domain_stats_remote_unavailable)
@@ -151,6 +152,7 @@ fun DomainStatsScreen(
                 DomainStatsViewModel.MSG_CLEARED -> msgCleared
                 DomainStatsViewModel.MSG_EXPORT_OK -> msgExportOk
                 DomainStatsViewModel.MSG_EXPORT_FAILED -> msgExportFailed
+                DomainStatsViewModel.MSG_REFRESH_FAILED -> msgRefreshFailed
                 DomainStatsViewModel.MSG_RESOLVE_FAILED -> msgResolveFailed
                 DomainStatsViewModel.MSG_IP_UNAVAILABLE -> msgIpUnavailable
                 DomainStatsViewModel.MSG_REMOTE_UNAVAILABLE -> msgRemoteUnavailable

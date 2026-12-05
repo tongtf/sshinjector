@@ -17,6 +17,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,7 +91,7 @@ fun MainScreen() {
         }
     val guard = rememberClickGuard()
 
-    var iconOffset by remember { mutableStateOf(Offset(0f, 0f)) }
+    var iconOffset by rememberSaveable(stateSaver = OffsetSaver) { mutableStateOf(Offset.Zero) }
     var screenBounds by remember { mutableStateOf(IntSize.Zero) }
     val buttonSizePx = with(LocalDensity.current) { 56.dp.roundToPx() }
 
@@ -140,7 +142,9 @@ fun MainScreen() {
                             launchSingleTop = true
                         }
                     } else {
-                        navController.navigate("settings")
+                        navController.navigate("settings") {
+                            launchSingleTop = true
+                        }
                     }
                 }
             },
@@ -174,3 +178,10 @@ fun DraggableNavIcon(
         )
     }
 }
+
+/** Offset 非 Bundle 原生类型, 拆成 (x, y) 两个 Float 才能随 Activity 重建恢复拖拽位置。 */
+private val OffsetSaver =
+    listSaver<Offset, Float>(
+        save = { listOf(it.x, it.y) },
+        restore = { Offset(it[0], it[1]) },
+    )

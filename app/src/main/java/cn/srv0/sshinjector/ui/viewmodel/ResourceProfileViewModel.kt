@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -267,11 +268,13 @@ class ResourceProfileViewModel
                             manualQuotas = settings.categoryPercentsManual.first(),
                             autoOptimize = settings.autoOptimize.first(),
                             lowRamDevice = am?.isLowRamDevice ?: false,
-                            memoryClassMb = am?.memoryClass ?: 256,
+                            // 与 recommendedTierForDevice() 同口径: 用 largeMemoryClass (app 有 largeHeap),
+                            // 否则同一台设备"分析建议的档位"与"页面实际推荐档位"会分叉。
+                            memoryClassMb = am?.largeMemoryClass ?: 512,
                             categoryOf = { uid -> classifier.classify(uid) },
                         )
                     }
-                _state.value = _state.value.copy(analysis = report)
+                _state.update { it.copy(analysis = report) }
             }
         }
 
@@ -288,11 +291,8 @@ class ResourceProfileViewModel
                         manualQuotas = current.categoryManual,
                         autoOptimize = current.autoOptimize,
                         previousCaps = limits.appCaps,
-                        affectedCaps =
-                            current.analysis
-                                ?.capChanges
-                                ?.keys
-                                .orEmpty(),
+                        // 用**即将应用**的 report 的键, 不用 state 里可能已被并发刷新换掉的旧 analysis
+                        affectedCaps = report.capChanges.keys,
                     )
                 settings.setResourceTier(report.suggestedTier.name)
                 if (report.suggestedTier == ResourceTier.CUSTOM) {
@@ -312,7 +312,8 @@ class ResourceProfileViewModel
                 if (report.signals.any { it.messageRes == R.string.tuning_signal_auto_off }) {
                     settings.setAutoOptimize(true)
                 }
-                _state.value = current.copy(analysisUndo = undo)
+                // 局部更新: current 是多段挂起写之前读的, 整份回写会覆盖并发的 analyze()/refresh()
+                _state.update { it.copy(analysisUndo = undo) }
                 refresh()
             }
         }
@@ -339,7 +340,7 @@ class ResourceProfileViewModel
                     val prev = undo.previousCaps[uid]
                     if (prev == null) usageStore.clearAppCap(uid) else usageStore.setLimit(uid, prev)
                 }
-                _state.value = _state.value.copy(analysisUndo = null)
+                _state.update { it.copy(analysisUndo = null) }
                 refresh()
             }
         }
