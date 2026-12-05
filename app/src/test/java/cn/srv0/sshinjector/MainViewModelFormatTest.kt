@@ -1,12 +1,22 @@
 package cn.srv0.sshinjector
 
+import android.content.Context
 import cn.srv0.sshinjector.domain.model.ConnectStage
 import cn.srv0.sshinjector.domain.model.HealthStep
 import cn.srv0.sshinjector.domain.model.VpnState
+import cn.srv0.sshinjector.domain.vpn.DNS_MODE_DOMAIN_SPLIT
+import cn.srv0.sshinjector.domain.vpn.DNS_MODE_REMOTE
+import cn.srv0.sshinjector.domain.vpn.DNS_MODE_SYSTEM
+import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.ui.viewmodel.MainViewModel
+import cn.srv0.sshinjector.ui.viewmodel.dnsModeLabel
+import cn.srv0.sshinjector.ui.viewmodel.nextDnsMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.ArgumentMatchers.anyInt
+import org.mockito.kotlin.mock
+import org.mockito.kotlin.whenever
 import org.w3c.dom.Element
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
@@ -215,6 +225,48 @@ class MainViewModelFormatTest {
             val text = zh(stage.labelRes)
             assertTrue("connect stage ${stage.name} label empty", text.isNotBlank())
         }
+    }
+
+    // ---- DNS 模式切换 (纯函数) ----
+
+    @Test
+    fun `nextDnsMode cycles through all four modes and wraps`() {
+        assertEquals(DNS_MODE_SYSTEM, nextDnsMode(DNS_MODE_REMOTE))
+        assertEquals(DNS_MODE_WHITELIST, nextDnsMode(DNS_MODE_SYSTEM))
+        assertEquals(DNS_MODE_DOMAIN_SPLIT, nextDnsMode(DNS_MODE_WHITELIST))
+        assertEquals(DNS_MODE_REMOTE, nextDnsMode(DNS_MODE_DOMAIN_SPLIT))
+    }
+
+    @Test
+    fun `every dns mode resolves to its own resource label`() {
+        val context = contextWith(zh)
+        val labels =
+            listOf(DNS_MODE_REMOTE, DNS_MODE_SYSTEM, DNS_MODE_WHITELIST, DNS_MODE_DOMAIN_SPLIT)
+                .associateWith { dnsModeLabel(it, context) }
+        // 四个模式必须各有文案 (相邻模式被互换时集合会只剩 3 个)
+        assertEquals("four modes must have four distinct labels: $labels", 4, labels.values.toSet().size)
+        labels.values.forEach { assertTrue("dns mode label must not be blank", it.isNotBlank()) }
+        // 明确映射: 防止相邻模式文案被对调后只靠"非空"蒙混过关
+        assertEquals(zh(R.string.dashboard_dns_remote), labels[DNS_MODE_REMOTE])
+        assertEquals(zh(R.string.dashboard_dns_direct), labels[DNS_MODE_SYSTEM])
+        assertEquals(zh(R.string.dashboard_dns_whitelist), labels[DNS_MODE_WHITELIST])
+        assertEquals(zh(R.string.dashboard_dns_domain), labels[DNS_MODE_DOMAIN_SPLIT])
+    }
+
+    @Test
+    fun `unknown dns mode falls back to the remote label`() {
+        val context = contextWith(zh)
+        assertEquals(zh(R.string.dashboard_dns_remote), dnsModeLabel(99, context))
+        assertEquals(zh(R.string.dashboard_dns_remote), dnsModeLabel(-1, context))
+    }
+
+    /** 把 [resolver] 接到 mock Context 的 getString 上, 用真实 strings.xml 校验映射。 */
+    private fun contextWith(resolver: (Int) -> String): Context {
+        val context: Context = mock()
+        whenever(context.getString(anyInt())).thenAnswer { invocation ->
+            resolver(invocation.getArgument<Int>(0))
+        }
+        return context
     }
 
     private companion object {

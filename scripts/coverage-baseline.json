@@ -1,5 +1,5 @@
 {
-  "overall_line": 0.2915,
+  "overall_line": 0.2923,
   "packages": {
     "cn.srv0.sshinjector": 0.0,
     "cn.srv0.sshinjector.data.local": 0.0049,
@@ -15,7 +15,7 @@
     "cn.srv0.sshinjector.domain.model": 0.9544,
     "cn.srv0.sshinjector.domain.obs": 0.7333,
     "cn.srv0.sshinjector.domain.usecase": 0.1365,
-    "cn.srv0.sshinjector.domain.vpn": 0.7839,
+    "cn.srv0.sshinjector.domain.vpn": 0.7856,
     "cn.srv0.sshinjector.domain.vpn.exit": 0.9744,
     "cn.srv0.sshinjector.domain.vpn.routing": 0.9594,
     "cn.srv0.sshinjector.domain.vpn.tunnel": 0.8835,
@@ -31,7 +31,7 @@
     "cn.srv0.sshinjector.ui.screen.settings": 0.0291,
     "cn.srv0.sshinjector.ui.screen.whitelist": 0.028,
     "cn.srv0.sshinjector.ui.theme": 0.0,
-    "cn.srv0.sshinjector.ui.viewmodel": 0.0493,
+    "cn.srv0.sshinjector.ui.viewmodel": 0.0587,
     "cn.srv0.sshinjector.vpn": 0.0073,
     "dagger.hilt.internal.aggregatedroot.codegen": 0.0,
     "dagger.hilt.internal.processedrootsentinel.codegen": 0.0,
