@@ -289,6 +289,39 @@ class IpPacketParserTest {
         assertEquals(0x0A000002L, parsed.srcLow)
     }
 
+    /** 支付载荷长度必须相对本包起点计算; 粘连包偏移非 0 时旧实现会少算 packetStart 并截断载荷。 */
+    @Test
+    fun `ipv6 payload length is correct at a non zero packet start offset`() {
+        val payload = ByteArray(8) { (it + 1).toByte() }
+        val buf = buffer(ByteArray(8) + ipv6Packet(payload))
+        buf.position(8)
+
+        val parsed = IpPacketParser.parseIpv6Header(buf)!!
+        assertEquals(payload.size, parsed.payloadLength)
+        val actual = ByteArray(parsed.payloadLength)
+        buf.duplicate().also { it.position(parsed.payloadStart) }.get(actual)
+        assertArrayEquals(payload, actual)
+    }
+
+    /** 同上, 但带一个 8 字节 Hop-by-Hop 扩展头 (真正用 "payloadStart - 40" 会算出负/零载荷)。 */
+    @Test
+    fun `ipv6 payload length subtracts only the extension header`() {
+        val payload = ByteArray(8) { (it + 3).toByte() }
+        val ext = ByteArray(8)
+        ext[0] = 6 // Next Header = TCP; length=0 → 8 字节
+        val pkt = ipv6Packet(ext + payload)
+        pkt[6] = 0 // 固定头的 Next Header = Hop-by-Hop
+        val buf = buffer(ByteArray(8) + pkt)
+        buf.position(8)
+
+        val parsed = IpPacketParser.parseIpv6Header(buf)!!
+        assertEquals(6, parsed.protocol)
+        assertEquals(payload.size, parsed.payloadLength)
+        val actual = ByteArray(parsed.payloadLength)
+        buf.duplicate().also { it.position(parsed.payloadStart) }.get(actual)
+        assertArrayEquals(payload, actual)
+    }
+
     /**
      * T-A05 的核心不变量 (自证点): 惰性地址必须在**同一次 TUN read 的帧内**读完 —— 帧外 buffer
      * 已被下一包覆盖, 读到的会是一个"看起来合法"的脏地址 (比抛异常更危险)。用代际哨兵

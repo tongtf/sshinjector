@@ -5,6 +5,7 @@ import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.vpn.DomainSuffixSet
 import cn.srv0.sshinjector.domain.vpn.GfwListMatcher
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -58,22 +59,36 @@ class DomainListManager
         /** 叠加层版本号: 应用/撤销后自增, 供 UI 徽标即时刷新 (设计 §8.3)。 */
         val overlayVersion: StateFlow<Long> = _overlayVersion.asStateFlow()
 
-        /** 统计生成的叠加层内存镜像 (真相在 DataStore 两键); 集合元素已 normalize。 */
-        @Volatile private var overlayAdded: Set<String> = emptySet()
+        /** 叠加层的两个集合必须一次读出, 否则并发 apply 会让"新 added + 旧 removed"错配。 */
+        private data class Overlay(
+            val added: Set<String>,
+            val removed: Set<String>,
+        )
 
-        @Volatile private var overlayRemoved: Set<String> = emptySet()
+        @Volatile private var overlay: Overlay = Overlay(emptySet(), emptySet())
+
+        /**
+         * 始终可用的基础 matcher。刷新期间 state 会短暂变成 Loading/Error, 但匹配绝不能因此
+         * 静默退化成"只有叠加层" —— 那会让全部基础规则失效、该走隧道的域名直接直连。
+         */
+        @Volatile private var activeMatcher: GfwListMatcher = GfwListMatcher.parse(BUILTIN_LIST)
 
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         init {
             scope.launch {
-                loadFromDisk()
-                reloadOverlay()
+                try {
+                    loadFromDisk()
+                    reloadOverlay()
+                } catch (e: Exception) {
+                    // 磁盘/DataStore 失败不能让 state 永远停在 Idle; activeMatcher 仍是内置清单
+                    _state.value = DomainListState.Error(e.message ?: "域名列表加载失败")
+                }
             }
         }
 
         val matcher: GfwListMatcher?
-            get() = (_state.value as? DomainListState.Ready)?.matcher
+            get() = activeMatcher
 
         /**
          * 名单匹配 = **叠加层优先** + 既有 gfwlist 语义:
@@ -83,9 +98,10 @@ class DomainListManager
         fun matches(host: String): Boolean {
             val h = DomainSuffixSet.normalize(host)
             if (h.isEmpty()) return false
-            if (DomainSuffixSet.matches(overlayRemoved, h)) return false
-            if (DomainSuffixSet.matches(overlayAdded, h)) return true
-            return matcher?.matches(h) == true
+            val overlayNow = overlay
+            if (DomainSuffixSet.matches(overlayNow.removed, h)) return false
+            if (DomainSuffixSet.matches(overlayNow.added, h)) return true
+            return activeMatcher.matches(h)
         }
 
         /** 应用统计叠加层 (入参会被 normalize; 空串元素丢弃)。 */
@@ -93,8 +109,7 @@ class DomainListManager
             added: Set<String>,
             removed: Set<String>,
         ) {
-            overlayAdded = normalizeSet(added)
-            overlayRemoved = normalizeSet(removed)
+            overlay = Overlay(normalizeSet(added), normalizeSet(removed))
             _overlayVersion.value = _overlayVersion.value + 1
         }
 
@@ -125,10 +140,16 @@ class DomainListManager
             val file = listFile()
             if (file.exists() && verifyChecksum(file.readText())) {
                 val matcher = GfwListMatcher.parse(file.readText())
+                activeMatcher = matcher
                 _state.value = DomainListState.Ready(matcher, DomainListSource.DISK, settings.getDomainListLastUpdate())
             } else {
                 file.delete()
-                _state.value = DomainListState.Ready(GfwListMatcher.parse(BUILTIN_LIST), DomainListSource.BUILTIN, null)
+                val matcher = GfwListMatcher.parse(BUILTIN_LIST)
+                activeMatcher = matcher
+                // 缓存被判无效后必须让 shouldRefresh() 返回 true, 否则旧时间戳会让内置清单
+                // 一直用满 24 小时 (现场表现: 规则配了却始终不生效)。
+                settings.setDomainListLastUpdate(0L)
+                _state.value = DomainListState.Ready(matcher, DomainListSource.BUILTIN, null)
             }
         }
 
@@ -150,12 +171,17 @@ class DomainListManager
                     listFile().writeText(decoded)
                     writeChecksum(decoded)
                     settings.setDomainListLastUpdate(System.currentTimeMillis())
+                    activeMatcher = matcher
                     DomainListState.Ready(matcher, DomainListSource.URL, settings.getDomainListLastUpdate()).also {
                         _state.value = it
                     }
                 }
+            } catch (e: CancellationException) {
+                // 取消不是"列表更新失败": 吞掉会让 matcher 停在 null 视角并把取消误报成 Error
+                throw e
             } catch (e: Exception) {
                 DomainListState.Error(e.message ?: "列表更新失败").also { _state.value = it }
+                // 保留上一次可用的 activeMatcher: matches() 绝不因一次刷新失败而全部放行
             }
         }
 

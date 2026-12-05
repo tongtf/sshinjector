@@ -1,8 +1,8 @@
 {
-  "overall_line": 0.3058,
+  "overall_line": 0.3086,
   "packages": {
     "cn.srv0.sshinjector": 0.0,
-    "cn.srv0.sshinjector.data.local": 0.0146,
+    "cn.srv0.sshinjector.data.local": 0.2831,
     "cn.srv0.sshinjector.data.local.converter": 1.0,
     "cn.srv0.sshinjector.data.local.dao": 0.0,
     "cn.srv0.sshinjector.data.local.database": 0.096,
@@ -15,7 +15,7 @@
     "cn.srv0.sshinjector.domain.model": 0.9544,
     "cn.srv0.sshinjector.domain.obs": 0.7333,
     "cn.srv0.sshinjector.domain.usecase": 0.3143,
-    "cn.srv0.sshinjector.domain.vpn": 0.7856,
+    "cn.srv0.sshinjector.domain.vpn": 0.7862,
     "cn.srv0.sshinjector.domain.vpn.exit": 0.9744,
     "cn.srv0.sshinjector.domain.vpn.routing": 0.9594,
     "cn.srv0.sshinjector.domain.vpn.tunnel": 0.8835,
@@ -27,7 +27,7 @@
     "cn.srv0.sshinjector.ui.screen.dashboard": 0.0199,
     "cn.srv0.sshinjector.ui.screen.keymanager": 0.0,
     "cn.srv0.sshinjector.ui.screen.routing": 0.0195,
-    "cn.srv0.sshinjector.ui.screen.server": 0.1564,
+    "cn.srv0.sshinjector.ui.screen.server": 0.157,
     "cn.srv0.sshinjector.ui.screen.settings": 0.0291,
     "cn.srv0.sshinjector.ui.screen.whitelist": 0.028,
     "cn.srv0.sshinjector.ui.theme": 0.0,

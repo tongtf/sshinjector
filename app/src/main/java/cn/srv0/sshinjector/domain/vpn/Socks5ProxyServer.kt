@@ -920,8 +920,12 @@ private class Socks5Connection(
         }
 
         scope.launch {
+            // 通道必须提到 try 外: createDirectChannel 成功但 connect/登记抛异常时, targetTunnel
+            // 还是 null, close() 收不到它 —— 泄漏在 JSch 静态 Channel.pool 里并冻结会话读线程。
+            var openedTunnel: TunnelChannel? = null
             try {
                 val tunnel = factory.createDirectChannel(resolvedHost, port)
+                openedTunnel = tunnel
                 if (tunnel == null) {
                     // 只留 logcat: `createDirectChannel` 自己已经打了**信息更全**的那条
                     // (ERROR「SSH 通道打开失败 · … 试了 N/N · 末次耗时 · 在途通道 · pool 快照」
@@ -980,6 +984,11 @@ private class Socks5Connection(
                     level = LogLevel.ERROR,
                     throttleKey = "SSH 通道连接异常",
                 )
+                // 异常路径释放已建通道; 已登记给 targetTunnel 的由 close() 负责 (disconnect 非幂等,
+                // 不能重复触发 onClose 的 activeChannels 递减)
+                runCatching {
+                    if (targetTunnel !== openedTunnel) openedTunnel?.disconnect()
+                }
                 sendErrorReplyAndClose(0x05)
             }
         }

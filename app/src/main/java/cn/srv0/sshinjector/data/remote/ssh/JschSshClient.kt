@@ -1682,6 +1682,9 @@ class JschSshClient
                     try {
                         channel.connect(attemptMs.toInt())
                     } catch (e: Exception) {
+                        // 失败的通道同样必须 disconnect: 残留会挂在 JSch 静态 Channel.pool,
+                        // 持续灌入输入管道并冻结这条会话的读线程 (见 runDnsLookup 的 finally)
+                        runCatching { channel.disconnect() }
                         pooled.activeChannels.decrementAndGet()
                         throw e
                     }

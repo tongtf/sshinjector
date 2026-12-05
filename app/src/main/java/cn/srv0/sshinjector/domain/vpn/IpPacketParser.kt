@@ -207,6 +207,10 @@ object IpPacketParser {
     fun parseIpv6Header(buffer: ByteBuffer): ParsedPacket? {
         buffer.order(ByteOrder.BIG_ENDIAN)
 
+        // 本包在整个 TUN read 帧里的绝对起点 (粘连包时非 0)。扩展头长度必须相对它计算,
+        // 不能用 payloadStart - 40 —— 那会把 packetStart 也减进去, 载荷被截短甚至变负丢包。
+        val packetStart = buffer.position()
+
         // IPv6 固定头部 40 字节
         if (buffer.remaining() < 40) return null
 
@@ -230,9 +234,9 @@ object IpPacketParser {
         val (payloadStart, finalNextHeader) = parseIpv6ExtensionHeaders(buffer, payloadLength, nextHeader)
         if (payloadStart < 0) return null
 
-        // 重新计算实际 payload 长度 (扣除扩展头部)
-        val extensionHeaderLen = payloadStart - 40
-        val actualPayloadLength = payloadLength - extensionHeaderLen
+        // 重新计算实际 payload 长度 (扣除扩展头部), 并夹到本帧剩余字节 (定界失败的兜底)
+        val extensionHeaderLen = payloadStart - packetStart - 40
+        val actualPayloadLength = minOf(payloadLength - extensionHeaderLen, buffer.limit() - payloadStart)
         if (actualPayloadLength < 0) return null
 
         return ParsedPacket(

@@ -212,7 +212,17 @@ class ServerWizardViewModel
                     discardProvisionAlias()
                     return@launch
                 }
-                val publicKey = keyManager.getPublicKey(alias)
+                // getPublicKey 在证书缺失/生物识别失效时会 error(), 必须和 generateKeyPair 一样
+                // 收进 try —— 否则异常逃出 viewModelScope, 向导永远卡在 PROVISIONING。
+                val publicKey =
+                    try {
+                        keyManager.getPublicKey(alias)
+                    } catch (e: Exception) {
+                        _currentStep.value = WizardStep.RESULT
+                        _result.value = WizardResult.Failed("读取公钥失败: ${e.message}")
+                        discardProvisionAlias()
+                        return@launch
+                    }
                 val login =
                     LoginCredential(
                         host = _host.value,
