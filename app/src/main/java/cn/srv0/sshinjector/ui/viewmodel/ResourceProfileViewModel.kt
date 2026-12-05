@@ -407,9 +407,14 @@ class ResourceProfileViewModel
                     )
                 }
             val manual = settings.categoryPercentsManual.first()
+            val previous = _state.value
             _state.value =
                 ResourceUiState(
-                    installedApps = _state.value.installedApps,
+                    installedApps = previous.installedApps,
+                    // 刷新不能丢掉分析结果/撤销快照, 否则 applyAnalysis() 后立刻 refresh()
+                    // 会把撤销按钮变成不可达 (analysisUndo = null)。
+                    analysis = previous.analysis,
+                    analysisUndo = previous.analysisUndo,
                     tier = tier,
                     limits = limitsNow,
                     quotas = quotas,

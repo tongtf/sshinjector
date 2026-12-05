@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -58,6 +60,9 @@ class AdBlockManager
 
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+        /** 周期刷新与 UI 手动刷新串行: 并发 update 会交错写文件/覆盖 Ready-Loading 状态。 */
+        private val updateMutex = Mutex()
+
         init {
             // 配置了远程 URL 时启动周期刷新; 未配置则每隔一段时间复查一次, 以便开启后及时生效。
             scope.launch {
@@ -94,11 +99,11 @@ class AdBlockManager
         fun currentRules(): String? = (state.value as? AdBlockRemoteState.Ready)?.text
 
         /** 立即从配置的 URL 拉取一次; 未配置 URL 时直接返回当前状态。 */
-        suspend fun update(): AdBlockRemoteState {
-            val url = settings.adBlockRemoteUrl.first()
-            if (url.isNullOrBlank()) return _state.value
-            return update(url)
-        }
+        suspend fun update(): AdBlockRemoteState =
+            updateMutex.withLock {
+                val url = settings.adBlockRemoteUrl.first()
+                if (url.isNullOrBlank()) _state.value else updateLocked(url)
+            }
 
         private suspend fun refreshOnce() {
             val url = settings.adBlockRemoteUrl.first()
@@ -114,7 +119,7 @@ class AdBlockManager
             val maxAgeMs = intervalMins * REFRESH_PER_MINUTE_MILLIS
             val shouldFetch = !file.exists() || System.currentTimeMillis() - file.lastModified() >= maxAgeMs
             if (shouldFetch) {
-                update(url)
+                updateMutex.withLock { updateLocked(url) }
             }
         }
 
@@ -132,7 +137,7 @@ class AdBlockManager
 
         private fun remoteFile(): File = File(context.filesDir, REMOTE_FILE_NAME)
 
-        private suspend fun update(url: String): AdBlockRemoteState {
+        private suspend fun updateLocked(url: String): AdBlockRemoteState {
             _state.value = AdBlockRemoteState.Loading
             return try {
                 withContext(Dispatchers.IO) {

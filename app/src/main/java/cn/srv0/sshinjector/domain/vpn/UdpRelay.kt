@@ -19,9 +19,7 @@ private val IS_DEBUG = Log.isLoggable("PacketProcessor", Log.DEBUG)
  * 不再假装通过 SOCKS5 UDP ASSOCIATE 转发 (该链路从未可用: 本地代理只监听 TCP)。
  * 仅保留: DNS 拦截 (53) 与 UDP 回程包构造 (DNS 响应)。
  */
-class UdpRelay(
-    private val stats: PacketStats,
-) {
+class UdpRelay {
     companion object {
         private const val TAG = "PacketProcessor"
         private const val DROP_LOG_INTERVAL_MS = 60_000L
@@ -161,7 +159,8 @@ class UdpRelay(
                 level = LogLevel.ERROR,
                 throttleKey = "DNS 查询处理失败",
             )
-            stats.addError()
+            // addError 由 PacketProcessor 的 dropUnhandled() 统一记一次;
+            // 这里再记会让同一个 DNS 异常重复计数。
             return false
         }
     }

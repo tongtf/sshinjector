@@ -69,6 +69,7 @@ fun ServerListScreen(
 ) {
     val servers by viewModel.servers.collectAsState()
     val connectingServerId by viewModel.connectingServerId.collectAsState()
+    val connectedServerId by viewModel.connectedServerId.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     val fragmentActivity = context as? androidx.fragment.app.FragmentActivity
@@ -83,12 +84,11 @@ fun ServerListScreen(
     val serverDefaultSetText = stringResource(R.string.server_default_set)
     val biometricUnavailableText = stringResource(R.string.biometric_unavailable_message)
 
-    LaunchedEffect(servers, connectingServerId) {
-        if (connectingServerId != null) {
-            val server = servers.find { it.id == connectingServerId }
-            if (server?.isActive == true) {
-                viewModel.clearConnecting()
-            }
+    LaunchedEffect(connectingServerId, connectedServerId) {
+        // 连接成功即收起本次转圈; 不能再用 isActive (默认服务器标志) 判定 ——
+        // 连接非默认服务器时永远清不掉, 而断开后默认服务器又会误清。
+        if (connectingServerId != null && connectedServerId == connectingServerId) {
+            viewModel.clearConnecting()
         }
     }
 
@@ -187,9 +187,10 @@ fun ServerListScreen(
                     ServerCard(
                         server = server,
                         isConnecting = connectingServerId == server.id,
+                        isConnected = connectedServerId == server.id,
                         onEdit = { onEditServer(server.id) },
                         onConnect = {
-                            if (server.isActive || connectingServerId == server.id) {
+                            if (connectedServerId == server.id || connectingServerId == server.id) {
                                 viewModel.disconnect()
                                 android.widget.Toast
                                     .makeText(
@@ -257,6 +258,8 @@ fun ServerListScreen(
 fun ServerCard(
     server: ServerConfig,
     isConnecting: Boolean = false,
+    /** 当前**连接**的服务器 (≠ isActive: 后者是"默认服务器"标志, 断开后仍为 true)。 */
+    isConnected: Boolean = false,
     onEdit: () -> Unit,
     onConnect: () -> Unit,
     onToggleDefault: () -> Unit,
@@ -265,12 +268,12 @@ fun ServerCard(
         modifier = Modifier.fillMaxWidth(),
         elevation =
             CardDefaults.cardElevation(
-                defaultElevation = if (server.isActive || isConnecting) 4.dp else 1.dp,
+                defaultElevation = if (isConnected || isConnecting) 4.dp else 1.dp,
             ),
         colors =
             CardDefaults.cardColors(
                 containerColor =
-                    if (server.isActive) {
+                    if (isConnected) {
                         MaterialTheme.colorScheme.primaryContainer
                     } else {
                         MaterialTheme.colorScheme.surface
@@ -315,7 +318,7 @@ fun ServerCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             color =
-                                if (server.isActive) {
+                                if (isConnected) {
                                     MaterialTheme.colorScheme.onPrimaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
@@ -327,7 +330,7 @@ fun ServerCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             color =
-                                if (server.isActive) {
+                                if (isConnected) {
                                     MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -335,7 +338,7 @@ fun ServerCard(
                         )
                     }
                 }
-                if (server.isActive) {
+                if (isConnected) {
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = stringResource(R.string.server_current),
@@ -368,7 +371,7 @@ fun ServerCard(
                         Text(
                             text =
                                 stringResource(
-                                    if (server.isActive) {
+                                    if (isConnected) {
                                         R.string.server_disconnect
                                     } else {
                                         R.string.server_connect
@@ -376,7 +379,7 @@ fun ServerCard(
                                 ),
                             fontSize = 12.sp,
                             color =
-                                if (server.isActive) {
+                                if (isConnected) {
                                     MaterialTheme.colorScheme.error
                                 } else {
                                     MaterialTheme.colorScheme.primary
@@ -401,7 +404,7 @@ fun ServerCard(
                     ),
                 fontSize = 12.sp,
                 color =
-                    if (server.isActive) {
+                    if (isConnected) {
                         MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.6f)
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant

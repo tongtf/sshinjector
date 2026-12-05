@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -39,12 +40,28 @@ class ServerListViewModel
         private val _connectingServerId = MutableStateFlow<Long?>(null)
         val connectingServerId = _connectingServerId.asStateFlow()
 
+        /**
+         * 真正"已连接"的服务器 id (来自 VPN 状态机), 与 `isActive` (默认服务器标志) 严格区分。
+         * 断开后 `isActive` 仍是 1, 旧 UI 因此永远显示"当前/断开"且无法重连。
+         */
+        private val _connectedServerId = MutableStateFlow<Long?>(null)
+        val connectedServerId = _connectedServerId.asStateFlow()
+
         private val _error = MutableSharedFlow<String>(extraBufferCapacity = 1)
         val error = _error.asSharedFlow()
 
         init {
             viewModelScope.launch {
                 serverRepository.allServersFlow.collect { _servers.value = it }
+            }
+            viewModelScope.launch {
+                vpnController.vpnState.collect { state ->
+                    _connectedServerId.value =
+                        state.server?.id?.takeIf {
+                            state.status == VpnState.VpnStatus.Connected ||
+                                state.status == VpnState.VpnStatus.Disconnecting
+                        }
+                }
             }
         }
 

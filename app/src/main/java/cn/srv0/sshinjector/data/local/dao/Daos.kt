@@ -63,7 +63,16 @@ interface ServerDao {
             if (existingId <= 0L) {
                 insert(server)
             } else {
-                update(server)
+                // 事务内重读: 调用方的 entity 来自事务外的快照, 直接整行 UPDATE 会把
+                // 并发 TOFU 写入的 hostKeyFingerprint 回退成旧值 (静默削弱指纹固定)。
+                val current = getByIdBlocking(existingId)
+                val merged =
+                    if (current?.hostKeyFingerprint != null) {
+                        server.copy(hostKeyFingerprint = current.hostKeyFingerprint)
+                    } else {
+                        server
+                    }
+                update(merged)
                 existingId
             }
         if (activate) {

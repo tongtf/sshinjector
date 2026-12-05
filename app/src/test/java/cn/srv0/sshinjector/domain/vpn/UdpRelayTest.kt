@@ -17,7 +17,7 @@ import java.nio.ByteOrder
 class UdpRelayTest {
     @Test
     fun `IPv6 UDP checksum of zero must be written as FFFF`() {
-        val relay = UdpRelay(PacketStats())
+        val relay = UdpRelay()
         val src = InetAddress.getByName("fd00::2").address
         val dst = InetAddress.getByName("2001:4860:4860::8888").address
 
@@ -48,7 +48,7 @@ class UdpRelayTest {
 
     @Test
     fun `IPv6 DNS response packet keeps its checksum field in range`() {
-        val relay = UdpRelay(PacketStats())
+        val relay = UdpRelay()
         val src = InetAddress.getByName("fd00::2").address
         val dst = InetAddress.getByName("2001:4860:4860::8888").address
         val payload = ByteArray(120) { it.toByte() }
@@ -66,7 +66,7 @@ class UdpRelayTest {
      */
     @Test
     fun `non-DNS UDP is dropped and attributed to its destination port`() {
-        val relay = UdpRelay(PacketStats())
+        val relay = UdpRelay()
         val src = InetAddress.getByName("10.0.0.2")
         val dst = InetAddress.getByName("142.250.0.1")
 
@@ -88,7 +88,7 @@ class UdpRelayTest {
     /** 53 端口走 DNS 拦截, **不得**计入"UDP 丢弃"分布 (否则运维会以为 DNS 也在黑洞)。 */
     @Test
     fun `DNS port 53 is not counted as a dropped UDP destination`() {
-        val relay = UdpRelay(PacketStats())
+        val relay = UdpRelay()
         val src = InetAddress.getByName("10.0.0.2")
         val dst = InetAddress.getByName("8.8.8.8")
 
