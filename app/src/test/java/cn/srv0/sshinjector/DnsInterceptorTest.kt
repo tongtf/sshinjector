@@ -1,6 +1,8 @@
 package cn.srv0.sshinjector
 
+import cn.srv0.sshinjector.domain.vpn.AdBlocker
 import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
+import cn.srv0.sshinjector.domain.vpn.GfwListMatcher
 import cn.srv0.sshinjector.domain.vpn.VpnNetwork
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -11,11 +13,13 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import org.xbill.DNS.AAAARecord
 import org.xbill.DNS.ARecord
 import org.xbill.DNS.DClass
 import org.xbill.DNS.Flags
 import org.xbill.DNS.Message
 import org.xbill.DNS.Name
+import org.xbill.DNS.Opcode
 import org.xbill.DNS.Rcode
 import org.xbill.DNS.Record
 import org.xbill.DNS.Section
@@ -454,6 +458,134 @@ class DnsInterceptorTest {
         assertEquals("会话边界必须清在途查询", 0, dns.getStats().pendingQueries)
     }
 
+    // ---- processDnsQuery 的入口过滤与 REMOTE 分支 ----
+
+    @Test
+    fun `non QUERY opcode is rejected before interception`() {
+        val dns = DnsInterceptor()
+        dns.clearPendingResponses()
+        val m = Message()
+        m.header.id = 0x4001
+        m.header.setOpcode(Opcode.STATUS)
+        m.addRecord(Record.newRecord(Name.fromString("example.com."), Type.A, DClass.IN, 0), Section.QUESTION)
+
+        assertFalse(dns.processDnsQuery(ByteBuffer.wrap(m.toWire()), clientIp, gatewayIp, 40010, 53))
+        assertEquals("非 QUERY 不得计入拦截", 0, dns.getStats().queriesIntercepted)
+        assertEquals("非 QUERY 不得留待投递查询", 0, dns.getStats().pendingQueries)
+    }
+
+    @Test
+    fun `error rcode query is rejected before interception`() {
+        val dns = DnsInterceptor()
+        dns.clearPendingResponses()
+        val m = Message()
+        m.header.id = 0x4002
+        m.header.setRcode(Rcode.FORMERR)
+        m.addRecord(Record.newRecord(Name.fromString("example.com."), Type.A, DClass.IN, 0), Section.QUESTION)
+
+        assertFalse(dns.processDnsQuery(ByteBuffer.wrap(m.toWire()), clientIp, gatewayIp, 40011, 53))
+        assertEquals(0, dns.getStats().queriesIntercepted)
+    }
+
+    @Test
+    fun `query without a question section is rejected`() {
+        val dns = DnsInterceptor()
+        dns.clearPendingResponses()
+        val m = Message()
+        m.header.id = 0x4003
+
+        assertFalse(dns.processDnsQuery(ByteBuffer.wrap(m.toWire()), clientIp, gatewayIp, 40012, 53))
+        assertEquals(0, dns.getStats().queriesIntercepted)
+    }
+
+    @Test
+    fun `malformed packet is rejected without throwing`() {
+        val dns = DnsInterceptor()
+        dns.clearPendingResponses()
+        // 3 字节不足以构成 DNS 头: Message(wire) 抛 WireParseException, 必须被兜住返回 false
+        assertFalse(dns.processDnsQuery(ByteBuffer.wrap(byteArrayOf(0x12, 0x34, 0x01)), clientIp, gatewayIp, 40013, 53))
+        assertEquals(0, dns.getStats().queriesIntercepted)
+    }
+
+    @Test
+    fun `blocked A query answers 0_0_0_0 without allocating a fake ip`() {
+        runBlocking {
+            val dns = DnsInterceptor()
+            dns.clearPendingResponses()
+            val blocker = AdBlocker()
+            blocker.setMatcher(GfwListMatcher.parse("||ads.example.com^"))
+            dns.setAdBlocker(blocker)
+            dns.setEnabledAdBlock(true)
+
+            assertTrue(query(dns, "ads.example.com", Type.A, 40014))
+            val resp = withTimeout(2_000) { dns.pollResponse() }
+            assertNotNull("广告命中必须真的回包 (不能静默丢弃)", resp)
+            val answer = Message(resp!!.data).getSection(Section.ANSWER).filterIsInstance<ARecord>().single()
+            assertEquals("A 记录必须黑洞到 0.0.0.0", "0.0.0.0", answer.address.hostAddress)
+
+            val stats = dns.getStats()
+            assertEquals(1, stats.adBlockCount)
+            assertEquals(1, stats.queriesIntercepted)
+            assertEquals("广告命中不得分配假 IP / 进缓存", 0, stats.cacheSize)
+            assertEquals("广告命中不得进入真实解析", 0, stats.queriesResolved)
+        }
+    }
+
+    @Test
+    fun `blocked AAAA query answers an empty set instead of 0_0_0_0`() {
+        runBlocking {
+            val dns = DnsInterceptor()
+            dns.clearPendingResponses()
+            val blocker = AdBlocker()
+            blocker.setMatcher(GfwListMatcher.parse("||ads.example.com^"))
+            dns.setAdBlocker(blocker)
+            dns.setEnabledAdBlock(true)
+
+            assertTrue(query(dns, "ads.example.com", Type.AAAA, 40015))
+            val resp = withTimeout(2_000) { dns.pollResponse() }
+            assertNotNull(resp)
+            val message = Message(resp!!.data)
+            assertEquals(Rcode.NOERROR, message.header.rcode)
+            assertTrue(
+                "AAAA 不得回 IPv4 的 0.0.0.0, 必须空答案逼客户端回落 A",
+                message.getSection(Section.ANSWER).isEmpty(),
+            )
+        }
+    }
+
+    @Test
+    fun `remote mode AAAA allocates an fd00 fake address and maps it back`() {
+        runBlocking {
+            val dns = DnsInterceptor()
+            dns.clearPendingResponses()
+            dns.setEnableIPv6(true)
+
+            assertTrue(query(dns, "v6.example.com", Type.AAAA, 40016))
+            val resp = withTimeout(2_000) { dns.pollResponse() }
+            assertNotNull(resp)
+            val answer = Message(resp!!.data).getSection(Section.ANSWER).filterIsInstance<AAAARecord>().single()
+            assertTrue(
+                "IPv6 假 IP 必须落在 fd00::/8, 实际 ${answer.address.hostAddress}",
+                answer.address.hostAddress.startsWith("fd00:"),
+            )
+            assertEquals(
+                "假 IPv6 必须能按地址反查到域名 (CONNECT 依赖)",
+                "v6.example.com",
+                dns.lookupDomain(answer.address.hostAddress),
+            )
+        }
+    }
+
+    @Test
+    fun `remote mode non A or AAAA without system dns is rejected`() {
+        val dns = DnsInterceptor()
+        dns.clearPendingResponses()
+        // 默认 protectSocket=null 且 systemDnsServers 为空: MX 无法回填真实解析
+        assertFalse(query(dns, "mail.example.com", Type.MX, 40017))
+        assertEquals(1, dns.getStats().queriesIntercepted)
+        assertEquals(0, dns.getStats().queriesResolved)
+    }
+
     private val clientIp: InetAddress = InetAddress.getByName("10.0.0.2")
     private val gatewayIp: InetAddress = InetAddress.getByName("10.0.0.2")
 
@@ -485,6 +617,14 @@ class DnsInterceptorTest {
         assertNotNull("假 IP 应答必须带 A 记录", answer)
         return answer!!.address.hostAddress
     }
+
+    /** 用测试固定五元组跑一条查询 (避免每个用例重复 ByteBuffer/端口样板)。 */
+    private fun query(
+        dns: DnsInterceptor,
+        qname: String,
+        qtype: Int,
+        srcPort: Int,
+    ): Boolean = dns.processDnsQuery(ByteBuffer.wrap(buildQuery(qname, qtype)), clientIp, gatewayIp, srcPort, 53)
 
     private fun buildQuery(
         qname: String,

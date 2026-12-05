@@ -1,5 +1,5 @@
 {
-  "overall_line": 0.2896,
+  "overall_line": 0.2915,
   "packages": {
     "cn.srv0.sshinjector": 0.0,
     "cn.srv0.sshinjector.data.local": 0.0049,
@@ -9,13 +9,13 @@
     "cn.srv0.sshinjector.data.local.entity": 0.8507,
     "cn.srv0.sshinjector.data.local.preferences": 0.1167,
     "cn.srv0.sshinjector.data.remote.config": 0.8707,
-    "cn.srv0.sshinjector.data.remote.ssh": 0.2609,
+    "cn.srv0.sshinjector.data.remote.ssh": 0.2662,
     "cn.srv0.sshinjector.data.remote.tunnel": 0.6083,
     "cn.srv0.sshinjector.di": 0.0,
     "cn.srv0.sshinjector.domain.model": 0.9544,
     "cn.srv0.sshinjector.domain.obs": 0.7333,
     "cn.srv0.sshinjector.domain.usecase": 0.1365,
-    "cn.srv0.sshinjector.domain.vpn": 0.7773,
+    "cn.srv0.sshinjector.domain.vpn": 0.7839,
     "cn.srv0.sshinjector.domain.vpn.exit": 0.9744,
     "cn.srv0.sshinjector.domain.vpn.routing": 0.9594,
     "cn.srv0.sshinjector.domain.vpn.tunnel": 0.8835,

@@ -139,12 +139,13 @@ python3 scripts/check_coverage.py
 | 候选排序去重 | `ChannelCandidateOrdering.kt` (`createDirectChannel` 与 `resolveIps` 共用) | `ChannelCandidateOrderingTest` 7 条: 过滤 / 超时后置 / 30s 边界 / 活跃数升序 / 稳定排序 / 组内排序 / 不改入参 |
 | 变异锚点 | `scripts/mutation_smoke.py` 3 → 6 条 | 新增退避边界 / after-flush 删除 / 超时后置失效, 断言新用例真的变红 |
 | P2 收尾 | 自指断言 / 循环守卫 / 旧注释 | `TuningAdvisorTest` 期望值改字面量 144; `ServerProvisionerTest` 补 setup 脚本上传断言; `TcpCloseBannerTest`/`TcpWindowGateTest` 注释改为 `TargetEof.LOCAL_ABORT`/`synAckWritten` |
+| DnsInterceptor 入口/分支 | `DnsInterceptorTest` +8 | 非 QUERY / 错误 rcode / 无问题段 / 畸形包 / 广告 A 与 AAAA / IPv6 假 IP / 非 A·AAAA 无系统 DNS |
 
 同时修掉一处真实漂移: `forceReset()` 旧实现没有 `resource.usage.flush()`, 强制断开 (看门狗
 超 3s 兜底路径) 会丢失本会话用量统计; 现在两条路径共用同一份清理段。
 
-总数 828 → **851**; `ktlintCheck` / `detekt` / `lintDebug` 全绿; 基线上调到 851。
-覆盖率 **28.93%** (35 包; 基线 28.96%, 在 0.5pp 抖动容差内, 不向下调基线)。
+总数 828 → **859**; `ktlintCheck` / `detekt` / `lintDebug` 全绿; 基线上调到 859。
+覆盖率 **29.15%** (35 包; 本轮 `DnsInterceptor` 的 8 条分支用例把它从 57.1% 拉到 64.7%)。
 
 仍未执行 (明确): `VpnController.connect()` / `SshVpnService` 生命周期整链的端到端测试
 (仍需 `VpnServiceGateway` + Robolectric/Hilt runner), 以及 `domain.usecase` / `ui.viewmodel`
