@@ -532,3 +532,38 @@
 | B2-30 | AppMetrics.kt:66 | `containsKey` + `size` + `merge` is a non-atomic check-then-act on ConcurrentHashMap, so concurrent new keys can exceed MAX_KEYS=64 (a soft diagnostic bound). |
 | B2-84 | AppMetrics.kt:88 | summaryOnce sets summaryEmitted=true even when summary() returns "", so an early empty call (e.g. VpnController:908/2320) permanently suppresses the session's later genuine summary, unlike the callers |
 | B2-27 | StrictModeReporter.kt:81 | `drain()` swaps the three counters and `firstFrame` in separate atomics (81-85), so a concurrent violation can split its count and frame across lines, and the frame carries no Kind. |
+
+
+## 第二批 CONFIRMED 的独立复核（2026-12-05）
+
+对第二批 29 条 CONFIRMED 逐条重新读码复核（不依赖上一轮子代理结论），**29 条全部成立**，未发现需要改判为误报的项。逐条证据见下表；其中 3 条影响面收窄：
+
+- `JschSshClient.kt:1321`（ID66）：`catch (Exception)` 确实吞掉 `awaitOrCancel` 超时时对 `readFramed.delay` 的 `CancellationException`；但超时值已被 `awaitOrCancel` 判为 null，返回值会被丢弃，实际影响是**误导性的 WARNING 日志与错误归因**，不是把错误结果返回给调用方。
+- `AesGcmCipher.kt:19`（ID0）：只有当用户密码**字面量以 `enc:v1:` 开头**才触发，属真实但极窄的边界；建议转义，优先级低。
+- `ServerRepository.kt:133`（ID113）：`SshInjectorApplication` 外层有 try/catch，所以不是进程崩溃，而是**本次启动剩余明文行永久不迁移**（下次启动重试）；`legacy.size` 仍虚报已迁移数量。
+
+| ID | 位置 | 独立复核要点 |
+|---|---|---|
+| 0 | `AesGcmCipher.kt:19` | `encrypt` 的 `isEncrypted` 短路无法区分真密文与以 `enc:v1:` 开头的明文；后续 `decrypt` base64 失败返回 null，凭证被静默吞掉。 |
+| 1 | `SshInjectorApplication.kt:35` | 返回 `legacy.size`（候选数），忽略 CAS 更新结果，日志可虚报迁移成功。 |
+| 20 / 21 / 22 | `SshKeyManager.kt:700/519/385` | 时间戳注释导致同 key 每次缓存失效都变；file 算法路径不写 `algorithmCache` 每次重解密；size guard 在 `doFinal` 之后无法限制解密分配。 |
+| 27 / 30 | `StrictModeReporter.kt:81`、`AppMetrics.kt:66` | `drain()` 分步 swap 导致计数与首帧错配；`MAX_KEYS` 是 check-then-act，软上限可被并发突破。 |
+| 33 / 34 | `DomainIpResolver.kt:60`、`StatsListApplier.kt:49` | 本地腿 trim 尾部点、远端腿拒绝，导致 `example.com.` 误报"域名不合法"；`restore` 无条件声明 ad 规则被触动，触发无谓 matcher 重编译。 |
+| 41 | `SshVpnService.kt:275` | `exitIpFetchAttempts` 普通 var，healthJob 与 eventProbeJob 并发 RMW，会话上限可被突破。 |
+| 48 | `AndroidKeyStoreIdentity.kt:178` | 只剥一个前导零，`trimmed.size > targetSize` 时 `offset` 为负，`arraycopy` 抛异常。 |
+| 64 | `JschSshClient.kt:246` | `findHostLine` 用 `readText()` 不持 `lock`，而 `saveHostKey`/`removeHostKey` 持锁 truncate+rewrite；3 会话并行 KEX 可读到半写文件或抛 IOException 进入 KEX。 |
+| 66 | `JschSshClient.kt:1321` | `catch (Exception)` 吞掉取消（见上方影响面收窄）。 |
+| 68 | `ConnectFailureState.kt:16` | 早失败路径绕过 `connect()` 的会话字段清零，`exitIp`/`error` 可残留到终态 Failed 帧。 |
+| 72 | `SshKeyManager.kt:173` | 导入私钥只查磁盘文件，不查 Keystore/.pub，同 alias 会遮蔽已生成密钥。 |
+| 84 | `AppMetrics.kt:88` | `summaryOnce()` 在空摘要时也置 `summaryEmitted=true`，早调用会永久吞掉本会话后续真实故障汇总。 |
+| 86 / 112 | `ProxyExitRepository.kt:59/89` | `runCatching` 吞 `CancellationException`；`rename` 全行 `@Update` 覆盖并发 `setEnabled`/优先级（lost update）。 |
+| 91 | `ServerRepository.kt:195` | 分块 insert/delete 各自成事务，>500 应用产生多次白名单 invalidation 与 TUN 重建。 |
+| 94 / 115 | `SshVpnService.kt:583/706` | `pendingSwitch` 生产/消费未同锁（晚到的切换请求丢失）；`rebuildVpnInterfaceInternal` 的 `catch (Exception)` 吞取消，且 `updateDnsMode()` 挂起点夹在关旧 fd 与装新 fd 之间。 |
+| 98 | `VpnController.kt:1061` | `updateDnsMode()` 把 excludedRoutes 重置为 base；SYSTEM 模式 connect 时加的 DNS 主机路由丢失，而 `isSystemDnsQuery` 仍为 true、`bypassVpn` 变 false，DNS 不再走 protected socket。 |
+| 106 | `JschSshClient.kt:1466` | `createSession` 为非挂起阻塞调用，期间若 `disconnect()` 已排空池，恢复后仍 `pool.add(newPooled)` 且无 `isConnectedFlag` 复查 → 已断开状态残留活会话/读线程。 |
+| 107 | `JschSshClient.kt:1684` | `channel.connect` 失败只 decrement 后 rethrow，无 `channel.disconnect()`；同文件 `runDnsLookup` 的 finally 明确注释这种残留是泄漏。 |
+| 110 | `SshKeyManager.kt:347` | `getOrCreateImportWrapperKey()` 无同步 containsAlias→generate，UI 导入与 SSH 线程加载并发会覆盖 Keystore wrapper key，已导入密钥永久不可解。 |
+| 113 / 114 | `ServerRepository.kt:133/85` | 迁移循环无逐行 try/catch，一行失败中断剩余行；`mergeForEdit` 从陈旧实体拷贝指纹 + 全行 UPDATE，可回退并发 TOFU 写入的指纹。 |
+| 116 / 117 | `VpnController.kt:577/774` | 会话开始未重置 `consecutiveReadFailures`/`watchdogTightened`；`++tunGeneration` 在 launch lambda 内求值，rebuild 与旧 packetLoop 可并发共享 `readBuffer`。 |
+
+第三批（UI + 剩余 data，72 文件）扫描已启动，结果待回填。
