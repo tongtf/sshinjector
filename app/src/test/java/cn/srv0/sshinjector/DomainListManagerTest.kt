@@ -28,7 +28,8 @@ class DomainListManagerTest {
     @Test
     fun `failed refresh keeps the builtin matcher instead of silently allowing everything`() =
         runBlocking {
-            // file: URL 会在 `as HttpURLConnection` 抛 ClassCastException → update() 走 Error 分支
+            // 非 http/https URL 由 fetchListText 显式抛 IOException (file: 不再是 ClassCastException)
+            // → update() 走 Error 分支, 基础名单必须继续可用
             val manager = newManager("file:///no-such-list")
 
             val state = manager.update()

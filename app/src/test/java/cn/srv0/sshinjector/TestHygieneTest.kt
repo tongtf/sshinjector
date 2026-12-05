@@ -36,6 +36,9 @@ class TestHygieneTest {
         val skipped = Regex("@Ignore|Assume\\.")
         // 跨行形态: runCatching { ... } 与 .isSuccess 之间允许换行 (lambda 体内不含嵌套花括号)
         val swallowed = Regex("runCatching\\s*\\{[^{}]*\\}\\s*\\.isSuccess", RegexOption.DOT_MATCHES_ALL)
+        // 单行形态 (旧规则, 必须保留): 上面的跨行正则用 [^{}] 限制 lambda 体, 遇到嵌套花括号
+        // (如 runCatching { if (x) { ... } }) 就匹配不到; 单行场景用贪婪 .* 兜住。
+        val swallowedSingleLine = Regex("runCatching\\s*\\{.*\\}\\s*\\.isSuccess")
         val offenders = mutableListOf<String>()
 
         testRoot
@@ -56,6 +59,9 @@ class TestHygieneTest {
                         offenders += "$where 自比较断言 (两个参数是同一表达式)"
                     }
                     if (skipped.containsMatchIn(line)) offenders += "$where 静默跳过的用例 (@Ignore/Assume)"
+                    if (swallowedSingleLine.containsMatchIn(line)) {
+                        offenders += "$where runCatching.isSuccess 吞掉异常"
+                    }
                 }
                 swallowed.findAll(text).forEach { match ->
                     val line = text.substring(0, match.range.first).count { it == '\n' } + 1

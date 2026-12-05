@@ -23,6 +23,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -42,6 +43,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.AdBlockRemoteState
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
@@ -117,6 +121,21 @@ fun AdBlockSettingsScreen(
         if (refreshInterval != lastPersistedInterval) {
             lastPersistedInterval = refreshInterval
             intervalInput = refreshInterval.toString()
+        }
+    }
+    // 输入框有焦点时按系统 Back 只会收键盘/退页, 不触发 onFocusChanged 的失焦分支 ——
+    // 直接返回会丢掉刚输入的值。离开页面 (dispose) 与退到后台 (ON_PAUSE/ON_STOP) 都补一次提交,
+    // commitInterval 内部靠 lastPersistedInterval 保证重复调用不会重复写。
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer =
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) commitInterval()
+            }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            commitInterval()
         }
     }
     val intervalValue = intervalInput.toIntOrNull()

@@ -1,6 +1,8 @@
 package cn.srv0.sshinjector.domain.vpn
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 /**
  * 会话清理的**有序核心步骤** —— `VpnController.disconnect()` 与 `forceReset()` 共用同一份。
@@ -13,7 +15,9 @@ import kotlinx.coroutines.CancellationException
  *
  * 语义:
  * - 任一步抛 `Exception` → 记 [onStepError] 并**继续**执行后续步骤 (清理链不能中途放弃);
- * - `CancellationException` 原样上抛 (取消不是"清理失败", 不能被吞掉);
+ * - `CancellationException` → 记录**第一个**, 剩余步骤照常执行, 最后原样上抛 (取消不是
+ *   "清理失败", 不能被吞掉); 清理链整体跑在 [NonCancellable] 内, 否则中途取消会跳过
+ *   停隧道/清预算/关流, 留下隧道与文件流泄漏;
  * - 每个步骤之间无隐式依赖, 顺序只表达"取样 → 作废 → 落盘 → 拆隧道 → 关流 → 再落盘"。
  */
 internal class SessionTeardown(
@@ -27,33 +31,49 @@ internal class SessionTeardown(
     private val onStepError: (step: String, error: Throwable) -> Unit,
 ) {
     suspend fun run() {
-        // 快照要在 resetTcpState (清 TCP 计数) / stopTunnels / closeTunWriter **之前**取样,
-        // 否则拿到的是空壳; 放在 resetDnsSession 之前还能保留 DNS 缓存/在途查询的占用。
-        step(STEP_EMIT_SNAPSHOT) { emitSnapshot() }
-        step(STEP_RESET_DNS) { resetDnsSession() }
-        step(STEP_RESET_TCP) { resetTcpState() }
-        // 先落一次盘: resetTcpState 已经把本会话连接逐条 recordClose 进内存,
-        // 而 stopTunnels 可能挂住 (SSH 关闭要等通道), 不能把落盘押在它之后。
-        step(STEP_FLUSH_BEFORE) { flushUsage() }
-        step(STEP_STOP_TUNNELS) { stopTunnels() }
-        step(STEP_CLEAR_BUDGET) { clearBudgetAndRouting() }
-        step(STEP_CLOSE_STREAMS) { closeStreams() }
-        // stopTunnels 期间仍可能有连接走 onClosed 记用量; 再刷一次, 保证 <30s 会话不丢。
-        step(STEP_FLUSH_AFTER) { flushUsage() }
+        var firstCancellation: CancellationException? = null
+        // 清理链必须跑完: 任一步的取消只记录下来, 后续步骤照常执行, 最后再原样上抛。
+        // 这条链是断开/强制断开的兜底路径, 中途跳出会留下隧道与流泄漏。
+        withContext(NonCancellable) {
+            // 注意不能用 `first ?: step(...)`: Elvis 会短路, 第一个取消之后的步骤根本不会执行。
+            suspend fun runStep(
+                name: String,
+                block: suspend () -> Unit,
+            ) {
+                val ce = step(name, block)
+                if (firstCancellation == null && ce != null) firstCancellation = ce
+            }
+            // 快照要在 resetTcpState (清 TCP 计数) / stopTunnels / closeTunWriter **之前**取样,
+            // 否则拿到的是空壳; 放在 resetDnsSession 之前还能保留 DNS 缓存/在途查询的占用。
+            runStep(STEP_EMIT_SNAPSHOT) { emitSnapshot() }
+            runStep(STEP_RESET_DNS) { resetDnsSession() }
+            runStep(STEP_RESET_TCP) { resetTcpState() }
+            // 先落一次盘: resetTcpState 已经把本会话连接逐条 recordClose 进内存,
+            // 而 stopTunnels 可能挂住 (SSH 关闭要等通道), 不能把落盘押在它之后。
+            runStep(STEP_FLUSH_BEFORE) { flushUsage() }
+            runStep(STEP_STOP_TUNNELS) { stopTunnels() }
+            runStep(STEP_CLEAR_BUDGET) { clearBudgetAndRouting() }
+            runStep(STEP_CLOSE_STREAMS) { closeStreams() }
+            // stopTunnels 期间仍可能有连接走 onClosed 记用量; 再刷一次, 保证 <30s 会话不丢。
+            runStep(STEP_FLUSH_AFTER) { flushUsage() }
+        }
+        firstCancellation?.let { throw it }
     }
 
+    /** @return 本步骤抛出的第一个 [CancellationException] (供 [run] 在清理结束后上抛)。 */
     private suspend fun step(
         name: String,
         block: suspend () -> Unit,
-    ) {
+    ): CancellationException? =
         try {
             block()
+            null
         } catch (e: CancellationException) {
-            throw e
+            e
         } catch (e: Exception) {
             onStepError(name, e)
+            null
         }
-    }
 
     companion object {
         const val STEP_EMIT_SNAPSHOT = "emitSnapshot"

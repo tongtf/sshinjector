@@ -54,11 +54,16 @@ class AppCategoryRulesTest {
     }
 
     @Test
-    fun `system uid is SYSTEM regardless of package`() {
-        // 内置表优先于 FLAG_SYSTEM: 预装浏览器必须归 BROWSER, 否则表项永远不可达
+    fun `builtin table wins over the system flag`() {
+        // 内置表优先于 FLAG_SYSTEM/系统 uid: 预装浏览器必须归 BROWSER, 否则表项永远不可达
         assertEquals(
             AppCategory.BROWSER,
             AppCategoryRules.classify(1000, listOf("com.android.chrome"), false, null, rules),
+        )
+        // 表里没有的系统包 (以及系统 uid) 才落到 SYSTEM 兜底
+        assertEquals(
+            AppCategory.SYSTEM,
+            AppCategoryRules.classify(1000, listOf("com.vendor.unknown"), false, null, rules),
         )
         assertEquals(
             AppCategory.SYSTEM,

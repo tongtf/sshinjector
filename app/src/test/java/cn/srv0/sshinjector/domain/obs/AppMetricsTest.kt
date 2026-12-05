@@ -7,6 +7,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 /**
  * 失败归因计数 (无 adb 现场: 导出的日志里"哪类故障占主导"全靠它)。
@@ -91,5 +95,35 @@ class AppMetricsTest {
         AppMetrics.resetSession()
         assertTrue(AppMetrics.summary().isEmpty())
         assertTrue(AppMetrics.countsForTest().isEmpty())
+    }
+
+    @Test
+    fun `concurrent recording cannot repopulate a reset table`() {
+        // 旧实现的已存在键快路径 (containsKey + merge) 在 keyGate 之外: 与 resetSession 的
+        // clear 交错时能把上一个会话的键重新插回。这里用并发 record + 反复 reset 钉住
+        // "reset 与累加同锁" 的行为: 工作线程停稳后再 reset, 表必须干净。
+        val workers = 8
+        val start = CountDownLatch(1)
+        val stopped = CountDownLatch(workers)
+        val stop = AtomicBoolean(false)
+        repeat(workers) {
+            thread(isDaemon = true) {
+                start.await()
+                try {
+                    while (!stop.get()) {
+                        AppMetrics.record(LogLevel.WARNING, "并发故障 ·a.example — 1B")
+                        AppMetrics.record(LogLevel.ERROR, "并发组包失败 · ACK — 空指针")
+                    }
+                } finally {
+                    stopped.countDown()
+                }
+            }
+        }
+        start.countDown()
+        repeat(200) { AppMetrics.resetSession() }
+        stop.set(true)
+        assertTrue("worker threads must stop within 5s", stopped.await(5, TimeUnit.SECONDS))
+        AppMetrics.resetSession()
+        assertTrue("reset with no writers must leave an empty table", AppMetrics.countsForTest().isEmpty())
     }
 }

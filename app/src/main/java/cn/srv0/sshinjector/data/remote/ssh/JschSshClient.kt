@@ -243,18 +243,22 @@ class KnownHostsManager
             }
         }
 
+        /**
+         * 读取匹配 (host, port) 的 known_hosts 行。
+         *
+         * **只有"文件不存在"才返回 null** (= 正常首连, 可以 TOFU)。文件存在却读不出来
+         * (目录、I/O 错误、权限异常…) 必须**原样抛出**, 由 [KnownHostsHostKeyRepository.check]
+         * 一路冒泡中止 KEX。旧实现 catch-all 返回 null, 会把"主机已固定但记录读不出来"
+         * 伪装成"陌生主机" —— 静默重新 TOFU、改写 known_hosts 并放行, 等于指纹固定被无声绕过。
+         * 写路径持 lock 做 truncate+rewrite, 3 条会话并行 KEX 时读与 TOFU 写入是常态, 所以读也持锁。
+         */
         private fun findHostLine(
             host: String,
             port: Int,
         ): String? =
-            try {
-                // 写路径持 lock 做 truncate+rewrite; 读不持锁会读到半写文件或抛 IOException,
-                // 而 3 条会话并行 KEX 时读与 TOFU 写入是常态。I/O 失败按"无记录"处理。
-                synchronized(lock) {
-                    knownHostsFile.readText().lines().firstOrNull { it.startsWith("$host,$port ") }
-                }
-            } catch (_: Exception) {
-                null
+            synchronized(lock) {
+                if (!knownHostsFile.exists()) return null
+                knownHostsFile.readText().lines().firstOrNull { it.startsWith("$host,$port ") }
             }
 
         private fun extractFingerprint(line: String): String {

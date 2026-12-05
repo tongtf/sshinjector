@@ -101,7 +101,7 @@ class SessionTeardownTest {
         }
 
     @Test
-    fun `CancellationException propagates and stops the chain`() {
+    fun `CancellationException is rethrown only after every cleanup step ran`() {
         val events = mutableListOf<String>()
         var cancelled = false
         try {
@@ -112,7 +112,8 @@ class SessionTeardownTest {
             cancelled = true
         }
         assertTrue("取消必须原样上抛, 不能被当成清理失败吞掉", cancelled)
-        // 取消点之后的步骤不得继续执行 (协程已取消)
+        // 取消点之后的清理步骤也必须执行 (NonCancellable): 否则停隧道/清预算/关流全部被跳过,
+        // 从"断开慢"变成"隧道与文件流泄漏"。取消在最后才重新抛出。
         assertEquals(
             listOf(
                 SessionTeardown.STEP_EMIT_SNAPSHOT,
@@ -120,6 +121,9 @@ class SessionTeardownTest {
                 SessionTeardown.STEP_RESET_TCP,
                 "flush",
                 SessionTeardown.STEP_STOP_TUNNELS,
+                SessionTeardown.STEP_CLEAR_BUDGET,
+                SessionTeardown.STEP_CLOSE_STREAMS,
+                "flush",
             ),
             events,
         )

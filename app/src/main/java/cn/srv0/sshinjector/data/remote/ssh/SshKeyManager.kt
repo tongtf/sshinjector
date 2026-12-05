@@ -184,6 +184,9 @@ class SshKeyManager
                 error("密钥别名已存在: $fullAlias")
             }
 
+            // 写端就限住大小: 只在读取端限制会让超限 PEM 先成功落盘, 之后每次认证都解不开。
+            requireImportableKeySize(privateKeyPem, passphrase)
+
             // 用 JSch 解析私钥 (支持 OpenSSH/PKCS8), 并派生标准 SSH 公钥
             val (pubKeyStr, algorithm) = parsePrivateKeyViaJsch(privateKeyPem, passphrase)
 
@@ -306,6 +309,10 @@ class SshKeyManager
                         write(passBytes)
                         write(pemBytes)
                     }.toByteArray()
+
+            // 落盘前的最后一道闸门 (不依赖调用方): 超限载荷会被读取端判为解不开,
+            // 一旦写下去就是"导入成功但永远认证失败"。
+            requirePayloadSize(payload.size)
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, wrappingKey)
@@ -852,15 +859,53 @@ class SshKeyManager
             // PEM 缓存最大条目数，防止内存泄漏
             private const val MAX_PEM_CACHE_SIZE = 10
 
-            // 导入私钥解密后 payload 上限 (PEM+口令), 防止解密出异常大对象。
-            // 64KB: 4096 装不下 8k RSA / OpenSSH 格式的合法 PEM
-            private const val MAX_IMPORTED_KEY_SIZE = 64 * 1024
-
             // 落盘格式 = 12B IV + ciphertext, ciphertext = payload + 16B GCM tag
             private const val GCM_IV_BYTES = 12
             private const val GCM_TAG_BYTES = 16
         }
     }
+
+/**
+ * 导入私钥落盘载荷上限 (4B 口令长度 + 口令 + PEM 字节), 读取端 [SshKeyManager] 的 loadImportedPem
+ * 与写入端共用这一口径。64KB: 4096 装不下 8k RSA / OpenSSH 格式的合法 PEM。
+ */
+internal const val MAX_IMPORTED_KEY_SIZE = 64 * 1024
+
+/** 载荷布局里的口令长度字段 (4 字节大端)。 */
+private const val IMPORT_PAYLOAD_LENGTH_BYTES = 4
+
+/**
+ * 导入私钥落盘载荷大小 (与 persistImportedKey 的 [口令长度][口令][PEM] 布局一致)。
+ * 纯函数, 便于单测边界; 写端必须先用它与 [MAX_IMPORTED_KEY_SIZE] 比对再落盘。
+ */
+internal fun importedKeyPayloadSize(
+    pem: String,
+    passphrase: String?,
+): Int =
+    IMPORT_PAYLOAD_LENGTH_BYTES +
+        (passphrase?.toByteArray(StandardCharsets.UTF_8)?.size ?: 0) +
+        pem.toByteArray(StandardCharsets.UTF_8).size
+
+/**
+ * 写端大小闸门: 在**落盘/解析之前**挡住超限私钥。
+ *
+ * 只在读取端 (loadImportedPem) 限是不够的 —— 超限 PEM 会先成功落盘, 之后每次认证都
+ * "解不开"(超限被拒) 且没有任何导入期提示。错误沿用导入路径的可见约定 (抛异常 → ViewModel
+ * 显示"导入失败: …")。
+ */
+internal fun requireImportableKeySize(
+    pem: String,
+    passphrase: String?,
+) {
+    requirePayloadSize(importedKeyPayloadSize(pem, passphrase))
+}
+
+/** 与 [requireImportableKeySize] 共用的单点判据 (persistImportedKey 落盘前也复用它)。 */
+private fun requirePayloadSize(payloadSize: Int) {
+    require(payloadSize <= MAX_IMPORTED_KEY_SIZE) {
+        "导入私钥过大: ${payloadSize}B 超过上限 ${MAX_IMPORTED_KEY_SIZE / 1024}KB"
+    }
+}
 
 /**
  * 生成公钥 comment (顶层, 便于纯 JVM 单测)。

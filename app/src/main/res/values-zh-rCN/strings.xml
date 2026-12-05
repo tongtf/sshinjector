@@ -456,6 +456,8 @@
     <string name="multi_exit_unsupported_domain_split">域名分流模式: 只有域名规则生效 (IP / 应用规则不参与); 命中规则的域名会被提升进隧道。</string>
     <string name="multi_exit_rename">改名</string>
     <string name="multi_exit_rename_failed">改名失败</string>
+    <string name="multi_exit_delete_failed">删除失败</string>
+    <string name="multi_exit_busy">出口还有活跃连接, 请稍后再试</string>
     <string name="multi_exit_rename_rules">同时更新引用它的规则</string>
     <string name="multi_exit_delete_rules">同时删除引用它的 %1$d 条规则</string>
     <string name="multi_exit_max_exits">最多 4 个附加出口</string>

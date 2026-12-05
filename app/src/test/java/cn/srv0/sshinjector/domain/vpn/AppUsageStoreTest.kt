@@ -4,6 +4,7 @@ import cn.srv0.sshinjector.data.local.dao.AppUsageDao
 import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
 import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
 import cn.srv0.sshinjector.domain.model.AppCategory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -34,6 +35,7 @@ class AppUsageStoreTest {
         val rows = HashMap<Pair<Int, Int>, AppUsageEntity>()
         val limits = HashMap<Int, AppLimitEntity>()
         var failNextAdd = false
+        var failAddWith: Throwable? = null
         var failNextDeleteBefore = false
         var deletedBefore: Int? = null
         var deleteBeforeCalls = 0
@@ -53,6 +55,11 @@ class AppUsageStoreTest {
             if (failNextAdd) {
                 failNextAdd = false
                 error("db down")
+            }
+            val pendingFailure = failAddWith
+            if (pendingFailure != null) {
+                failAddWith = null
+                throw pendingFailure
             }
             val key = uid to day
             val old = rows[key]
@@ -198,6 +205,36 @@ class AppUsageStoreTest {
             assertEquals(100L, row.upBytes)
             assertEquals(200L, row.downBytes)
             assertEquals(1, row.conns)
+        }
+
+    @Test
+    fun `flush cancellation requeues every remaining uid`() =
+        runBlocking {
+            val (dao, store) = newStore()
+            store.recordClose(uid = 21, upBytes = 1, downBytes = 0, lifetimeMs = 1)
+            store.recordClose(uid = 22, upBytes = 2, downBytes = 0, lifetimeMs = 1)
+            // 第一个 uid 的写入就抛取消: 两个 uid 都已从内存摘除, 只回填当前那个会让另一行永久丢失
+            dao.failAddWith = CancellationException("cancelled")
+
+            var cancelled = false
+            try {
+                store.flush()
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            assertTrue("取消必须原样上抛", cancelled)
+            assertTrue("取消时不能留下半截写入", dao.rows.isEmpty())
+
+            store.flush()
+            assertEquals(
+                "取消后未处理的 uid 也必须回填, 下一轮全部写成功",
+                setOf(21, 22),
+                dao.rows.keys
+                    .map { it.first }
+                    .toSet(),
+            )
+            assertEquals(1L, dao.rows.getValue(21 to AppUsageStore.todayKey()).upBytes)
+            assertEquals(2L, dao.rows.getValue(22 to AppUsageStore.todayKey()).upBytes)
         }
 
     @Test

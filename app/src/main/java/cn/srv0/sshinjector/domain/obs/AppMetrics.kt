@@ -70,17 +70,13 @@ object AppMetrics {
         if (level != LogLevel.WARNING && level != LogLevel.ERROR) return
         val k = normalize(key)
         if (k.isEmpty()) return
-        // 已存在的键只累加, 不改变键数 (可以无锁走快路径)。
-        if (counts.containsKey(k)) {
-            counts.merge(k, 1L) { a, b -> a + b }
-            return
-        }
-        // 新键: `containsKey + size >= MAX_KEYS + merge` 是 check-then-act, 并发新键能一起
-        // 越过上限; 把判定与插入放进同一临界区 (compute 内只做"已存在就 +1 / 满就放弃")。
+        // 累加与插入必须**同持** [keyGate]: 旧实现的已存在键快路径 (containsKey + merge) 在锁外,
+        // 与 resetSession 的 clear 交错时能把上一个会话的键重新插回 (跨会话泄漏)。
+        // 这里 compute 内只做"已存在就 +1 / 满就放弃 / 否则插入", 与 clear 同一临界区。
         synchronized(keyGate) {
             counts.compute(k) { _, cur ->
                 when {
-                    cur != null -> cur + 1 // 临界区内发现已被别的线程插入: 照常累加
+                    cur != null -> cur + 1 // 已存在: 照常累加
                     counts.size >= MAX_KEYS -> null // 满: 忽略新键, 已存在的键不受影响
                     else -> 1L
                 }

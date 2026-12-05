@@ -2,7 +2,9 @@ package cn.srv0.sshinjector.domain.vpn.routing
 
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
+import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
+import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -91,6 +93,8 @@ class RoutingTableStore
          * 调用方 `VpnController` 的出口对账 collector 直接跑在 `refresh()` 上, 异常逃出去会
          * 取消整个 collector —— 之后运行中的出口再也不会被回收 (stale exit 永久泄漏),
          * 比"这一次没刷到新配置"严重得多。取消必须原样上抛, 否则退出会话时协程不再可取消。
+         * 读取失败只记一条 INFO (静态节流键): 这是无害降级, 用 WARNING 会让"故障归因"
+         * 把一次 DataStore/Room 抖动归成一类故障。
          */
         suspend fun refresh(): RoutingSnapshot =
             refreshMutex.withLock {
@@ -105,6 +109,11 @@ class RoutingTableStore
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
+                        VpnController.appLogThrottled(
+                            "路由配置读取失败 — 保留上一份快照 (下次刷新重试)",
+                            level = LogLevel.INFO,
+                            throttleKey = "路由配置读取失败",
+                        )
                         return@withLock previous
                     }
                 current = snapshot

@@ -100,8 +100,10 @@ class StageHealthEvaluator(
             // (旧判据 delivered == errors 在 errors > delivered 时返回 null, 归因静默失效)
             queries >= MIN_DNS_QUERIES && delivered == 0L -> Verdict.FAIL
             delivered > errors -> Verdict.OK
-            // 有投递但错误应答不少于成功应答 = 上游解析基本全挂
-            errors > 0L && delivered <= errors -> Verdict.FAIL
+            // 有投递但错误应答不少于成功应答 = 上游解析基本全挂。
+            // 必须带最少查询数门槛: 一个窗口里只有一条解析失败 (1 查询/1 投递/1 错误) 只是稀疏抖动,
+            // 不能因此把 DNS 段判成故障。
+            queries >= MIN_DNS_QUERIES && errors > 0L && delivered <= errors -> Verdict.FAIL
             else -> null
         }
     }

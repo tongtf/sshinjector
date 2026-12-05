@@ -71,16 +71,18 @@ fun SuggestionReviewScreen(
     val failedText = stringResource(R.string.domain_stats_suggestion_apply_failed)
     val undoLabel = stringResource(R.string.domain_stats_suggestion_undo)
 
-    // 一次性事件统一串行消费: 先把当前状态里所有待弹事件快照到局部变量, 再一次性消费。
-    // 若 Snackbar 展示期间又有事件置位, StateFlow 会作为下一次发射送达 —— 不会被这一次
-    // consumeTransient() 顺手抹掉 (旧实现里「应用」的 Snackbar 关闭时会连 failed/undone 一起清空)。
+    // 一次性事件统一串行消费: 先把当前状态里所有待弹事件快照到局部变量, 弹完 Snackbar 再消费。
+    // **不能先消费再弹**: 「应用 N 条」的 Snackbar 带「撤销」, 若展示期间旋转/重建, 旧实现对
+    // 已消费的 appliedCount 无能为力 —— 新组合看不到事件, Undo 入口永久丢失 (undoRecord 还在
+    // ViewModel 里, 但已经没有触发点)。延迟消费后, 重建时事件仍在状态里, Snackbar 会重弹,
+    // 撤销入口得以保留; 只有全部 Snackbar 收敛且期间没有新事件时才消费 (独立事件不会被一次
+    // consumeTransient 顺手抹掉)。
     LaunchedEffect(Unit) {
         viewModel.state.collect { s ->
             val applied = s.appliedCount
             val undone = s.undone
             val failed = s.failed
             if (applied == null && !undone && !failed) return@collect
-            viewModel.consumeTransient()
             if (applied != null) {
                 val result =
                     snackbarHost.showSnackbar(
@@ -92,6 +94,14 @@ fun SuggestionReviewScreen(
             }
             if (failed) snackbarHost.showSnackbar(failedText)
             if (undone) snackbarHost.showSnackbar(undoneText)
+            // 展示期间若又置位了新的一次性事件 (如撤销成功), 留给下一次发射整体处理;
+            // 提前消费会把新事件吞掉。没有新事件才消费, 保证每个事件只消费一次。
+            val latest = viewModel.state.value
+            val noNewEvent =
+                latest.appliedCount == applied &&
+                    latest.undone == undone &&
+                    latest.failed == failed
+            if (noNewEvent) viewModel.consumeTransient()
         }
     }
 

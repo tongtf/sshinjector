@@ -52,12 +52,18 @@ interface ServerDao {
     /**
      * L7: 写入 + 激活单事务。existingId <= 0（-1 = 向导新建，0 = 无 id）表示新建 (走 insert)。
      * 中途失败不会留下"存了但没激活"的半状态。
+     *
+     * [clearFingerprint] 为真时在**同一事务内**把主机指纹清空 (端点 host/port 变更)。必须放在事务里:
+     * 事务内会把并发 TOFU 写入的指纹回填到新行上, 若在事务**之后**再单独清一次, 中间窗口里
+     * 并发 TOFU 可以重新把**旧端点**的指纹钉回新行 —— 于是新主机被迫按旧指纹比对 (恒 CHANGED
+     * 或把陌生主机错认成已知)。清空与写入原子化后不存在这个窗口。
      */
     @Transaction
     suspend fun insertOrUpdateAndActivate(
         server: ServerEntity,
         existingId: Long,
         activate: Boolean,
+        clearFingerprint: Boolean = false,
     ): Long {
         val id =
             if (existingId <= 0L) {
@@ -65,9 +71,10 @@ interface ServerDao {
             } else {
                 // 事务内重读: 调用方的 entity 来自事务外的快照, 直接整行 UPDATE 会把
                 // 并发 TOFU 写入的 hostKeyFingerprint 回退成旧值 (静默削弱指纹固定)。
+                // 端点变更 (clearFingerprint) 时**不回填**: 旧指纹属于旧端点, 回填即污染。
                 val current = getByIdBlocking(existingId)
                 val merged =
-                    if (current?.hostKeyFingerprint != null) {
+                    if (!clearFingerprint && current?.hostKeyFingerprint != null) {
                         server.copy(hostKeyFingerprint = current.hostKeyFingerprint)
                     } else {
                         server
@@ -75,6 +82,9 @@ interface ServerDao {
                 update(merged)
                 existingId
             }
+        if (clearFingerprint) {
+            clearHostKeyFingerprint(id)
+        }
         if (activate) {
             setActive(id)
         }

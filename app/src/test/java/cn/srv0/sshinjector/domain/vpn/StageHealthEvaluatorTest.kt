@@ -80,6 +80,24 @@ class StageHealthEvaluatorTest {
     }
 
     @Test
+    fun `a single sparse dns error is no signal but three errors still fail`() {
+        // failThreshold=1 才能单窗口区分 "有信号 / 无信号" —— 默认阈值 2 会把一条稀松错误
+        // 藏在"连续两窗"里看不出归因本身有没有被触发。
+        val evaluator = StageHealthEvaluator(failThreshold = 1)
+        assertNull(evaluator.evaluate(idle))
+        // 1 查询 / 1 投递 / 1 错误: 一次解析失败只是稀疏抖动, 必须是无信号 (不降级)
+        assertNull(
+            "单条稀疏错误不得降级 DNS",
+            evaluator.evaluate(idle.copy(dnsQueries = 1, dnsDelivered = 1, dnsErrors = 1)),
+        )
+        // 同一窗口内达到最少查询数且全部是错误应答 = 上游基本全挂
+        assertEquals(
+            HealthStep.DNS,
+            evaluator.evaluate(idle.copy(dnsQueries = 4, dnsDelivered = 4, dnsErrors = 4)),
+        )
+    }
+
+    @Test
     fun `too few dns queries is no signal`() {
         val evaluator = StageHealthEvaluator()
         assertNull(evaluator.evaluate(idle))

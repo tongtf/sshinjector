@@ -5,6 +5,7 @@ import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -25,10 +26,11 @@ class KnownHostsHostKeyRepositoryTest {
     val tmp = TemporaryFolder()
 
     private lateinit var knownHosts: KnownHostsManager
+    private lateinit var context: Context
 
     @Before
     fun setUp() {
-        val context = Mockito.mock(Context::class.java)
+        context = Mockito.mock(Context::class.java)
         whenever(context.filesDir).thenReturn(tmp.root)
         knownHosts = KnownHostsManager(context)
     }
@@ -194,5 +196,24 @@ class KnownHostsHostKeyRepositoryTest {
         val keys = repo().getHostKey(null, "ssh-ed25519")
         assertEquals(1, keys.size)
         assertArrayEquals(blob(1), Base64.getDecoder().decode(keys[0].getKey()))
+    }
+
+    @Test
+    fun `unreadable known_hosts fails closed instead of re-trusting the host`() {
+        // 文件存在但不可读 (这里是目录) → 不能当作"陌生主机"静默 TOFU 放行并改写记录。
+        // 只能把异常冒泡出去让 KEX 中止 (fail-closed); 只有"文件不存在"才允许首连 TOFU。
+        File(tmp.root, "known_hosts").delete()
+        File(tmp.root, "known_hosts").mkdirs()
+        val broken = KnownHostsManager(context)
+
+        var trusted: String? = null
+        val thrown =
+            runCatching {
+                KnownHostsHostKeyRepository(broken, "h.example", 2222, null, onFirstTrust = { trusted = it })
+                    .check("h.example", blob(1))
+            }.exceptionOrNull()
+
+        assertNotNull("读不出来的 known_hosts 必须让 check() 失败 (不能返回 OK/TOFU)", thrown)
+        assertEquals("读不出来时不得 TOFU 保存", null, trusted)
     }
 }

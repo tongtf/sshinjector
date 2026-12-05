@@ -175,6 +175,37 @@ class TunWriterTest {
         writer.close()
     }
 
+    @Test
+    fun `a batch failing on the second packet still counts the first and releases the writer`() {
+        val packets = AtomicInteger()
+        val failures = AtomicInteger()
+        val writer =
+            TunWriter(
+                onWritten = { packets.incrementAndGet() },
+                onWriteFailed = { failures.incrementAndGet() },
+            )
+        writer.attach(
+            object : OutputStream() {
+                private var writes = 0
+
+                override fun write(b: Int) = throw IOException("boom")
+
+                override fun write(b: ByteArray) {
+                    if (++writes == 2) throw IOException("boom")
+                }
+            },
+        )
+
+        // 返回 (而不是挂起) 本身就证明 done 闩锁被释放
+        assertFalse(
+            writer.writeBlockingBatch(listOf("a".toByteArray(), "b".toByteArray(), "c".toByteArray())),
+        )
+        writer.close()
+
+        assertEquals("失败前已写出的第 1 个包必须计入成功 (逐包口径), 失败包及其后不计", 1, packets.get())
+        assertEquals("这次失败本身只计一次", 1, failures.get())
+    }
+
     // ---------------------------------------------------------------- 失败
 
     @Test

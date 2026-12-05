@@ -254,6 +254,9 @@ class TunWriter(
 
     private fun writeOne(item: Pending) {
         val single = item.data
+        // 记录已真正写进流的前缀长度: 批量中途失败时, 前面的包已经在 TUN 上,
+        // 不计数会让"下行字节/包数"低于实际 (逐包口径是旧行为)。
+        var writtenItems = 0
         var success = false
         try {
             val out = stream
@@ -263,14 +266,20 @@ class TunWriter(
             }
             if (single != null) {
                 out.write(single)
+                writtenItems = 1
             } else {
                 // 批量: 顺序写; 回调移到 try 外, 避免计数回调抛异常把已写成功的包判成失败
-                for (packet in item.batch.orEmpty()) out.write(packet)
+                for (packet in item.batch.orEmpty()) {
+                    out.write(packet)
+                    writtenItems++
+                }
             }
             item.written = true
             success = true
         } catch (e: Exception) {
             item.written = false
+            // 先把已写出的前缀计入成功, 再报失败 —— 两者互斥, 不会重复计数
+            countWrittenPrefix(item, writtenItems)
             onWriteFailed(e)
             Log.e(TAG, "TUN 写入失败: ${e::class.simpleName}: ${e.message}", e)
         } finally {
@@ -278,12 +287,23 @@ class TunWriter(
         }
         if (success) {
             // 数据已在 TUN 上: 回调 (计数/日志) 抛异常只能记 logcat, 不能二次触发失败
-            if (single != null) {
-                safeOnWritten(single.size)
-            } else {
-                item.batch.orEmpty().forEach { safeOnWritten(it.size) }
-            }
+            countWrittenPrefix(item, if (single != null) 1 else item.batch.orEmpty().size)
         }
+    }
+
+    /** 对已成功写出的前 [count] 个条目逐项回调 (单包路径也走这里, 便于统一口径)。 */
+    private fun countWrittenPrefix(
+        item: Pending,
+        count: Int,
+    ) {
+        if (count <= 0) return
+        val single = item.data
+        if (single != null) {
+            safeOnWritten(single.size)
+            return
+        }
+        val batch = item.batch.orEmpty()
+        for (i in 0 until minOf(count, batch.size)) safeOnWritten(batch[i].size)
     }
 
     private fun safeOnWritten(size: Int) {

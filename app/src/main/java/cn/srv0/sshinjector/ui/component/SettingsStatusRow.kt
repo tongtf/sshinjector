@@ -36,11 +36,12 @@ fun StatusRow(
     ) {
         // 两侧都加权 (fill=false): 短文本保持自然宽度, 长文本按比例分到有界宽度,
         // 旧的 `SpaceBetween + 固定 Spacer` 在长错误文本下会让 value 溢出/被裁掉。
+        // 标签常是"远程规则订阅"这类长状态名, 只给 1 行会被省略号吃掉关键信息 → 允许 2 行。
         Text(
             label,
             modifier = Modifier.weight(1f, fill = false),
             fontSize = 14.sp,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

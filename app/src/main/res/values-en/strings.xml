@@ -456,6 +456,8 @@
     <string name="multi_exit_unsupported_domain_split">Split-DNS mode: only domain rules apply (IP/app rules are skipped). Domains that match a rule are promoted into the tunnel.</string>
     <string name="multi_exit_rename">Rename</string>
     <string name="multi_exit_rename_failed">Rename failed</string>
+    <string name="multi_exit_delete_failed">Delete failed</string>
+    <string name="multi_exit_busy">This exit still has active connections, try again later</string>
     <string name="multi_exit_rename_rules">Also update the rules that reference it</string>
     <string name="multi_exit_delete_rules">Also delete the %1$d rules that reference it</string>
     <string name="multi_exit_max_exits">At most 4 additional exits</string>

@@ -136,11 +136,13 @@ class AppUsageStore
             }
             val (rows, peaks, now) = drain()
             if (rows.isEmpty() && peaks.isEmpty()) return
-            val uids = rows.keys + peaks.keys
-            uids.forEach { uid ->
+            // 用索引遍历: 取消发生在第 i 个 uid 时必须回填 i..end 的**全部**剩余行 —— 它们
+            // 都已从 pending/peakByUid 摘除, 只回填当前这个会让后面未处理的行永久丢失。
+            val uids = (rows.keys + peaks.keys).toList()
+            uids.forEachIndexed { index, uid ->
                 val acc = rows[uid]
                 val peak = peaks[uid] ?: 0
-                if (acc == null && peak <= 0) return@forEach
+                if (acc == null && peak <= 0) return@forEachIndexed
                 try {
                     dao.add(
                         uid = uid,
@@ -160,8 +162,12 @@ class AppUsageStore
                         now = now,
                     )
                 } catch (e: CancellationException) {
-                    // 取消不是写失败: 回填后原样上抛, 否则断开/VM 清理会被当成统计错误继续写 Room
-                    requeue(uid, acc, peak)
+                    // 取消不是写失败: 回填本 uid 及其后所有未处理的行后原样上抛, 否则断开/VM
+                    // 清理会被当成统计错误继续写 Room, 且剩余行会静默丢一次。
+                    for (i in index until uids.size) {
+                        val pendingUid = uids[i]
+                        requeue(pendingUid, rows[pendingUid], peaks[pendingUid] ?: 0)
+                    }
                     throw e
                 } catch (_: Exception) {
                     // 写失败不能丢数据: 回填内存, 下一次 30s 巡检再试 (统计不是功能可用性的一部分)

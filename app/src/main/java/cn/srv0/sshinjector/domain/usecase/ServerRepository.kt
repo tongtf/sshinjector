@@ -90,21 +90,23 @@ class ServerRepository
                     entity = mergeForEdit(existing, incoming).copy(isActive = false)
                     baseId = existingId
                 }
-                // L7: 写入 + 激活单事务 — 中途失败不会留下"存了但没激活"的半状态
-                val savedId = serverDao.insertOrUpdateAndActivate(entity, baseId, setAsDefault)
+                // L7: 写入 + 激活 + 清指纹单事务 — 中途失败不会留下"存了但没激活"的半状态,
+                // 换端点时旧指纹也不会在"写入后、清空"的窗口里被并发 TOFU 重新钉回。
                 // 换 host/port 后旧指纹必须作废, 否则新主机按旧 (host, port) 的钉值比对必失败。
-                // 上面对 entity 置 null 不够: insertOrUpdateAndActivate 在事务内会把非空的
-                // 当前 hostKeyFingerprint 强行回填 (保护并发 TOFU 写入), 所以写入后再显式清空。
-                if (endpointChanged) {
-                    serverDao.clearHostKeyFingerprint(savedId)
-                }
-                savedId
+                serverDao.insertOrUpdateAndActivate(
+                    entity,
+                    baseId,
+                    setAsDefault,
+                    clearFingerprint = endpointChanged,
+                )
             }
 
         /**
          * 编辑合并：以既有实体为基底，仅覆盖表单可编辑字段。密码仅在提供时重新加密，
-         * 否则原样保留已加密密文（字节稳定）；存量明文（无 enc:v1: 前缀）在下次保存时惰性重加密，
-         * 读端仍兼容明文。keyAlgorithm/excludedRoutes/createdAt 等表单未展示字段全部沿用既有实体值
+         * 否则保留**真能解开**的密文（字节稳定）；存量明文（无 `enc:v1:` 前缀，或只有前缀却解不开）
+         * 在下次保存时惰性重加密，读端仍兼容明文。仅看前缀是不够的：用户口令本就以 `enc:v1:`
+         * 开头时会被误判成密文而原样保存，读端必然 decrypt 失败 = 凭据被抹掉。
+         * keyAlgorithm/excludedRoutes/createdAt 等表单未展示字段全部沿用既有实体值
          * (Room 列保留, 不参与 domain 往返)。
          *
          * 主机指纹只在 host/port 未变时沿用：指纹是按旧 (host, port) 钉的，换主机后继续比对
@@ -127,7 +129,7 @@ class ServerRepository
                 socksPort = incoming.socksPort,
                 password =
                     incoming.password?.let { credentialCrypto.encrypt(it) }
-                        ?: existing.password?.takeIf { it.startsWith(AesGcmCipher.ENCRYPTED_PREFIX) }
+                        ?: existing.password?.takeIf { credentialCrypto.isStoredCiphertext(it) }
                         ?: existing.password?.let { credentialCrypto.encrypt(it) },
                 hostKeyFingerprint = if (endpointChanged) null else existing.hostKeyFingerprint,
                 updatedAt = Date(),
@@ -136,6 +138,8 @@ class ServerRepository
 
         /**
          * 启动期一次性迁移: 加密边界启用之前入库的**明文密码**补加密 (幂等, 应用启动时调用)。
+         * 判定口径是"**不是真密文**": 没有 `enc:v1:` 前缀的明文, 以及只有前缀却解不开的
+         * 历史明文都算待迁移 —— 后者若只按前缀跳过, 会永远以解不开的形态躺在库里 (认证失败)。
          * 读端虽兼容明文, 但明文躺在 SQLite 里对 root/adb backup/备份提取零成本 —
          * 迁移后统一为 enc:v1: 密文; 加密失败的行留待下次启动重试 (读端仍能用明文)。
          */
@@ -143,7 +147,7 @@ class ServerRepository
             withContext(Dispatchers.IO) {
                 val legacy =
                     serverDao.getAllBlocking().filter {
-                        !it.password.isNullOrEmpty() && !it.password.startsWith(AesGcmCipher.ENCRYPTED_PREFIX)
+                        !it.password.isNullOrEmpty() && !credentialCrypto.isStoredCiphertext(it.password)
                     }
                 var migrated = 0
                 for (entity in legacy) {
@@ -233,6 +237,18 @@ class ServerRepository
                 whitelistDao.getEnabledPackageNames()
             }
     }
+
+/**
+ * 已落库的密码是否**真是**密文: 有 `enc:v1:` 线格式前缀, 且用当前密钥真能解开。
+ *
+ * 只看前缀会把"用户口令本就以 `enc:v1:` 开头"的历史明文误判成密文 —— 它永远解不开,
+ * 于是写入端不再重加密、读端拿不到密码 (认证失败), 凭据等于被抹掉。真密文仍被识别为
+ * 密文 (字节稳定, 不会二次加密)。
+ */
+private fun CredentialCrypto.isStoredCiphertext(stored: String?): Boolean =
+    !stored.isNullOrEmpty() &&
+        stored.startsWith(AesGcmCipher.ENCRYPTED_PREFIX) &&
+        decrypt(stored) != null
 
 private fun ServerEntity.toDomain(credentialCrypto: CredentialCrypto): ServerConfig =
     ServerConfig(

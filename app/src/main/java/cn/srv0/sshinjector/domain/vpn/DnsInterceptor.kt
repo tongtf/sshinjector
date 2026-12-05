@@ -898,7 +898,7 @@ class DnsInterceptor
 
                     // protectSocket 未注入 (未连接 / 平台拒绝) 时, 未保护的 socket 会把查询送回本 VPN
                     // 的 TUN (自环) 或被物理网络黑洞 —— 两者都只是白等一个超时。必须**终止该查询**
-                    // (pending 已在表里, onDnsResponse 回 SERVFAIL 让客户端快速失败), 不能只警告一条
+                    // (pending 已在表里, abortPendingQuery 回 SERVFAIL 让客户端快速失败), 不能只警告一条
                     // 然后照发: 白名单模式下发出的查询会绕回本栈自己的 TUN。
                     val protect = protectSocket
                     if (protect == null) {
@@ -908,7 +908,7 @@ class DnsInterceptor
                             level = LogLevel.WARNING,
                             throttleKey = "DNS 保护函数未设置",
                         )
-                        onDnsResponse(queryId, ByteArray(0))
+                        abortPendingQuery(queryId, "protectSocket 未设置")
                         return@submit
                     }
 
@@ -924,7 +924,7 @@ class DnsInterceptor
                                 level = LogLevel.WARNING,
                                 throttleKey = "DNS protect 失败",
                             )
-                            onDnsResponse(queryId, ByteArray(0))
+                            abortPendingQuery(queryId, "protect 失败")
                             return@submit
                         }
 
@@ -948,7 +948,7 @@ class DnsInterceptor
                         level = LogLevel.WARNING,
                         throttleKey = "系统 DNS 查询失败",
                     )
-                    onDnsResponse(queryId, ByteArray(0))
+                    abortPendingQuery(queryId, "受保护查询失败")
                 }
             }
         }
@@ -1074,7 +1074,9 @@ class DnsInterceptor
                 try {
                     Message(responseData)
                 } catch (e: Exception) {
-                    // 空/损坏应答 (e.g. 查询失败路径的 ByteArray(0)): 仍是本查询的终态, 回 SERVFAIL
+                    // 空/损坏应答仍是本查询的终态, 回 SERVFAIL。注意: protect 失败/超时
+                    // **不再**走这里 (见 abortPendingQuery) —— 给解析器喂空 ByteArray 会额外
+                    // 产生 "DNS 响应解析失败"/"DNS 应答错误" 两条 WARNING, 污染故障归因。
                     takePendingQueryOrNull(queryId)?.let { pending ->
                         Log.e(TAG, ">>> [DnsInterceptor] [$queryId] onDnsResponse 解析失败: ${e.message}", e)
                         VpnController.appLogThrottled(
@@ -1160,6 +1162,23 @@ class DnsInterceptor
                 // 发送 SERVFAIL
                 sendErrorResponse(pending, Rcode.SERVFAIL)
             }
+        }
+
+        /**
+         * 显式中止一条在途查询 (protect 未注入 / protect 失败 / 受保护查询超时)。
+         *
+         * 不走 [onDnsResponse]: 该路径只接受**真实报文**, 空 ByteArray 会在解析器里抛异常,
+         * 再叠一条 "DNS 响应解析失败" + "DNS 应答错误" —— protect 失败本身已有自己那条
+         * WARNING, 重复两条只是把"故障归因"搅浑。这里直接摘除 pending 并回 SERVFAIL
+         * (调用方已按真实成因记过日志, 所以不再重复记)。
+         */
+        private fun abortPendingQuery(
+            queryId: Int,
+            reason: String,
+        ) {
+            val pending = takePendingQueryOrNull(queryId) ?: return
+            Log.w(TAG, ">>> [DnsInterceptor] [$queryId] 查询中止 ($reason), 回 SERVFAIL")
+            sendErrorResponse(pending, Rcode.SERVFAIL, logAsFailure = false)
         }
 
         /**
@@ -1437,14 +1456,17 @@ class DnsInterceptor
         private fun sendErrorResponse(
             pending: DnsPendingQuery,
             rcode: Int,
+            logAsFailure: Boolean = true,
         ) {
             // 分阶段健康: 错误应答 (超时/SERVFAIL) 计数, 供 StageHealthEvaluator 判 DNS 段
             StageCounters.onDnsError()
-            VpnController.appLogThrottled(
-                "DNS 应答错误 · rcode=$rcode — 应用解析将失败 (超时/SERVFAIL)",
-                level = LogLevel.WARNING,
-                throttleKey = "DNS 应答错误",
-            )
+            if (logAsFailure) {
+                VpnController.appLogThrottled(
+                    "DNS 应答错误 · rcode=$rcode — 应用解析将失败 (超时/SERVFAIL)",
+                    level = LogLevel.WARNING,
+                    throttleKey = "DNS 应答错误",
+                )
+            }
             val response = Message(pending.originalQueryId)
             response.header.setFlag(Flags.QR.toInt())
             response.header.setFlag(Flags.RD.toInt())

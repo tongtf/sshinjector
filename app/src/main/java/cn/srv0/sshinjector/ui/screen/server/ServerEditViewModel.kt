@@ -55,6 +55,16 @@ class ServerEditViewModel
         private val _storedFingerprint = MutableStateFlow<String?>(null)
         val storedFingerprint = _storedFingerprint.asStateFlow()
 
+        /**
+         * 指纹读取的请求代号 (只在主线程读写: 调用点都在 Compose/ViewModel 侧)。
+         *
+         * host/port 由输入框驱动, 连续击键会让多次读取重叠; 慢的那次读完了另一台主机的
+         * 指纹后写回, UI 就会显示与当前输入框不匹配的指纹。每次发起读取自增, 回调只在
+         * 代号仍是"最后一次请求"时才落值。[resetHostKey] 也会自增以作废在途读取 ——
+         * 否则重置后旧读取返回会把刚清掉的指纹"复活"。
+         */
+        private var fingerprintRequestId = 0
+
         init {
             // 不在 init 里异步加载密钥: 页面进入时会显式 refreshKeys() (LaunchedEffect/下拉),
             // 避免构造期把协程挂在旧 Main dispatcher 上 (测试/旋转竞态)。
@@ -93,8 +103,9 @@ class ServerEditViewModel
             port: Int,
         ) {
             val h = host.trim()
+            val requestId = ++fingerprintRequestId
             viewModelScope.launch {
-                _storedFingerprint.value =
+                val fingerprint =
                     try {
                         withContext(Dispatchers.IO) {
                             if (h.isEmpty() || port <= 0) {
@@ -106,9 +117,18 @@ class ServerEditViewModel
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        _error.tryEmit("读取主机指纹失败: ${e.message}")
-                        null
+                        // 只有仍是最新请求才提示/清值: 过期请求讲的是旧 host/port, 会误导当前输入。
+                        // 清值保留原语义 (读失败 = 未知), 但只允许最新请求清, 且 resetHostKey
+                        // 已把在途请求作废, 不会出现"重置后又被清掉/复活"。
+                        if (requestId == fingerprintRequestId) {
+                            _error.tryEmit("读取主机指纹失败: ${e.message}")
+                            _storedFingerprint.value = null
+                        }
+                        return@launch
                     }
+                // 只有仍是最新一次请求才落值: 重叠读取 / 重置后的在途读取都不能覆盖当前状态
+                if (requestId != fingerprintRequestId) return@launch
+                _storedFingerprint.value = fingerprint
             }
         }
 
@@ -117,6 +137,8 @@ class ServerEditViewModel
             host: String,
             port: Int,
         ) {
+            // 作废在途的指纹读取: 它们返回的是重置前的状态, 写回会把「尚未信任」重新点亮
+            ++fingerprintRequestId
             viewModelScope.launch {
                 try {
                     // 只删 known_hosts 不够: DB 指纹非空时 check() 以它为权威源, 必须两处都清。

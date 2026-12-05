@@ -42,6 +42,13 @@ class ServerRepositoryTest {
     private lateinit var credentialCrypto: CredentialCrypto
     private lateinit var repository: ServerRepository
 
+    /** 形态合法的密文 (前缀 + base64 ≥ IV+tag), 供"真密文按字节保留"用例使用。 */
+    private val storedCipher: String =
+        "enc:v1:" +
+            java.util.Base64
+                .getEncoder()
+                .encodeToString(ByteArray(32))
+
     @Before
     fun setUp() {
         Dispatchers.setMain(StandardTestDispatcher())
@@ -51,12 +58,31 @@ class ServerRepositoryTest {
         whenever(credentialCrypto.encrypt(any())).thenAnswer { inv ->
             inv.getArgument<String?>(0)?.let { "enc:v1:$it" }
         }
-        // L7: 事务方法在测试里执行真实 DAO 语义, 使 verify(insert/update/setActive) 继续生效
+        // 用真实加解密语义模拟: 无前缀 = 明文直通; 前缀但解不开 (非法 base64 / 短于 IV+tag) = null。
+        // 这样"前缀却是明文"的用例才能区分"真密文"与"只是长得像密文"。
+        whenever(credentialCrypto.decrypt(any())).thenAnswer { inv ->
+            val stored = inv.getArgument<String?>(0)
+            when {
+                stored.isNullOrEmpty() -> stored
+                !stored.startsWith("enc:v1:") -> stored
+                else ->
+                    runCatching {
+                        val payload =
+                            java.util.Base64
+                                .getDecoder()
+                                .decode(stored.removePrefix("enc:v1:"))
+                        if (payload.size >= 28) "decrypted" else null
+                    }.getOrNull()
+            }
+        }
+        // L7: 事务方法在测试里执行真实 DAO 语义, 使 verify(insert/update/setActive) 继续生效;
+        // clearFingerprint 参数在同一事务里调用 clearHostKeyFingerprint (与生产实现一致)。
         serverDao.stub {
-            onBlocking { insertOrUpdateAndActivate(any(), any(), any()) } doSuspendableAnswer { inv ->
+            onBlocking { insertOrUpdateAndActivate(any(), any(), any(), any()) } doSuspendableAnswer { inv ->
                 val server = inv.getArgument<ServerEntity>(0)
                 val existingId = inv.getArgument<Long>(1)
                 val activate = inv.getArgument<Boolean>(2)
+                val clearFingerprint = inv.getArgument<Boolean>(3)
                 val id =
                     if (existingId == -1L) {
                         serverDao.insert(server)
@@ -64,6 +90,9 @@ class ServerRepositoryTest {
                         serverDao.update(server)
                         existingId
                     }
+                if (clearFingerprint) {
+                    serverDao.clearHostKeyFingerprint(id)
+                }
                 if (activate) {
                     serverDao.setActive(id)
                 }
@@ -113,7 +142,7 @@ class ServerRepositoryTest {
                     keyAlias = "k",
                     keyAlgorithm = "Ed25519",
                     keyPassphrase = "pp-enc",
-                    password = "enc:v1:stored-pass",
+                    password = storedCipher,
                     hostKeyFingerprint = "SHA256:abc",
                     dnsMode = DnsMode.LOCAL,
                     remoteDnsServer = "1.1.1.1",
@@ -132,7 +161,7 @@ class ServerRepositoryTest {
             assertEquals("new name", saved.name)
             assertEquals("b.com", saved.host)
             // 密码未提供 → 保留原密文（字节稳定）
-            assertEquals("enc:v1:stored-pass", saved.password)
+            assertEquals(storedCipher, saved.password)
             // 不可编辑字段沿用既有值
             assertEquals("Ed25519", saved.keyAlgorithm)
             assertEquals("pp-enc", saved.keyPassphrase)
@@ -255,6 +284,68 @@ class ServerRepositoryTest {
             val captor = argumentCaptor<ServerEntity>()
             verify(serverDao).update(captor.capture())
             assertEquals("enc:v1:legacy-plain", captor.firstValue.password)
+        }
+
+    @Test
+    fun `plaintext that only starts with the encrypted prefix is re-encrypted on save`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            // 前缀相同但解不开: 只看前缀的旧逻辑会原样保留 → 读端永远 decrypt 失败 (凭据被抹掉)
+            val prefixOnly = "enc:v1:not-a-real-ciphertext"
+            whenever(serverDao.getByIdBlocking(7)).thenReturn(
+                ServerEntity(id = 7, name = "x", host = "h", username = "u", keyAlias = "k", password = prefixOnly),
+            )
+
+            repository.saveServerEdit(7, config(id = 7), setAsDefault = false)
+
+            val captor = argumentCaptor<ServerEntity>()
+            verify(serverDao).update(captor.capture())
+            assertEquals("必须重新加密而不是原样当成密文保存", "enc:v1:$prefixOnly", captor.firstValue.password)
+            verify(credentialCrypto).encrypt(prefixOnly)
+        }
+
+    @Test
+    fun `migration re-encrypts prefix-only plaintext and skips real ciphertext`() =
+        runTest {
+            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+            val prefixOnly = "enc:v1:not-a-real-ciphertext"
+            whenever(serverDao.getAllBlocking()).thenReturn(
+                listOf(
+                    ServerEntity(
+                        id = 1,
+                        name = "real",
+                        host = "h",
+                        username = "u",
+                        keyAlias = "k",
+                        password = storedCipher,
+                    ),
+                    ServerEntity(
+                        id = 2,
+                        name = "looks-encrypted",
+                        host = "h",
+                        username = "u",
+                        keyAlias = "k",
+                        password = prefixOnly,
+                    ),
+                    ServerEntity(
+                        id = 3,
+                        name = "plain",
+                        host = "h",
+                        username = "u",
+                        keyAlias = "k",
+                        password = "legacy",
+                    ),
+                ),
+            )
+            whenever(serverDao.updatePasswordIfUnchanged(any(), any(), any())).thenReturn(1)
+
+            val migrated = repository.migrateLegacyPlaintextPasswords()
+
+            // 真密文跳过 (字节稳定), 另外两条 (前缀明文 / 纯明文) 都要迁移
+            assertEquals(2, migrated)
+            val idCaptor = argumentCaptor<Long>()
+            verify(serverDao, times(2)).updatePasswordIfUnchanged(idCaptor.capture(), any(), any())
+            assertEquals(listOf(2L, 3L), idCaptor.allValues)
         }
 
     @Test

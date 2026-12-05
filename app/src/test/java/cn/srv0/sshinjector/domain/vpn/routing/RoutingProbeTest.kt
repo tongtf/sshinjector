@@ -80,6 +80,21 @@ class RoutingProbeTest {
     }
 
     @Test
+    fun `any local address is rejected instead of faking a rule hit`() {
+        // `[::]` 曾绕过 IPv4 占位跳过: 它不是 PLACEHOLDER_IP, select 直接走 table.select,
+        // 一条 `::/1` 之类的过宽规则就会报出数据面永远不可能出现的命中。
+        assertNotNull("IPv6 any-local 不能作为测试目标", RoutingProbe.parse("[::]").error)
+        assertNotNull(RoutingProbe.parse("[::]:443").error)
+        assertNotNull("IPv4 any-local 同样拒绝", RoutingProbe.parse("0.0.0.0").error)
+        // 合法 IPv6 字面量不得被误伤
+        assertNull(RoutingProbe.parse("[2001:db8::1]:443").error)
+
+        val applied = RoutingProbe.evaluate(table, "[::]")
+        assertNull("非法目标不得伪装成命中", applied.exitId)
+        assertNotNull(applied.error)
+    }
+
+    @Test
     fun `invalid port is reported`() {
         assertNotNull(RoutingProbe.evaluate(table, "example.com:0").error)
         assertNotNull(RoutingProbe.evaluate(table, "example.com:99999").error)

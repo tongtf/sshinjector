@@ -126,6 +126,7 @@ object RoutingProbe {
         )
     }
 
+    @Suppress("ReturnCount") // 缺括号/非 IPv6/any-local/端口非法多个拒绝出口
     private fun parseBracketed(
         text: String,
         defaultPort: Int,
@@ -135,6 +136,9 @@ object RoutingProbe {
         val ip = ExitRuleParser.parseIpLiteral(text.substring(1, close))
         // 与 ExitRuleParser.parseBracketedTarget 同一判据: 方括号只表示 IPv6
         if (ip !is Inet6Address) return Parsed(null, "方括号里必须是 IPv6 地址")
+        // `[::]` 是 any-local, 不是 PLACEHOLDER_IP (0.0.0.0) → 会绕过 [select] 的占位跳过,
+        // 让 `::/1` 这类过宽规则报出数据面永远不可能出现的命中。与 IPv4 分支同口径拒绝。
+        if (ip.isAnyLocalAddress) return Parsed(null, "0.0.0.0 / :: 不是有效目标, 请改用 default")
         val rest = text.substring(close + 1)
         val port = if (rest.isEmpty()) defaultPort else bracketedPort(rest)
         if (port == null) return Parsed(null, "方括号后只能跟 \":端口\"")

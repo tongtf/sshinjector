@@ -81,6 +81,8 @@ fun MultiExitScreen(
     val addFailed = stringResource(R.string.multi_exit_add_failed)
     val maxExits = stringResource(R.string.multi_exit_max_exits)
     val renameFailed = stringResource(R.string.multi_exit_rename_failed)
+    val deleteFailed = stringResource(R.string.multi_exit_delete_failed)
+    val exitBusy = stringResource(R.string.multi_exit_busy)
     val reconnectRequired = stringResource(R.string.multi_exit_reconnect_required)
     val updateFailed = stringResource(R.string.multi_exit_update_failed)
 
@@ -92,6 +94,8 @@ fun MultiExitScreen(
                 MultiExitViewModel.MSG_ADD_FAILED -> addFailed
                 MultiExitViewModel.MSG_MAX_EXITS -> maxExits
                 MultiExitViewModel.MSG_RENAME_FAILED -> renameFailed
+                MultiExitViewModel.MSG_DELETE_FAILED -> deleteFailed
+                MultiExitViewModel.MSG_EXIT_BUSY -> exitBusy
                 MultiExitViewModel.MSG_RECONNECT_REQUIRED -> reconnectRequired
                 MultiExitViewModel.MSG_UPDATE_FAILED -> updateFailed
                 else -> message

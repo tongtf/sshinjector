@@ -247,7 +247,7 @@ class MultiExitViewModel
             // 关闭/健康通知, 旧键被删) —— 列表已禁用入口, 这里兜住"对话框打开期间新连接建立"
             // 的窗口 (对话框里的行数据是打开那一刻的快照)。
             if (isExitBusy(from)) {
-                mutableState.update { it.copy(message = MSG_RENAME_FAILED) }
+                mutableState.update { it.copy(message = MSG_EXIT_BUSY) }
                 return
             }
             viewModelScope.launch {
@@ -288,8 +288,19 @@ class MultiExitViewModel
             deleteRules: Boolean,
         ) {
             val row = mutableState.value.exits.firstOrNull { it.exit.id == id } ?: return
+            // 与 renameExit 同一道闸门: 出口名就是运行时键, 还有活跃连接时删掉 DB 行会让
+            // 正在跑的 SSH 池成孤儿 (再没人给它发关闭/健康通知), 必须等空闲后再删。
+            // 列表按钮已按快照禁用, 这里兜住"对话框打开期间新连接建立"的窗口。
+            if (isExitBusy(row.exit.name)) {
+                mutableState.update { it.copy(message = MSG_EXIT_BUSY) }
+                return
+            }
             viewModelScope.launch {
-                exitMutationMutex.withLock { proxyExitRepository.delete(id) }
+                val result = exitMutationMutex.withLock { proxyExitRepository.delete(id) }
+                if (result.isFailure) {
+                    mutableState.update { it.copy(message = MSG_DELETE_FAILED) }
+                    return@launch
+                }
                 if (deleteRules) {
                     rewriteRules { ExitRuleText.removeExitRules(it, row.exit.name).first }
                 }
@@ -341,6 +352,10 @@ class MultiExitViewModel
             const val MSG_ADD_FAILED = "ADD_FAILED"
             const val MSG_MAX_EXITS = "MAX_EXITS"
             const val MSG_RENAME_FAILED = "RENAME_FAILED"
+            const val MSG_DELETE_FAILED = "DELETE_FAILED"
+
+            /** 出口还有活跃连接: 改名/删除都会让正在跑的 SSH 池成孤儿, 一律拒绝。 */
+            const val MSG_EXIT_BUSY = "EXIT_BUSY"
             const val MSG_RECONNECT_REQUIRED = "RECONNECT_REQUIRED"
             const val MSG_UPDATE_FAILED = "UPDATE_FAILED"
 
