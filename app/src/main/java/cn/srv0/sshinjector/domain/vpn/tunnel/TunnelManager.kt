@@ -76,6 +76,15 @@ class TunnelManager
 
         private val exits = ConcurrentHashMap<String, ActiveExit>()
 
+        /**
+         * 出口状态锁: **所有**计数写 (conn/fail/degrade) 与"改状态 + 发布快照"都经它串行。
+         *
+         * `publishExits()` 本身是"读全表 → 造新列表 → 赋值"的多步操作, 不串行的话
+         * `noteDegraded` 与 `startExit`/`stopExit` 交错, 旧快照可能后落地 (chip 停在上一帧)。
+         * 锁只覆盖内存短操作, **不得**跨 `plugin.connect()`/`disconnect()` 持有。
+         */
+        private val stateLock = Any()
+
         /** 主出口的插件 (兼容既有 `getActiveOrFallback` 语义)。 */
         private val activePlugin = MutableStateFlow<TunnelPlugin?>(null)
 
@@ -91,8 +100,21 @@ class TunnelManager
         val exitsState: StateFlow<List<ExitSnapshot>> = mutableExitsState.asStateFlow()
 
         private fun publishExits() {
-            // 每次 map 出新实例 (不可变副本): 只发布 ActiveExit 的**值**, 不发布可变对象本身
-            mutableExitsState.value = exits.values.map { it.toSnapshot() }
+            // 每次 map 出新实例 (不可变副本): 只发布 ActiveExit 的**值**, 不发布可变对象本身。
+            // 计算与赋值必须同锁: 否则后算出的旧快照可能覆盖先发布的新快照。
+            synchronized(stateLock) {
+                mutableExitsState.value = exits.values.map { it.toSnapshot() }
+            }
+        }
+
+        /**
+         * 只有主出口**健康 (Ready)** 才对外发布它的插件; Starting/Failed/Degraded 一律返回 null
+         * (启动失败的主出口会以 Failed 条目留在表里, 直接 `exits[DEFAULT]?.plugin` 会把死插件
+         * 交给 `getActiveOrFallback()` 的消费方)。
+         */
+        private fun readyDefaultPlugin(): TunnelPlugin? {
+            val entry = exits[ExitId.DEFAULT] ?: return null
+            return entry.takeIf { it.health == ExitHealth.Ready }?.plugin
         }
 
         /**
@@ -184,8 +206,10 @@ class TunnelManager
                     startedAt = System.currentTimeMillis(),
                     health = ExitHealth.Starting,
                 )
-            exits[id] = entry
-            publishExits()
+            synchronized(stateLock) {
+                exits[id] = entry
+                publishExits()
+            }
 
             return try {
                 val result = plugin.connect(config)
@@ -207,20 +231,24 @@ class TunnelManager
                         Result.failure(IllegalStateException("Exit $id stopped while starting"))
                     }
                     result.isSuccess -> {
-                        entry.health = ExitHealth.Ready
-                        entry.lastError = ""
-                        activePlugin.value = exits[ExitId.DEFAULT]?.plugin
-                        publishExits()
+                        synchronized(stateLock) {
+                            entry.health = ExitHealth.Ready
+                            entry.lastError = ""
+                            activePlugin.value = readyDefaultPlugin()
+                            publishExits()
+                        }
                         Result.success(Unit)
                     }
                     else -> {
                         // 保留 Failed 条目 (方案 A): 启动失败出口不再从快照/UI 凭空消失;
                         // 不参与选路 (selectExit 只认 Ready), 本会话不自动复活, 下次 connect 重建。
-                        entry.health = ExitHealth.Failed
-                        entry.lastError = result.exceptionOrNull()?.message ?: "启动失败"
-                        entry.failTotal++
+                        synchronized(stateLock) {
+                            entry.health = ExitHealth.Failed
+                            entry.lastError = result.exceptionOrNull()?.message ?: "启动失败"
+                            entry.failTotal++
+                            publishExits()
+                        }
                         runCatching { plugin.disconnect() }
-                        publishExits()
                         Log.e(TAG, "Failed to start $protocolId: ${result.exceptionOrNull()?.message}")
                         if (id == ExitId.DEFAULT) {
                             // 主出口失败 = 整个会话不可用, 进全局归因
@@ -257,53 +285,61 @@ class TunnelManager
          * 的 `exits[id] === entry` 身份复查兜住 (late success 自我回收)。
          */
         suspend fun stopExit(id: String) {
-            val exit = exits.remove(id) ?: return
-            exit.health = ExitHealth.Stopped
+            val exit =
+                synchronized(stateLock) {
+                    val removed = exits.remove(id) ?: return
+                    removed.health = ExitHealth.Stopped
+                    activePlugin.value = readyDefaultPlugin()
+                    publishExits()
+                    removed
+                }
             runCatching { exit.plugin.disconnect() }
-            activePlugin.value = exits[ExitId.DEFAULT]?.plugin
-            publishExits()
         }
 
         fun exit(id: String): ActiveExit? = exits[id]
 
         /** 该出口又接了一条新连接 (快照 `累计` 口径); 出口不存在时静默忽略。 */
-        @Synchronized
         fun noteConnection(exitId: String) {
-            exits[exitId]?.let { it.connTotal++ }
+            synchronized(stateLock) {
+                exits[exitId]?.let { it.connTotal++ }
+            }
         }
 
         /** 握手阶段失败 (§9.5 快速重试的判据来源); 出口不存在时静默忽略。 */
-        @Synchronized
         fun noteHandshakeFailure(
             exitId: String,
             detail: String,
         ) {
             // 同样不发布 (失败可能成批出现); 失败计数随下一次健康节拍进 UI
-            exits[exitId]?.let {
-                it.failTotal++
-                it.lastError = detail
+            synchronized(stateLock) {
+                exits[exitId]?.let {
+                    it.failTotal++
+                    it.lastError = detail
+                }
             }
         }
 
         /** 健康巡检判定降级。 */
-        @Synchronized
         fun noteDegraded(
             exitId: String,
             reason: String,
         ) {
-            exits[exitId]?.let {
-                it.degradeTotal++
-                it.lastError = reason
-                publishExits()
+            synchronized(stateLock) {
+                exits[exitId]?.let {
+                    it.degradeTotal++
+                    it.lastError = reason
+                    publishExits()
+                }
             }
         }
 
         /** 健康巡检判定恢复 (清掉最后一次失败原因)。 */
-        @Synchronized
         fun noteRecovered(exitId: String) {
-            exits[exitId]?.let {
-                it.lastError = ""
-                publishExits()
+            synchronized(stateLock) {
+                exits[exitId]?.let {
+                    it.lastError = ""
+                    publishExits()
+                }
             }
         }
 
@@ -322,13 +358,17 @@ class TunnelManager
          */
         suspend fun stopAll() {
             sessionGeneration++
-            val snapshot = exits.values.toList()
-            exits.clear()
-            activePlugin.value = null
+            val snapshot =
+                synchronized(stateLock) {
+                    val current = exits.values.toList()
+                    exits.clear()
+                    activePlugin.value = null
+                    publishExits()
+                    current
+                }
             snapshot.forEach { exit ->
                 exit.health = ExitHealth.Stopped
                 runCatching { exit.plugin.disconnect() }
             }
-            publishExits()
         }
     }

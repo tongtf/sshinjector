@@ -108,7 +108,8 @@ fun SettingsScreen(
         keepAliveSliderPosition = (keepAlive ?: 30).coerceIn(0, 3600).toFloat()
     }
     // probe URL 草稿: 只在失焦/初始时与存储同步 — 旧实现每敲一键写一次 DataStore 且立即
-    // 生效, 半截 URL 会让 ConnectivityProber 误判 invalid endpoint → 2 连败降级显示"连接异常"
+    // 生效, 半截 URL 会让 ConnectivityProber 误判 invalid endpoint → 2 连败降级显示"连接异常"。
+    // 失焦时提交: 合法 (或清空 = 恢复默认) 就落库, 非法则丢弃草稿并回到已保存值。
     var probeDraft by rememberSaveable { mutableStateOf(probeUrl ?: "") }
     var probeFocused by remember { mutableStateOf(false) }
     var probeError by rememberSaveable { mutableStateOf(false) }
@@ -344,7 +345,31 @@ fun SettingsScreen(
                         Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 4.dp)
-                            .onFocusChanged { probeFocused = it.hasFocus },
+                            .onFocusChanged { focusState ->
+                                val wasFocused = probeFocused
+                                probeFocused = focusState.hasFocus
+                                if (wasFocused && !focusState.hasFocus) {
+                                    val cleaned = probeDraft.trim()
+                                    val stored = probeUrl ?: ""
+                                    when {
+                                        cleaned == stored -> {
+                                            // 只有首尾空白差异: 规整回已保存值, 不触发写入
+                                            probeDraft = stored
+                                            probeError = false
+                                        }
+                                        cleaned.isEmpty() || isValidProbeUrl(cleaned) -> {
+                                            probeDraft = cleaned
+                                            probeError = false
+                                            viewModel.setProbeUrl(cleaned)
+                                        }
+                                        else -> {
+                                            // 非法草稿不落库: 丢弃并回到已保存值, 亮出既有错误提示
+                                            probeDraft = stored
+                                            probeError = true
+                                        }
+                                    }
+                                }
+                            },
                 )
 
                 SettingsRow(

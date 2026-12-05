@@ -654,7 +654,9 @@ class DomainStatsViewModel
             // 已被更新的请求超越: 连排序/筛选都不必做 (20000 行排序在 packetLoop 之外, 但也不该白做)
             if (publishGeneration.get() != generation) return
             val current = _state.value
-            val filtered = allRows.filter { matchesFilter(it, current.query, current.filter) }
+            // query 只 trim 一次 (最多 20000 行): matchesFilterTrimmed 每行不再重复 trim
+            val query = current.query.trim()
+            val filtered = allRows.filter { matchesFilterTrimmed(it, query, current.filter) }
             val sorted = sortRows(filtered, current.sort)
             val labels = resolveAppLabels(sorted)
             _state.update { latest ->

@@ -391,7 +391,7 @@ internal class KnownHostsHostKeyRepository(
 internal data class PooledSession(
     val session: Session,
     val scope: CoroutineScope,
-    var keepAliveJob: kotlinx.coroutines.Job? = null,
+    @Volatile var keepAliveJob: kotlinx.coroutines.Job? = null,
     @Volatile var healthy: Boolean = true,
     /** 重建进行中标志: keepAlive 与通道创建失败可能同时触发同一 session 的重建, CAS 防重入 */
     @Volatile var reconnecting: Boolean = false,
@@ -760,7 +760,14 @@ class JschSshClient
         private val sessionIndex = AtomicInteger(0)
 
         private val isConnectedFlag = AtomicBoolean(false)
-        private var currentConfig: ServerConfig? = null
+
+        /**
+         * 当前会话配置: connect/disconnect 写, keepAlive/重连协程在 Dispatchers.IO 读。
+         * 必须是 `@Volatile` —— 否则重连循环可能读到 null (放弃重建) 或上一条会话的
+         * 旧配置 (拿着旧 host/keepAlive 去重建)。写点都发生在会话边界 (串行于 connectMutex),
+         * 不需要更重的同步。
+         */
+        @Volatile private var currentConfig: ServerConfig? = null
 
         val connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
 

@@ -60,9 +60,16 @@ class SshKeyManager
             requireBiometric: Boolean = false,
         ): String {
             val fullAlias = "$aliasPrefix$alias"
-            if (keyStore.containsAlias(fullAlias)) {
-                Log.w("SshKeyManager", "Key already exists")
-                error("密钥别名已存在")
+            val safeName = fullAlias.replace("/", "_")
+            // 查全三处 (与 importPrivateKey/importPublicKey 同口径): 只查 Keystore 会让同名的
+            // 导入私钥/公钥被生成密钥静默遮蔽 —— 同一个 alias 出现两套身份, 实际认证用哪一套
+            // 取决于读取来源, 用户看到的是"导入的密钥失效了"。
+            if (keyStore.containsAlias(fullAlias) ||
+                File(importedKeysDir, safeName).exists() ||
+                File(importedKeysDir, "$safeName.pub").exists()
+            ) {
+                Log.w("SshKeyManager", "Key already exists: $fullAlias")
+                error("密钥别名已存在: $fullAlias")
             }
 
             val keyPair =
@@ -132,7 +139,6 @@ class SshKeyManager
             if (algorithm == 3) {
                 if (!keyStore.containsAlias(fullAlias)) {
                     // 不在 AndroidKeyStore，使用 AES-GCM 加密后持久化到文件
-                    val safeName = fullAlias.replace("/", "_")
                     val wrappingKey = getOrCreateImportWrapperKey()
                     val privKeyBytes = keyPair.private.encoded
 

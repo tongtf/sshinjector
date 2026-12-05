@@ -36,9 +36,25 @@ object ServerFormValidator {
     private val IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     private val ILLEGAL_CHARS = Regex("[\\s\\p{Cntrl}]")
 
+    /**
+     * 名称是用户可见的展示标签, 允许内部普通空格 ("我的 VPS"), 所以不能直接复用
+     * [ILLEGAL_CHARS] (它把空白也视为非法)。只拒绝换行/制表符等控制字符与 Unicode
+     * 行分隔符: 它们会破坏列表与导出的日志排版, 且 `trim()` 只去首尾、去不掉内部换行。
+     */
+    private val NAME_ILLEGAL_CHARS = Regex("[\\p{Cntrl}\\p{Zl}\\p{Zp}]")
+
+    /**
+     * 名称校验: 先 `trim()` 再判空/长度 —— 原始 state 可能带首尾空白 (" name "),
+     * 编辑页/向导保存的都是 trim 后的值, 不 trim 会与落库值口径不一致
+     * ("a".repeat(64) + " " 会被误判超长)。校验错误沿用既有名称错误资源
+     * (向导只处理 NAME_REQUIRED/NAME_TOO_LONG, 新增错误码会被静默放过)。
+     */
     fun nameError(name: String): ServerFormError? {
-        if (name.isBlank()) return ServerFormError.NAME_REQUIRED
-        if (name.length > MAX_NAME_LENGTH) return ServerFormError.NAME_TOO_LONG
+        val n = name.trim()
+        if (n.isEmpty()) return ServerFormError.NAME_REQUIRED
+        if (n.length > MAX_NAME_LENGTH || NAME_ILLEGAL_CHARS.containsMatchIn(n)) {
+            return ServerFormError.NAME_TOO_LONG
+        }
         return null
     }
 

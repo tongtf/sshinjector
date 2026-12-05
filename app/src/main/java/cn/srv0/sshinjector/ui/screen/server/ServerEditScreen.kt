@@ -211,13 +211,17 @@ fun ServerEditScreen(
                                     scope.launch { snackbarHostState.showSnackbar(firstErrorMessage.orEmpty()) }
                                     return@guard
                                 }
+                                // 校验函数对 host 做了 trim, 但这里持久化的是 state 原值 ——
+                                // " example.com " 会原样落库, 之后 JSch 按带空白的域名解析必然失败。
+                                // 名称/用户名同理: 落库值必须与校验口径一致 (trim 后)。
+                                // keyAlias 例外: 它是 Keystore 里的精确别名, 任何一个字符都不能改。
                                 val config =
                                     ServerConfig(
                                         id = if (isNew) 0 else serverId,
-                                        name = name,
-                                        host = host,
+                                        name = name.trim(),
+                                        host = host.trim(),
                                         port = port.toIntOrNull() ?: 22,
-                                        username = username,
+                                        username = username.trim(),
                                         keyAlias = keyAlias,
                                         isActive = setAsDefault,
                                         enableIPv6 = enableIPv6,
