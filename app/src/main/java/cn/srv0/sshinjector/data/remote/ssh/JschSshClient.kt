@@ -1206,17 +1206,9 @@ class JschSshClient
             }
             if (pool.isEmpty()) return RemoteResolveOutcome.Unavailable("会话池为空")
             val now = System.currentTimeMillis()
-            val candidates =
-                pool
-                    .toList()
-                    .filter { it.session.isConnected && it.healthy }
-                    // 与 createDirectChannel 同一判据: 刚出过问题的会话排最后, 别在它身上反复烧预算
-                    .sortedWith(
-                        compareBy(
-                            { ChannelOpenBudget.isRecentlyStalled(it.lastOpenStallAtMs, now) },
-                            { it.activeChannels.get() },
-                        ),
-                    )
+            // 与 createDirectChannel 共用同一份过滤/排序 (超时会话后置, 负载轻的优先),
+            // 避免两条路径各写一遍后漂移: 塞给坏会话同样是在烧预算。
+            val candidates = ChannelCandidateOrdering.filterAndOrder(pool.toList(), now)
             if (candidates.isEmpty()) {
                 return RemoteResolveOutcome.Unavailable("无健康会话 (池 ${pool.size} 个)")
             }
@@ -1643,18 +1635,12 @@ class JschSshClient
             val size = snapshot.size
             val start = sessionIndex.getAndIncrement()
             val now = System.currentTimeMillis()
+            // 轮询起点保证公平, 过滤/排序与 resolveIps 共用 (超时会话后置, 负载轻的优先)
             val candidates =
-                (0 until size)
-                    .map { snapshot[Math.floorMod(start + it, size)] }
-                    .filter { it.session.isConnected && it.healthy }
-                    // 刚开通道超时的会话排到最后: 它的 activeChannels 因失败反而更低,
-                    // 只按活跃数排序等于"越坏越优先", 会在它身上反复烧掉整个预算。
-                    .sortedWith(
-                        compareBy(
-                            { ChannelOpenBudget.isRecentlyStalled(it.lastOpenStallAtMs, now) },
-                            { it.activeChannels.get() },
-                        ),
-                    )
+                ChannelCandidateOrdering.filterAndOrder(
+                    (0 until size).map { snapshot[Math.floorMod(start + it, size)] },
+                    now,
+                )
 
             if (candidates.isEmpty()) {
                 Log.w(TAG, "createDirectChannel: all sessions failed for $host:$port")
