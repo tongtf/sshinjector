@@ -100,6 +100,7 @@
     <string name="settings_ad_block_status">Status</string>
     <string name="settings_ad_block_status_loaded">Updated · %1$s</string>
     <string name="settings_ad_block_status_failed">Refresh failed · %1$s</string>
+    <string name="settings_ad_block_status_loading">Refreshing · please wait</string>
     <string name="settings_ad_block_refresh_now">Refresh now</string>
     <string name="settings_ad_block_desc">Block ads and tracking domains for common apps</string>
     <string name="settings_ad_block_custom_title">Custom ad domains</string>

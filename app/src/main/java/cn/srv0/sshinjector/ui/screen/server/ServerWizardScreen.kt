@@ -137,6 +137,7 @@ fun ServerWizardScreen(
                                 }
                             }
                         },
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                 WizardStep.LOGIN_CREDENTIALS ->
                     LoginCredentialsStep(
@@ -154,6 +155,7 @@ fun ServerWizardScreen(
                                 }
                             }
                         },
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                 WizardStep.PROVISIONING ->
                     ProvisioningStep(currentProvisionStep)
@@ -258,15 +260,16 @@ private fun ServerInfoStep(
     onHostChange: (String) -> Unit,
     onPortChange: (String) -> Unit,
     onNext: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
@@ -332,15 +335,16 @@ private fun LoginCredentialsStep(
     onPasswordChange: (String) -> Unit,
     onBack: () -> Unit,
     onNext: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
@@ -514,6 +518,13 @@ private fun ResultStep(
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.error,
                     )
+                    // 篡改同样可通过重试恢复 (ViewModel.retry() 会丢弃被篡改的临时密钥并回到登录步)
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onRetry,
+                    ) {
+                        Text(stringResource(R.string.wizard_retry))
+                    }
                 }
                 is WizardResult.None -> {}
             }

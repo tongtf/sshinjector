@@ -25,7 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -51,9 +51,23 @@ fun DomainListSettingsScreen(
 ) {
     val state by viewModel.state.collectAsState()
     val domainListUrl by viewModel.domainListUrl.collectAsState()
-    var urlInput by remember { mutableStateOf(domainListUrl) }
-    // T-16: 持久值变化后同步输入框 (与 AdBlockSettingsScreen 同款)
-    LaunchedEffect(domainListUrl) { urlInput = domainListUrl }
+    // 草稿用 rememberSaveable: 旋转屏幕后未保存的输入不丢
+    var urlInput by rememberSaveable { mutableStateOf(domainListUrl) }
+    // 记录"上次已同步过的持久值", 防止旋转后 LaunchedEffect 用持久值覆盖未保存的草稿
+    var lastSyncedUrl by rememberSaveable { mutableStateOf(domainListUrl) }
+    var urlError by rememberSaveable { mutableStateOf(false) }
+    // T-16: 只有持久值真正变化时才同步输入框; 且草稿被用户改过就不覆盖,
+    // 避免旋转/重连后把未保存的输入冲掉 (与 AdBlockSettingsScreen 同款思路)
+    LaunchedEffect(domainListUrl) {
+        if (domainListUrl != lastSyncedUrl) {
+            val draftUnmodified = urlInput == lastSyncedUrl
+            lastSyncedUrl = domainListUrl
+            if (draftUnmodified) {
+                urlInput = domainListUrl
+                urlError = false
+            }
+        }
+    }
     val guard = rememberClickGuard()
 
     val showHints = rememberFieldHintsEnabled()
@@ -97,9 +111,13 @@ fun DomainListSettingsScreen(
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = urlInput,
-                        onValueChange = { urlInput = it },
+                        onValueChange = {
+                            urlInput = it
+                            urlError = false
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        isError = urlError,
                         label = {
                             Text(
                                 stringResource(
@@ -109,8 +127,16 @@ fun DomainListSettingsScreen(
                         },
                         placeholder = { Text(stringResource(R.string.domain_list_url_placeholder)) },
                         supportingText =
-                            if (showHints) {
-                                { Text(stringResource(R.string.domain_list_url_help)) }
+                            if (urlError || showHints) {
+                                {
+                                    Text(
+                                        if (urlError) {
+                                            stringResource(R.string.settings_probe_url_invalid)
+                                        } else {
+                                            stringResource(R.string.domain_list_url_help)
+                                        },
+                                    )
+                                }
                             } else {
                                 null
                             },
@@ -123,9 +149,15 @@ fun DomainListSettingsScreen(
                         Button(
                             onClick = {
                                 guard {
-                                    viewModel.setDomainListUrl(
-                                        urlInput.trim(),
-                                    )
+                                    val cleaned = urlInput.trim()
+                                    if (DomainListSettingsViewModel.isValidDomainListUrl(cleaned)) {
+                                        urlInput = cleaned
+                                        urlError = false
+                                        viewModel.setDomainListUrl(cleaned)
+                                    } else {
+                                        // 空串/非 http(s): 绝不落库 (DataStore 默认值只在键缺失时生效)
+                                        urlError = true
+                                    }
                                 }
                             },
                             modifier = Modifier.weight(1f),
@@ -138,6 +170,7 @@ fun DomainListSettingsScreen(
                         }
                         TextButton(onClick = {
                             urlInput = SettingsDataStore.DEFAULT_DOMAIN_LIST_URL
+                            urlError = false
                             viewModel.resetToDefault()
                         }) {
                             Text(

@@ -103,6 +103,7 @@
     <string name="settings_ad_block_status">Статус</string>
     <string name="settings_ad_block_status_loaded">Обновлено · %1$s</string>
     <string name="settings_ad_block_status_failed">Ошибка обновления · %1$s</string>
+    <string name="settings_ad_block_status_loading">Обновление · подождите</string>
     <string name="settings_ad_block_refresh_now">Обновить сейчас</string>
     <string name="settings_domain_list_desc">Настройка разделения доменов (только в режиме разделения)</string>
     <string name="settings_language">Язык</string>

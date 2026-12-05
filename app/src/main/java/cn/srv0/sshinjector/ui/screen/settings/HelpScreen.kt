@@ -33,7 +33,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,14 +98,17 @@ fun HelpScreen(
                 destination = item.destination,
             )
     }
-    var query by remember { mutableStateOf("") }
-    var expanded by remember { mutableStateOf<Int?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var expanded by rememberSaveable { mutableStateOf<Int?>(null) }
+    // 键盘输入常带尾部空格; 不 trim 时 `"播放 "` 会让所有条目都匹配不上。
+    val trimmedQuery = query.trim()
     val filtered =
-        if (query.isBlank()) {
+        if (trimmedQuery.isEmpty()) {
             resolved
         } else {
             resolved.filter {
-                it.title.contains(query, ignoreCase = true) || it.body.contains(query, ignoreCase = true)
+                it.title.contains(trimmedQuery, ignoreCase = true) ||
+                    it.body.contains(trimmedQuery, ignoreCase = true)
             }
         }
 

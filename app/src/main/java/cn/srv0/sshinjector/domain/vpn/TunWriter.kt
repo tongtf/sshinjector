@@ -28,6 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * @param capacity 队列容量 (条目数; 单包控制包/关闭包算 1, 回程批量条目算 1)。满时控制包被丢并计数,
  *   数据包阻塞等待 —— 有界, 不会无限堆积。
  * @param joinTimeoutMs [close] 等待写线程退出的上限 (写线程可能正卡在 TUN 写上)。
+ * @param settleTimeoutMs 数据写入等待"写线程给出结果"的复查间隔 —— 到点后若 [close] 已开始且条目
+ *   仍能被摘下 (从未被取走), 就自我结算为失败, 而不是永久等待 (见 [awaitSettled])。
  * @param onWritten 成功写入回调 (字节数) —— 计数必须在这里做, 保证"只有真写出去才算"。
  * @param onWriteFailed 写入失败回调 (null = 尚未挂载输出流; 否则为写入抛出的异常)。
  * @param onControlDropped 控制包因队列满被丢弃回调 (字节数)。
@@ -36,6 +38,7 @@ class TunWriter(
     private val capacity: Int = DEFAULT_QUEUE_CAPACITY,
     private val joinTimeoutMs: Long = DEFAULT_JOIN_TIMEOUT_MS,
     private val queueWaitTimeoutMs: Long = DEFAULT_QUEUE_WAIT_TIMEOUT_MS,
+    private val settleTimeoutMs: Long = DEFAULT_SETTLE_TIMEOUT_MS,
     private val onWritten: (Int) -> Unit = {},
     private val onWriteFailed: (Throwable?) -> Unit = {},
     private val onControlDropped: (Int) -> Unit = {},
@@ -91,6 +94,15 @@ class TunWriter(
      */
     internal fun isWriterThreadAliveForTest(): Boolean = writer.isAlive
 
+    /**
+     * 测试钩子: 在 [enqueue] 通过 `accepting` 检查之后、真正 `offer` 之前执行 (生产恒为 null)。
+     *
+     * 存在的理由只有一个: 复现"通过检查时还在接收, 但等 `offer` 成功时 [close] 已经跑完整条收尾链
+     * (写线程排空退出 + [failRemaining])"这个竞态 —— 那条数据此后再没人处理, 无超时等待就会把
+     * 回程线程永久搁浅 (见 [awaitSettled])。没有这个钩子, 单测只能靠 sleep 赌时序。
+     */
+    @Volatile internal var onBeforeOfferForTest: (() -> Unit)? = null
+
     override fun write(data: ByteArray): Boolean {
         // 关闭后的写入不计数: 会话已结束, 这不是数据面故障 (计进去会污染快照/健康窗口)
         if (!accepting.get()) return false
@@ -106,11 +118,9 @@ class TunWriter(
         if (!accepting.get()) return false
         val pending = Pending(data, done = CountDownLatch(1))
         if (!enqueue(pending, data.size)) return false
-        // 入队后无超时等待: 与旧实现 (阻塞 FileOutputStream.write) 语义一致。释放路径有两条 ——
-        // 写线程处理到它, 或 close() 的 failRemaining 按失败结算; 写线程本身绝不会因单次
-        // 写失败而退出 (见 drainLoop), 所以不会永久搁浅。
-        pending.done?.await()
-        return pending.written
+        // 入队成功不等于"有人接管": 与 close() 的竞态下这条可能再也没人处理, 因此必须带自结算
+        // 的等待 (见 awaitSettled), 不能裸 await()。
+        return awaitSettled(pending)
     }
 
     override fun writeBlockingBatch(packets: List<ByteArray>): Boolean {
@@ -121,8 +131,7 @@ class TunWriter(
         val bytes = packets.sumOf { it.size }
         val pending = Pending(null, packets, CountDownLatch(1))
         if (!enqueue(pending, bytes)) return false
-        pending.done?.await()
-        return pending.written
+        return awaitSettled(pending)
     }
 
     /**
@@ -136,6 +145,8 @@ class TunWriter(
     ): Boolean {
         val deadline = System.currentTimeMillis() + queueWaitTimeoutMs
         while (accepting.get()) {
+            // 测试钩子 (生产为 null): 让本线程停在这里, 由测试去触发 close() 收尾
+            onBeforeOfferForTest?.invoke()
             try {
                 if (queue.offer(pending, POLL_MS, TimeUnit.MILLISECONDS)) return true
             } catch (_: InterruptedException) {
@@ -149,6 +160,47 @@ class TunWriter(
             }
         }
         return false // 会话已关闭: 静默返回 (不是数据面故障, 不计数)
+    }
+
+    /**
+     * 等写线程给出结果, **带自结算**。
+     *
+     * 竞态: [enqueue] 通过 `accepting` 检查之后、`offer` 成功之前, [close] 可能已经跑完整条收尾链
+     * (写线程把队列排空后退出 + [failRemaining] 排空)。此时这一条**再也没人处理**, 裸 `await()`
+     * 会把回程线程永久搁浅 (SshIoDispatcher 上限耗尽后新连接全拒)。
+     *
+     * 所以每 [settleTimeoutMs] 复查一次:
+     * - 仍在接收且写线程还活着 → 只是写线程慢 (TUN 背压), **继续等**, 绝不把健康的写入判失败
+     *   (判失败 = 丢回程数据);
+     * - 已不再接收 (close 已开始) 或写线程已退出, 且 [queue.remove] 能摘下它 (摘下 = 从未被取走)
+     *   → 按失败结算返回 false;
+     * - 摘不下来 = 写线程 / failRemaining 已接管, 它必定 `countDown` (writeOne 的 finally), 继续等即可。
+     */
+    private fun awaitSettled(pending: Pending): Boolean {
+        val done = pending.done ?: return pending.written
+        // 快路径: 入队完成后写线程已经不在 (close 的排空早于这次 offer) → 立刻结算, 不必等满复查间隔
+        if (!accepting.get() && !writer.isAlive && queue.remove(pending)) return settleAsFailed(pending)
+        while (true) {
+            try {
+                if (done.await(settleTimeoutMs, TimeUnit.MILLISECONDS)) return pending.written
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                // 被中断: 能摘下来说明确实没被写过, 按失败结算; 摘不下来说明已被接管, 用它的结果
+                return if (queue.remove(pending)) settleAsFailed(pending) else pending.written
+            }
+            if (accepting.get() && writer.isAlive) continue
+            if (queue.remove(pending)) return settleAsFailed(pending)
+            // remove 失败 = 已被接管, 继续等它的 countDown
+        }
+    }
+
+    /** 把"入队后再没人处理"的条目按失败结算 (不静默: 必须计数, 否则现场看到的就是数据凭空消失)。 */
+    private fun settleAsFailed(pending: Pending): Boolean {
+        pending.written = false
+        onWriteFailed(null)
+        val items = if (pending.data != null) 1 else pending.batch?.size ?: 0
+        Log.e(TAG, "TUN 写入无人结算 (会话已关闭), 回程数据按失败处理 ($items 项)")
+        return false
     }
 
     /**
@@ -264,6 +316,14 @@ class TunWriter(
 
         /** 数据写入等待"队列腾出空间"的上限 (超过即判数据面故障)。 */
         private const val DEFAULT_QUEUE_WAIT_TIMEOUT_MS = 10_000L
+
+        /**
+         * 数据写入等待"写线程给出结果"的复查间隔。
+         *
+         * 正常路径由写线程的 countDown 立即唤醒, 只有"入队后无人接管"的竞态才会真等满这个值;
+         * 取值要远大于 TUN 单次写的正常耗时, 避免把健康但慢的写入误判失败。
+         */
+        private const val DEFAULT_SETTLE_TIMEOUT_MS = 30_000L
 
         /** 写线程空闲轮询间隔 (也是"队列空 + 已关闭"的退出检查粒度)。 */
         private const val POLL_MS = 100L

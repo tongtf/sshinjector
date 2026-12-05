@@ -1335,6 +1335,11 @@ class JschSshClient
                         dnsServer = server,
                     )
                 }
+            } catch (e: CancellationException) {
+                // 取消必须原样上抛: awaitOrCancel 到点会 cancel 这个探测, 而 wait 点在 readFramed
+                // 的 delay 上 + 阻塞 I/O 的取消信号都表现为 CancellationException。被下面的
+                // catch(Exception) 折叠会打一条假 WARNING 并把"已取消"伪装成一次真实失败归因。
+                throw e
             } catch (e: Exception) {
                 // 与往返探活同一判据: 撑到慢失败阈值 = 服务器没回应 (黑洞); 秒级被拒 = 目标/端口不可达
                 val elapsedMs = System.currentTimeMillis() - startedAt

@@ -100,6 +100,7 @@
     <string name="settings_ad_block_status">状态</string>
     <string name="settings_ad_block_status_loaded">已更新 · %1$s</string>
     <string name="settings_ad_block_status_failed">刷新失败 · %1$s</string>
+    <string name="settings_ad_block_status_loading">正在刷新 · 请稍候</string>
     <string name="settings_ad_block_refresh_now">立即刷新</string>
     <string name="settings_ad_block_desc">屏蔽常见 App 的广告与追踪域名</string>
     <string name="settings_ad_block_custom_title">自定义广告域名</string>

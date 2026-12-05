@@ -71,26 +71,28 @@ fun SuggestionReviewScreen(
     val failedText = stringResource(R.string.domain_stats_suggestion_apply_failed)
     val undoLabel = stringResource(R.string.domain_stats_suggestion_undo)
 
-    LaunchedEffect(state.appliedCount) {
-        val count = state.appliedCount ?: return@LaunchedEffect
-        val result =
-            snackbarHost.showSnackbar(
-                message = appliedTemplate.format(count),
-                actionLabel = undoLabel,
-                duration = SnackbarDuration.Long,
-            )
-        viewModel.consumeTransient()
-        if (result == SnackbarResult.ActionPerformed) viewModel.undo()
-    }
-    LaunchedEffect(state.undone) {
-        if (!state.undone) return@LaunchedEffect
-        snackbarHost.showSnackbar(undoneText)
-        viewModel.consumeTransient()
-    }
-    LaunchedEffect(state.failed) {
-        if (!state.failed) return@LaunchedEffect
-        snackbarHost.showSnackbar(failedText)
-        viewModel.consumeTransient()
+    // 一次性事件统一串行消费: 先把当前状态里所有待弹事件快照到局部变量, 再一次性消费。
+    // 若 Snackbar 展示期间又有事件置位, StateFlow 会作为下一次发射送达 —— 不会被这一次
+    // consumeTransient() 顺手抹掉 (旧实现里「应用」的 Snackbar 关闭时会连 failed/undone 一起清空)。
+    LaunchedEffect(Unit) {
+        viewModel.state.collect { s ->
+            val applied = s.appliedCount
+            val undone = s.undone
+            val failed = s.failed
+            if (applied == null && !undone && !failed) return@collect
+            viewModel.consumeTransient()
+            if (applied != null) {
+                val result =
+                    snackbarHost.showSnackbar(
+                        message = appliedTemplate.format(applied),
+                        actionLabel = undoLabel,
+                        duration = SnackbarDuration.Long,
+                    )
+                if (result == SnackbarResult.ActionPerformed) viewModel.undo()
+            }
+            if (failed) snackbarHost.showSnackbar(failedText)
+            if (undone) snackbarHost.showSnackbar(undoneText)
+        }
     }
 
     Scaffold(

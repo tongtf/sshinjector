@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.net.URI
 import javax.inject.Inject
 
 @HiltViewModel
@@ -29,10 +30,27 @@ class DomainListSettingsViewModel
 
         fun updateList() = viewModelScope.launch { domainListManager.update() }
 
-        fun setDomainListUrl(url: String) = viewModelScope.launch { settingsDataStore.setDomainListUrl(url) }
+        /**
+         * 只持久化"非空 + http(s)"的地址。空串绝不能落库: DataStore 的默认值只在
+         * 键**不存在**时生效, 写进空串后 `fetch("")` 会让之后每次刷新都失败。
+         */
+        fun setDomainListUrl(url: String) {
+            val cleaned = url.trim()
+            if (!isValidDomainListUrl(cleaned)) return
+            viewModelScope.launch { settingsDataStore.setDomainListUrl(cleaned) }
+        }
 
         fun resetToDefault() =
             viewModelScope.launch {
                 settingsDataStore.setDomainListUrl(SettingsDataStore.DEFAULT_DOMAIN_LIST_URL)
             }
+
+        companion object {
+            /** 与探测端点同判据: 非空、scheme 为 http/https、且带 host。 */
+            internal fun isValidDomainListUrl(raw: String): Boolean =
+                runCatching {
+                    val uri = URI(raw)
+                    (uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrBlank()
+                }.getOrDefault(false)
+        }
     }

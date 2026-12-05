@@ -55,7 +55,8 @@ class ServerEditViewModel
         val storedFingerprint = _storedFingerprint.asStateFlow()
 
         init {
-            refreshKeys()
+            // 不在 init 里异步加载密钥: 页面进入时会显式 refreshKeys() (LaunchedEffect/下拉),
+            // 避免构造期把协程挂在旧 Main dispatcher 上 (测试/旋转竞态)。
             viewModelScope.launch {
                 settingsDataStore.mtu
                     .combine(settingsDataStore.keepAlive) { mtu, keepAlive -> mtu to keepAlive }

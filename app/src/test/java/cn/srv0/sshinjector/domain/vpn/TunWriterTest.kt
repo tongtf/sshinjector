@@ -286,4 +286,55 @@ class TunWriterTest {
         assertEquals(0, dropped.get())
         writer.close() // 幂等
     }
+
+    // ------------------------------------------- 入队与 close 的竞态 (不得永久挂起)
+
+    /**
+     * 竞态形态: [TunWriter.enqueue] 通过 `accepting` 检查后, close() 才跑完整条收尾链
+     * (写线程排空退出 + failRemaining 排空), 之后这次 offer 才成功 —— 这条数据再没人处理。
+     * 旧实现裸 `pending.done.await()` 会把回程线程永久搁浅; 现在必须自我结算。
+     */
+    @Test
+    fun `a data write enqueued right after close settles instead of hanging`() {
+        val failures = AtomicInteger()
+        val writer =
+            TunWriter(
+                settleTimeoutMs = 100,
+                onWriteFailed = { failures.incrementAndGet() },
+            )
+        writer.attach(GateSink())
+        writer.onBeforeOfferForTest = {
+            // 只触发一次, 且必须在 close() 之前清掉 (close 不会再入队)
+            writer.onBeforeOfferForTest = null
+            writer.close()
+        }
+
+        var result = true
+        val done = runAsync { result = writer.writeBlocking("late".toByteArray()) }
+        assertTrue("入队后无人结算必须自我结算, 不能永久挂起", done.await(5, TimeUnit.SECONDS))
+        assertFalse("没写出去的条目必须按失败返回", result)
+        assertTrue("失败必须计数 (可观测), 不能静默消失", failures.get() >= 1)
+    }
+
+    /** 批量路径走的是同一条等待纪律, 单独钉一次 (它与单包不是同一段代码)。 */
+    @Test
+    fun `a batch write enqueued right after close settles instead of hanging`() {
+        val failures = AtomicInteger()
+        val writer =
+            TunWriter(
+                settleTimeoutMs = 100,
+                onWriteFailed = { failures.incrementAndGet() },
+            )
+        writer.attach(GateSink())
+        writer.onBeforeOfferForTest = {
+            writer.onBeforeOfferForTest = null
+            writer.close()
+        }
+
+        var result = true
+        val done = runAsync { result = writer.writeBlockingBatch(listOf("x".toByteArray(), "y".toByteArray())) }
+        assertTrue("批量写入同样不得永久挂起", done.await(5, TimeUnit.SECONDS))
+        assertFalse("批量未写出必须按失败返回", result)
+        assertTrue("批量失败必须计数", failures.get() >= 1)
+    }
 }

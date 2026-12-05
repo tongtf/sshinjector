@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -29,15 +30,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.AdBlockRemoteState
+import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.StatusRow
 import cn.srv0.sshinjector.ui.component.formatTime
@@ -66,10 +71,35 @@ fun AdBlockSettingsScreen(
     LaunchedEffect(remoteUrl) {
         urlInput = remoteUrl
     }
+    // 刷新间隔输入框: 编辑期间本地文本是唯一来源, 只在 IME 完成/失焦时提交并夹到 [MIN, MAX];
+    // lastPersistedInterval 区分"自己刚写入的值"与外部变更, 避免持久值回流把正在输入的内容改写。
+    val minIntervalMinutes = SettingsDataStore.MIN_ADBLOCK_REFRESH_MINUTES.toInt()
+    val maxIntervalMinutes = SettingsDataStore.MAX_ADBLOCK_REFRESH_MINUTES.toInt()
     var intervalInput by remember { mutableStateOf(refreshInterval.toString()) }
-    LaunchedEffect(refreshInterval) {
-        intervalInput = refreshInterval.toString()
+    var lastPersistedInterval by remember { mutableStateOf(refreshInterval) }
+    var intervalFocused by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+
+    fun commitInterval() {
+        val parsed = intervalInput.toIntOrNull()
+        val safe = (parsed ?: lastPersistedInterval).coerceIn(minIntervalMinutes, maxIntervalMinutes)
+        intervalInput = safe.toString()
+        if (safe != lastPersistedInterval) {
+            lastPersistedInterval = safe
+            viewModel.setRefreshInterval(safe)
+        }
     }
+    LaunchedEffect(refreshInterval) {
+        // 只有持久值真的被外部改动 (非本输入框提交) 时才回写, 否则会与用户的击键互相覆盖。
+        if (refreshInterval != lastPersistedInterval) {
+            lastPersistedInterval = refreshInterval
+            intervalInput = refreshInterval.toString()
+        }
+    }
+    val intervalValue = intervalInput.toIntOrNull()
+    val intervalInvalid =
+        !intervalFocused &&
+            (intervalValue == null || intervalValue !in minIntervalMinutes..maxIntervalMinutes)
 
     val totalRules =
         remember(rules, remoteText) { countVisibleRules(rules) + countVisibleRules(remoteText) }
@@ -157,24 +187,35 @@ fun AdBlockSettingsScreen(
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = intervalInput,
-                        onValueChange = { newValue ->
-                            val digits = newValue.filter { it.isDigit() }
-                            if (digits != newValue) {
-                                intervalInput = digits
-                            } else {
-                                viewModel.setRefreshInterval(digits.toIntOrNull() ?: refreshInterval)
-                            }
-                        },
+                        onValueChange = { newValue -> intervalInput = newValue.filter { it.isDigit() } },
                         singleLine = true,
                         label = { Text(stringResource(R.string.settings_ad_block_refresh_interval_label)) },
                         supportingText =
-                            if (showHints) {
+                            if (showHints || intervalInvalid) {
                                 { Text(stringResource(R.string.adblock_refresh_interval_help)) }
                             } else {
                                 null
                             },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
+                        isError = intervalInvalid,
+                        keyboardOptions =
+                            KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
+                                imeAction = ImeAction.Done,
+                            ),
+                        keyboardActions =
+                            KeyboardActions(
+                                onDone = {
+                                    commitInterval()
+                                    focusManager.clearFocus()
+                                },
+                            ),
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { state ->
+                                    if (intervalFocused && !state.isFocused) commitInterval()
+                                    intervalFocused = state.isFocused
+                                },
                     )
                     Spacer(Modifier.height(8.dp))
                     Button(
@@ -197,7 +238,7 @@ fun AdBlockSettingsScreen(
                         AdBlockRemoteState.Loading ->
                             StatusRow(
                                 stringResource(R.string.settings_ad_block_status),
-                                stringResource(R.string.settings_ad_block_refresh_now),
+                                stringResource(R.string.settings_ad_block_status_loading),
                             )
                         is AdBlockRemoteState.Ready ->
                             StatusRow(

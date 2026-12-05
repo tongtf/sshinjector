@@ -84,8 +84,10 @@ class AdBlockSettingsViewModel
             _rulesText.value = saved.orEmpty()
         }
 
+        // 搜索框绑定原始输入 (大小写原样保留, 否则每次按键都会被改写成小写);
+        // 匹配时在 countRules/filterRules 内部转小写做大小写不敏感比较。
         fun setQuery(query: String) {
-            _query.value = query.lowercase()
+            _query.value = query
         }
 
         /** 保存用户编辑; 空串 = 清空运行时覆盖, 界面回退内置清单以保持可见可继续编辑。 */
@@ -138,11 +140,12 @@ class AdBlockSettingsViewModel
             text: String,
             query: String,
         ): Int {
+            val needle = query.lowercase()
             var n = 0
             for (line in text.lineSequence()) {
                 val t = line.trim()
                 if (t.isEmpty() || isComment(t)) continue
-                if (query.isBlank() || t.lowercase().contains(query)) n++
+                if (needle.isBlank() || t.lowercase().contains(needle)) n++
             }
             return n
         }
@@ -151,11 +154,12 @@ class AdBlockSettingsViewModel
             text: String,
             query: String,
         ): List<String> {
+            val needle = query.lowercase()
             val result = ArrayList<String>()
             for (line in text.lineSequence()) {
                 val t = line.trim()
                 if (t.isEmpty() || isComment(t)) continue
-                if (query.isBlank() || t.lowercase().contains(query)) result.add(t)
+                if (needle.isBlank() || t.lowercase().contains(needle)) result.add(t)
             }
             return result
         }
