@@ -95,7 +95,7 @@ MUTATIONS = [
         "app/src/main/java/cn/srv0/sshinjector/domain/usecase/VpnController.kt",
         "            ).run()",
         "            )",
-        "*VpnControllerDisconnectTest*",
+        "*VpnControllerLifecycleTest*",
     ),
 ]
 
