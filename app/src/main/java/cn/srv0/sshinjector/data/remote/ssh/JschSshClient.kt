@@ -1135,9 +1135,10 @@ class JschSshClient
                         ROUND_TRIP_OK
                     } catch (e: Exception) {
                         Log.w(TAG, "round-trip heartbeat failed: ${e.message}")
-                        // 撑到慢失败阈值 = 服务器没回应 (黑洞); 秒级被拒 = 服务器不支持 exec
-                        val stalled = System.currentTimeMillis() - startedAt >= ROUND_TRIP_SLOW_FAIL_MS
-                        if (stalled || e.message?.contains("timeout", ignoreCase = true) == true) {
+                        // 撑到慢失败阈值 = 服务器没回应 (黑洞); 秒级被拒 = 服务器不支持 exec。
+                        // 判据见 RoundTripProbe (纯逻辑 + 单测): 秒级拒绝绝不能标 suspect。
+                        val elapsedMs = System.currentTimeMillis() - startedAt
+                        if (RoundTripProbe.isBlackHole(elapsedMs, e.message, ROUND_TRIP_SLOW_FAIL_MS)) {
                             ROUND_TRIP_FAILED
                         } else {
                             ROUND_TRIP_UNAVAILABLE

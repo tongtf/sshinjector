@@ -143,13 +143,14 @@ python3 scripts/check_coverage.py
 | DNS 模式纯函数 | `MainViewModelKt` (`nextDnsMode` / `dnsModeLabel`) | `MainViewModelFormatTest` +3: 四模式轮转 / 每种模式对真实 `strings.xml` 文案 / 未知模式回退; 行覆盖 1/9 → 9/9 |
 | 远端解析候选遍历 | `RemoteResolvePlanner.kt` (`probeCandidates` 的决策部分) | `RemoteResolvePlannerTest` 8 条: 首个成功 / 会话×DNS 轮换 / 全 Unavailable 取最后 detail / Failed 不陪跑 / 无响应 / 总预算耗尽 / 单候选被剩余预算封顶 / 零候选 |
 | 开通道候选循环 | `ChannelOpenPlanner.kt` (`createDirectChannel` 的账本/归因, 含 `classifyFailure`) | `ChannelOpenPlannerTest` 10 条: 份额 / 剩余预算 / 硬顶 / 预算耗尽不计次 / 迟滞边界 / 全秒拒 / 有迟滞不算秒拒 / 提前 break / 目标层失败 / 四类会话死亡证据 |
+| 往返探活归因 | `RoundTripProbe.kt` (`verifySessionRoundTrip` 的黑洞判据) | `RoundTripProbeTest` 6 条: 2.5s 边界 / 秒级 exec 被拒**不是**黑洞 / timeout 文案大小写 / 慢失败 / 自定义阈值 |
 
 同时修掉一处真实漂移: `forceReset()` 旧实现没有 `resource.usage.flush()`, 强制断开 (看门狗
 超 3s 兜底路径) 会丢失本会话用量统计; 现在两条路径共用同一份清理段。
 
-总数 828 → **880**; `ktlintCheck` / `detekt` / `lintDebug` 全绿; 基线上调到 880。
-覆盖率 **29.37%** (35 包; `DnsInterceptor` 57.1% → 64.7%, `MainViewModelKt` 1/9 → 9/9,
-`data.remote.ssh` 26.6% → 28.7%)。
+总数 828 → **886**; `ktlintCheck` / `detekt` / `lintDebug` 全绿; 基线上调到 886。
+覆盖率 **≈29.3%** (35 包; 基线 29.37%, 0.5pp 抖动容差内。`DnsInterceptor` 57.1% → 64.7%,
+`MainViewModelKt` 1/9 → 9/9, `data.remote.ssh` 26.6% → 28.7%)。
 
 仍未执行 (明确): `VpnController.connect()` / `SshVpnService` 生命周期整链的端到端测试
 (仍需 `VpnServiceGateway` + Robolectric/Hilt runner), 以及 `domain.usecase` / `ui.viewmodel`
