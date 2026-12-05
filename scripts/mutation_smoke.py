@@ -69,6 +69,13 @@ MUTATIONS = [
         "if (question.type == org.xbill.DNS.Type.AAAA && enableIPv6) {",
         "*DnsInterceptorTest*",
     ),
+    (
+        "Remote resolve two-layer budget",
+        "app/src/main/java/cn/srv0/sshinjector/data/remote/ssh/RemoteResolvePlanner.kt",
+        "val attemptMs = minOf(left, attemptTimeoutMs)",
+        "val attemptMs = attemptTimeoutMs",
+        "*RemoteResolvePlannerTest*",
+    ),
 ]
 
 
