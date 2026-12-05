@@ -52,7 +52,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.domain.vpn.DomainStatSnapshot
 import cn.srv0.sshinjector.domain.vpn.DomainSuffixSet
@@ -94,7 +94,6 @@ fun DomainStatsScreen(
 ) {
     val state by viewModel.state.collectAsState()
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf<String?>(null) }
     var showMore by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
@@ -216,7 +215,15 @@ fun DomainStatsScreen(
                             contentDescription = stringResource(R.string.settings_ad_block_refresh_now),
                         )
                     }
-                    IconButton(onClick = { scope.launch { viewModel.exportCsv(context) } }) {
+                    // 导出跑在 ViewModel 作用域: 界面离开组合 (切页/配置变更) 不会取消写文件;
+                    // 传 applicationContext, 避免把 Activity Context 持有到导出结束。
+                    IconButton(
+                        onClick = {
+                            viewModel.viewModelScope.launch {
+                                viewModel.exportCsv(context.applicationContext)
+                            }
+                        },
+                    ) {
                         Icon(
                             Icons.Default.Share,
                             contentDescription = stringResource(R.string.domain_stats_export),

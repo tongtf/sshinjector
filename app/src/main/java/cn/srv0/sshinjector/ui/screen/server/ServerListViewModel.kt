@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -71,13 +72,22 @@ class ServerListViewModel
         init {
             viewModelScope.launch {
                 try {
-                    serverRepository.allServersFlow.collect {
-                        _servers.value = it
-                        _loading.value = false
-                    }
+                    serverRepository.allServersFlow
+                        .catch { e ->
+                            // 上游映射会走 Keystore 解密 (toDomain): 一条坏行抛异常就会让整个流终止,
+                            // 列表从此永久冻结在上一次快照。这里记录 + 提示并保留 last known list。
+                            if (e is CancellationException) throw e
+                            Log.e("ServerListViewModel", "Failed to load servers: ${e.message}", e)
+                            _error.tryEmit("加载服务器列表失败: ${e.message}")
+                            _loading.value = false
+                        }.collect {
+                            _servers.value = it
+                            _loading.value = false
+                        }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    // 兜底: collect 回调本身抛出的异常不会被上面的 catch 运算符接住
                     Log.e("ServerListViewModel", "Failed to load servers: ${e.message}", e)
                     _error.tryEmit("加载服务器列表失败: ${e.message}")
                 } finally {
@@ -145,6 +155,9 @@ class ServerListViewModel
                 }
 
                 _connectingServerId.value = id
+                // 基线必须在启动服务**之前**取样: vpnState 是 StateFlow, 当前值很可能还是上一次
+                // 尝试留下的终态 (Connected/Failed), 直接等终态会让新转圈立刻被收起。
+                val baseline = vpnController.vpnState.value
                 val context = getApplication<Application>()
                 val intent =
                     Intent(context, SshVpnService::class.java).apply {
@@ -152,7 +165,7 @@ class ServerListViewModel
                         putExtra(SshVpnService.EXTRA_SERVER_ID, id)
                     }
                 context.startForegroundService(intent)
-                watchConnecting(id)
+                watchConnecting(id, baseline)
             } catch (e: Exception) {
                 Log.e("ServerListViewModel", "Failed to start VPN service: ${e.message}", e)
                 clearConnecting()
@@ -164,19 +177,39 @@ class ServerListViewModel
          * 收起「连接中」转圈 (T-14)。
          *
          * 连接是异步的, 且失败不会回写 `isActive` (那是"默认服务器"标志, 与连通性无关) ——
-         * 只等 `isActive` 会让失败后卡片永久转圈。这里直接看 VPN 状态机的终态
+         * 只等 `isActive` 会让失败后卡片永久转圈。这里看 VPN 状态机的**新**终态
          * (`Connected` / `Failed` / 用户取消时的 `Disconnecting`), 外加超时兜底。
-         * 起始态是 `Disconnected`, 不会被误判成"已结束"。
+         *
+         * [baseline] 是启动服务前的状态快照: StateFlow 的当前值可能已经是上一次尝试的终态,
+         * 不排除它就会把这次刚亮起的转圈立刻收起。`Connected` 还要求 server id 匹配本次请求,
+         * 避免把别的服务器的连接当成自己的结果。
          */
-        private fun watchConnecting(id: Long) {
+        private fun watchConnecting(
+            id: Long,
+            baseline: VpnState,
+        ) {
             viewModelScope.launch {
                 try {
                     withTimeoutOrNull(CONNECTING_CLEAR_TIMEOUT_MS) {
-                        vpnController.vpnState.first {
-                            it.status == VpnState.VpnStatus.Connected ||
-                                it.status == VpnState.VpnStatus.Failed ||
-                                it.status == VpnState.VpnStatus.Disconnecting
+                        // 本次尝试是否已离开基线 (看到 Connecting 即视为新事件) —— 重试时失败帧
+                        // 可能与上一次的 Failed 内容完全相同, 只靠 `state != baseline` 会等到超时。
+                        var sawAttemptProgress = false
+
+                        fun isNewTerminal(state: VpnState): Boolean {
+                            if (state.status == VpnState.VpnStatus.Connecting) {
+                                sawAttemptProgress = true
+                                return false
+                            }
+                            // 启动服务前的旧终态 (StateFlow 当前值) 不是本次尝试的结果
+                            if (!sawAttemptProgress && state == baseline) return false
+                            return when (state.status) {
+                                VpnState.VpnStatus.Connected -> state.server?.id == id
+                                VpnState.VpnStatus.Failed -> true
+                                VpnState.VpnStatus.Disconnecting -> true
+                                else -> false
+                            }
                         }
+                        vpnController.vpnState.first { isNewTerminal(it) }
                     }
                 } finally {
                     // 仅收起本连接自己的转圈, 避免旧 watchdog 误清后续连接的状态

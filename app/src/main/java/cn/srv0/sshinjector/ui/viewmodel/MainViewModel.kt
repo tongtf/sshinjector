@@ -30,6 +30,7 @@ import cn.srv0.sshinjector.ui.StatusDisplay
 import cn.srv0.sshinjector.vpn.SshVpnService
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,6 +38,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -71,6 +74,13 @@ class MainViewModel
         private var peakDownBps = 0L
 
         private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+        /**
+         * 服务器列表的读-改-写串行锁: `toggleDefaultServer` 会先读 `isActive` 再写,
+         * 连点两次会都读到同一个旧值 (两次都走"激活"分支), 而`deleteServer`
+         * 与它并发时可能删掉刚被设为默认的那一行。
+         */
+        private val serverMutationMutex = Mutex()
 
         private val networkCallback =
             object : ConnectivityManager.NetworkCallback() {
@@ -311,46 +321,58 @@ class MainViewModel
                 launch {
                     vpnController.vpnState.collect { state ->
                         val isConnected = state.status == VpnState.VpnStatus.Connected
-                        val isHealthy = isConnected && state.verified && state.failedStep == null
-                        val serverId = state.server?.id ?: 0
-                        val status = state.status.name
                         // 会话边界: 非 Connected 一律清零峰值, 下次连接重新记录。
                         if (!isConnected) resetPeakRate()
 
-                        val newServerStatus =
-                            if (serverId > 0) {
-                                _uiState.value.serverConnectionStatus.toMutableMap().apply {
-                                    keys.filter { it != serverId }.forEach { remove(it) }
-                                    put(
-                                        serverId,
-                                        when {
-                                            isHealthy -> "Connected"
-                                            isConnected -> "Degraded"
-                                            else -> status
-                                        },
-                                    )
-                                }
-                            } else {
-                                emptyMap()
-                            }
-
-                        _uiState.update {
-                            it.copy(
-                                isConnected = isConnected,
-                                statusDisplay = buildStatusDisplay(state, context::getString),
-                                currentServer = state.server?.name ?: context.getString(R.string.server_none),
-                                currentServerId = serverId,
-                                connectionStatus = status,
-                                exitIp = if (isConnected) state.exitIp ?: "-" else "-",
-                                serverConnectionStatus = newServerStatus,
-                            )
-                        }
+                        applyVpnStateToUi(state)
 
                         if (isConnected) {
                             loadNetworkInfo()
                         }
                     }
                 }
+            }
+        }
+
+        /**
+         * 把 [VpnState] 映射进 [UiState] (连接态 / 状态文案 / 当前服务器 / 服务器行状态)。
+         *
+         * `observeVpnState` (实时订阅) 与 `refreshNetworkInfo` (主动刷新) 共用这一份实现 ——
+         * 两处各写一遍时 refreshNetworkInfo 会用陈旧状态覆盖状态卡, 且新增字段只能记住改一边。
+         */
+        private fun applyVpnStateToUi(state: VpnState) {
+            val isConnected = state.status == VpnState.VpnStatus.Connected
+            val isHealthy = isConnected && state.verified && state.failedStep == null
+            val serverId = state.server?.id ?: 0
+            val status = state.status.name
+
+            val newServerStatus =
+                if (serverId > 0) {
+                    _uiState.value.serverConnectionStatus.toMutableMap().apply {
+                        keys.filter { it != serverId }.forEach { remove(it) }
+                        put(
+                            serverId,
+                            when {
+                                isHealthy -> "Connected"
+                                isConnected -> "Degraded"
+                                else -> status
+                            },
+                        )
+                    }
+                } else {
+                    emptyMap()
+                }
+
+            _uiState.update {
+                it.copy(
+                    isConnected = isConnected,
+                    statusDisplay = buildStatusDisplay(state, context::getString),
+                    currentServer = state.server?.name ?: context.getString(R.string.server_none),
+                    currentServerId = serverId,
+                    connectionStatus = status,
+                    exitIp = if (isConnected) state.exitIp ?: "-" else "-",
+                    serverConnectionStatus = newServerStatus,
+                )
             }
         }
 
@@ -706,18 +728,41 @@ class MainViewModel
 
         fun toggleDefaultServer(id: Long) {
             viewModelScope.launch {
-                val server = serverRepository.getServerById(id)
-                if (server?.isActive == true) {
-                    serverRepository.deactivateAllServers()
-                } else {
-                    serverRepository.setActiveServer(id)
+                try {
+                    // 串行化读-改-写: 连点两次都会走同一个分支, 而不是各自读到旧 isActive。
+                    serverMutationMutex.withLock {
+                        val server = serverRepository.getServerById(id)
+                        if (server?.isActive == true) {
+                            serverRepository.deactivateAllServers()
+                        } else {
+                            serverRepository.setActiveServer(id)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    VpnController.appLogThrottled(
+                        "切换默认服务器失败 · ${e.message} — 服务器设置未变更",
+                        level = LogLevel.WARNING,
+                        throttleKey = "切换默认服务器失败",
+                    )
                 }
             }
         }
 
         fun deleteServer(id: Long) {
             viewModelScope.launch {
-                serverDeleter.delete(id)
+                try {
+                    serverMutationMutex.withLock { serverDeleter.delete(id) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    VpnController.appLogThrottled(
+                        "删除服务器失败 · ${e.message} — 服务器配置未删除",
+                        level = LogLevel.WARNING,
+                        throttleKey = "删除服务器失败",
+                    )
+                }
             }
         }
 
@@ -744,38 +789,8 @@ class MainViewModel
                 val cpuUsage = readProcessCpuUsage()
                 _uiState.update { it.copy(cpuUsage = cpuUsage) }
                 readProcessMemory()
-                val state = vpnController.vpnState.first()
-                val isConnected = state.status == VpnState.VpnStatus.Connected
-                val isHealthy = isConnected && state.verified && state.failedStep == null
-                val serverId = state.server?.id ?: 0
-                val status = state.status.name
-                val newServerStatus =
-                    if (serverId > 0) {
-                        _uiState.value.serverConnectionStatus.toMutableMap().apply {
-                            keys.filter { it != serverId }.forEach { remove(it) }
-                            put(
-                                serverId,
-                                when {
-                                    isHealthy -> "Connected"
-                                    isConnected -> "Degraded"
-                                    else -> status
-                                },
-                            )
-                        }
-                    } else {
-                        emptyMap()
-                    }
-                _uiState.update {
-                    it.copy(
-                        isConnected = isConnected,
-                        statusDisplay = buildStatusDisplay(state, context::getString),
-                        currentServer = state.server?.name ?: context.getString(R.string.server_none),
-                        currentServerId = serverId,
-                        connectionStatus = status,
-                        exitIp = if (isConnected) state.exitIp ?: "-" else "-",
-                        serverConnectionStatus = newServerStatus,
-                    )
-                }
+                // 与 observeVpnState 共用同一份映射, 两条路径不许各写一遍。
+                applyVpnStateToUi(vpnController.vpnState.first())
             }
         }
 

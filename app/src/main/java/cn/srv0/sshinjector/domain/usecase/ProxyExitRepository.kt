@@ -4,6 +4,7 @@ import cn.srv0.sshinjector.data.local.dao.ProxyExitDao
 import cn.srv0.sshinjector.data.local.entity.ProxyExitEntity
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
 import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
+import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -31,7 +32,11 @@ private fun <T> Result<T>.rethrowCancellation(): Result<T> {
  *    (并发写时 ABORT 抛异常, 这里翻译成 [Result.failure] 交给 UI 提示, 不静默吞掉);
  * 2. 主出口 `default` **不能**建成附加出口 (名字是保留字, [ExitId.normalize] 直接返回 null);
  * 3. 删除是外键级联的相反方向: 删 `servers` 行会自动删出口; 删出口**不影响**规则文本
- *    (规则里的引用变成 unresolved, 由 UI 提示用户决定清理, 绝不自动改写用户的文本)。
+ *    (规则里的引用变成 unresolved, 由 UI 提示用户决定清理, 绝不自动改写用户的文本);
+ * 4. **写入必须核对 DAO 的受影响行数** —— `UPDATE/DELETE ... WHERE id = :id` 命中 0 行
+ *    只说明"该 id 已不存在" (通常是并发删除), 旧实现丢弃返回值当作成功, 让 UI 以为改动生效。
+ *    现在统一返回 [Result.failure] 并写一条应用内日志 (WARNING); 现有调用点仍可只当副作用调用
+ *    (Kotlin 允许丢弃返回值), 不会改变既有行为。
  */
 @Singleton
 class ProxyExitRepository
@@ -102,15 +107,52 @@ class ProxyExitRepository
             }
         }
 
+        /**
+         * 启用/禁用出口。
+         *
+         * @return 失败 = 该 id 已不存在 (并发删除) 或写入异常。旧实现丢弃 DAO 影响行数,
+         *   陈旧 id 会"静默成功"; 现在失败同时写应用内日志 (`出口启用/禁用失败 · id=N`)。
+         *   现有 UI 调用点按返回值忽略处理, 行为不变。
+         */
         suspend fun setEnabled(
             id: Long,
             enabled: Boolean,
-        ) {
-            withContext(Dispatchers.IO) { dao.setEnabled(id, enabled, Date()) }
-        }
+        ): Result<Unit> =
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    if (dao.setEnabled(id, enabled, Date()) == 0) error("出口不存在")
+                }.rethrowCancellation()
+            }.onFailure { reportExitMutationFailure("启用/禁用", id, it) }
 
-        suspend fun delete(id: Long) {
-            withContext(Dispatchers.IO) { dao.delete(id) }
+        /**
+         * 删除出口。
+         *
+         * @return 失败 = 该 id 已不存在 (通常是并发删除/连带删服务器) 或写入异常。
+         *   删除是幂等语义上"目标状态已达成"的场景, 但仍必须让**调用方可以看见**陈旧 id:
+         *   `删除出口失败 · id=N` 进应用内日志, 并返回 [Result.failure]。
+         */
+        suspend fun delete(id: Long): Result<Unit> =
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    if (dao.delete(id) == 0) error("出口不存在")
+                }.rethrowCancellation()
+            }.onFailure { reportExitMutationFailure("删除", id, it) }
+
+        /**
+         * 出口写操作失败的可观测出口: 无 adb 现场只有应用内日志可见; 动态内容 (id/异常消息) 拼进
+         * message, 节流键用静态前缀 (`出口<动作>失败`), 否则每条 id 都不同 → 节流完全失效。
+         */
+        private fun reportExitMutationFailure(
+            action: String,
+            id: Long,
+            error: Throwable,
+        ) {
+            val reason = error.message ?: error::class.simpleName ?: "未知原因"
+            VpnController.appLogThrottled(
+                message = "出口${action}失败 · id=$id — $reason (目标可能已被删除)",
+                level = LogLevel.WARNING,
+                throttleKey = "出口${action}失败",
+            )
         }
 
         companion object {
