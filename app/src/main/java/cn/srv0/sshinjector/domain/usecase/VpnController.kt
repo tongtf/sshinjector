@@ -35,6 +35,7 @@ import cn.srv0.sshinjector.domain.vpn.GfwListMatcher
 import cn.srv0.sshinjector.domain.vpn.IpPacketParser
 import cn.srv0.sshinjector.domain.vpn.PacketProcessor
 import cn.srv0.sshinjector.domain.vpn.ResourceContext
+import cn.srv0.sshinjector.domain.vpn.SessionTeardown
 import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
 import cn.srv0.sshinjector.domain.vpn.StageCounters
 import cn.srv0.sshinjector.domain.vpn.StageHealthEvaluator
@@ -924,66 +925,9 @@ class VpnController
             packetLoopJob = null
             addLog("已取消所有子任务", LogLevel.DEBUG)
 
-            // 排空 DNS 残留响应并作废在途查询/缓存, 避免旧会话数据泄漏到下一次连接
-            dnsInterceptor.resetSessionState()
-
-            // 断开前补一条数据面快照: 60s 周期在 30~50s 的短会话里一次都打不出来, 而"无 adb"
-            // 现场只有导出的日志 —— 资源节/回程闸门/地址惰性失效/在途通道 必须每条会话都留痕。
-            // 位置很关键: 必须在 resetTcpState() (清 TCP 计数) 与 tunnelManager.stopAll() /
-            // closeTunWriter() (拆掉 SSH 池与写队列) **之前**取样, 否则拿到的是空壳。
-            emitDataPlaneSnapshot(force = true)
-
-            // 清空 TCP 连接表, 跨会话残留不复用 (F6-4)
-            try {
-                packetProcessor.resetTcpState()
-            } catch (e: Exception) {
-                Log.w("VpnController", "resetTcpState failed: ${e.message}")
-            }
-            // 与 disconnect 对齐: resetTcpState 把连接用量记进内存, 这里必须落盘 (forceReset 会绕过整条链)。
-            // 同样包 try: 统计写入失败不得让强制清理卡在中途。
-            try {
-                withContext(NonCancellable) { resource.usage.flush() }
-            } catch (e: Exception) {
-                Log.w("VpnController", "usage flush on forceReset failed: ${e.message}")
-            }
-
-            // 断开 SSH 连接
-            // 停止所有隧道插件
-            try {
-                addLog("正在断开隧道连接...", LogLevel.INFO)
-                tunnelManager.stopAll()
-                addLog("隧道连接已断开", LogLevel.INFO)
-            } catch (e: Exception) {
-                addLog("隧道断开错误: ${e.message}", LogLevel.ERROR)
-            }
-            // 会话结束: 预算与路由快照置空 (下次 connect 重建)。
-            // 放在 stopAll 之后 —— 关闭中的连接仍要走 onClosed 归还 permit, 但对象本身已无用。
-            connectionBudgetHolder.clearSession()
-            routingTableStore.reset()
-
-            // 关闭输入输出流: 三个 close 各自兜底, 第一个抛异常不能跳过后面两个
-            try {
-                inputStream?.close()
-            } catch (_: Exception) {
-            }
-            try {
-                closeTunWriter()
-            } catch (_: Exception) {
-            }
-            try {
-                outputStream?.close()
-            } catch (_: Exception) {
-            }
-            addLog("TUN 数据流已关闭", LogLevel.DEBUG)
-
-            // 用量统计: resetTcpState 已把本会话连接逐条 recordClose 进内存, 这里必须刷一次
-            // (否则 <30s 的会话一条都不落库); NonCancellable 防止 cancelChildren 之后的清理被取消。
-            // **包 try**: 一次 SQLite busy/磁盘满不能中断断开链 (否则 stopAll/关流/置 Disconnected 全跳过)。
-            try {
-                withContext(NonCancellable) { resource.usage.flush() }
-            } catch (e: Exception) {
-                Log.w("VpnController", "usage flush on disconnect failed: ${e.message}")
-            }
+            // 核心清理段与 forceReset() 共用同一份有序步骤 (见 SessionTeardown):
+            // 快照取样 → DNS 会话作废 → 清 TCP 表 → 用量落盘 → 停隧道 → 清预算/路由 → 关流 → 再落盘。
+            runSessionTeardown()
             logStrictModeViolations("disconnect")
             sessionMultiExitEnabled = false
             // 清理状态
@@ -1006,6 +950,58 @@ class VpnController
                 // 不用在几百行里数 (无 adb 现场的唯一判据)
                 AppMetrics.summaryOnce().takeIf { it.isNotEmpty() }?.let { addLog(it, LogLevel.INFO) }
                 addLog("VPN 连接已完全断开", LogLevel.INFO)
+            }
+        }
+
+        /**
+         * 会话清理核心段 —— `disconnect()` 与 `forceReset()` 共用。
+         *
+         * 顺序与"单步失败不跳过后续步骤"的语义收敛在 [SessionTeardown]; 这里只负责把各步骤
+         * 接到真实协作者上。任何一步失败都只记日志, 不能让断开链卡在中途 (否则后续的
+         * `stopAll` / 关流 / 状态复位全部跳过, 从"断开慢"变成"断不开")。
+         */
+        private suspend fun runSessionTeardown() {
+            SessionTeardown(
+                emitSnapshot = { emitDataPlaneSnapshot(force = true) },
+                resetDnsSession = { dnsInterceptor.resetSessionState() },
+                resetTcpState = { packetProcessor.resetTcpState() },
+                flushUsage = { withContext(NonCancellable) { resource.usage.flush() } },
+                stopTunnels = {
+                    addLog("正在断开隧道连接...", LogLevel.INFO)
+                    tunnelManager.stopAll()
+                    addLog("隧道连接已断开", LogLevel.INFO)
+                },
+                clearBudgetAndRouting = {
+                    connectionBudgetHolder.clearSession()
+                    routingTableStore.reset()
+                },
+                closeStreams = {
+                    closeAllStreamsSafely()
+                    addLog("TUN 数据流已关闭", LogLevel.DEBUG)
+                },
+                onStepError = { step, e ->
+                    if (step == SessionTeardown.STEP_STOP_TUNNELS) {
+                        addLog("隧道断开错误: ${e.message}", LogLevel.ERROR)
+                    } else {
+                        Log.w("VpnController", "会话清理步骤失败 · $step — ${e.message}")
+                    }
+                },
+            ).run()
+        }
+
+        /** 三个 close 各自兜底: 第一个抛异常不能跳过后面两个。 */
+        private fun closeAllStreamsSafely() {
+            try {
+                inputStream?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                closeTunWriter()
+            } catch (_: Exception) {
+            }
+            try {
+                outputStream?.close()
+            } catch (_: Exception) {
             }
         }
 
@@ -1097,35 +1093,13 @@ class VpnController
             packetLoopJob?.cancel()
             packetLoopJob = null
 
-            // 与 disconnect() 对齐: 断开前补一条快照 + 最终归因 (forceReset 绕过整条链,
-            // 少这两行则看门狗断开路径在导出日志里没有任何结论)
-            emitDataPlaneSnapshot(force = true)
+            // 最终归因先打 (与 disconnect 的 !forReconnect 分支对齐); 核心清理段与 disconnect 共用,
+            // 顺序/单步失败语义见 SessionTeardown —— 这里曾漏掉用量落盘, 导致强制断开后本会话
+            // 的用量统计丢失 (两条路径各维护一份清理段的典型漂移)。
             AppMetrics.summaryOnce().takeIf { it.isNotEmpty() }?.let { addLog(it, LogLevel.INFO) }
-            // 投递协程已随 cancelChildren 停掉, 此刻排空不会与新会话竞争
-            dnsInterceptor.resetSessionState()
-            packetProcessor.resetTcpState()
-
-            // 与 disconnect() 的清理段对齐: 先停隧道 (SSH 会话/本地代理), 再关 TUN 流
-            try {
-                tunnelManager.stopAll()
-            } catch (e: Exception) {
-                addLog("隧道断开错误: ${e.message}", LogLevel.ERROR)
-            }
-            // forceReset 绕过 disconnect 的整条链, 必须自己清预算与路由快照 (否则跨会话残留)
-            connectionBudgetHolder.clearSession()
-            routingTableStore.reset()
-            try {
-                inputStream?.close()
-            } catch (_: Exception) {
-            }
-            try {
-                closeTunWriter()
-            } catch (_: Exception) {
-            }
-            try {
-                outputStream?.close()
-            } catch (_: Exception) {
-            }
+            runSessionTeardown()
+            logStrictModeViolations("forceReset")
+            sessionMultiExitEnabled = false
 
             vpnInterface = null
             inputStream = null
