@@ -90,6 +90,13 @@ MUTATIONS = [
         "elapsedMs >= slowFailMs",
         "*RoundTripProbeTest*",
     ),
+    (
+        "VpnController teardown invocation",
+        "app/src/main/java/cn/srv0/sshinjector/domain/usecase/VpnController.kt",
+        "            ).run()",
+        "            )",
+        "*VpnControllerDisconnectTest*",
+    ),
 ]
 
 
