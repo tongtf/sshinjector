@@ -34,8 +34,10 @@ import cn.srv0.sshinjector.domain.vpn.DNS_MODE_SYSTEM
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.domain.vpn.HealthTracker
 import cn.srv0.sshinjector.domain.vpn.NetworkReconnectPolicy
+import cn.srv0.sshinjector.domain.vpn.PoolFailReconnectDecision
 import cn.srv0.sshinjector.domain.vpn.VpnNetwork
 import cn.srv0.sshinjector.domain.vpn.connectIntent
+import cn.srv0.sshinjector.domain.vpn.decidePoolFailReconnect
 import cn.srv0.sshinjector.domain.vpn.effectiveWhitelist
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import cn.srv0.sshinjector.ui.StatusDisplay
@@ -1141,24 +1143,34 @@ class SshVpnService : VpnService() {
                 val poolFailed = state == cn.srv0.sshinjector.data.remote.ssh.JschSshClient.ConnectionState.Failed
                 val canReconnect = vpnController.isVpnRunning() && !isReconnecting && currentServer != null
                 val now = System.currentTimeMillis()
-                // SSH 池失败重连带退避窗口: 服务器持续不可达时避免无限快速重连风暴
-                val sinceLastMs = now - lastPoolFailReconnectAt
-                val backoffElapsed = sinceLastMs >= POOL_FAIL_RECONNECT_BACKOFF_MS
+                // SSH 池失败重连带退避窗口: 服务器持续不可达时避免无限快速重连风暴。
+                // 判定是纯函数 (decidePoolFailReconnect, 有 JVM 单测), 这里只执行副作用。
                 try {
-                    if (poolFailed && canReconnect && !backoffElapsed) {
-                        // connectionState 是 StateFlow: 池持续 Failed 时不会重发该值, 退避窗口内
-                        // 被挡下的失败若不补跑就永久丢失 → 会话停在 "UI 已连接、隧道已死"。
-                        // 排一次延迟补跑 (以窗口结束时刻为准), 执行前重查条件。
-                        schedulePoolFailReconnectRetry(POOL_FAIL_RECONNECT_BACKOFF_MS - sinceLastMs)
-                    }
-                    if (poolFailed && canReconnect && backoffElapsed) {
-                        lastPoolFailReconnectAt = now
-                        Log.w("SshVpnService", "SSH session pool failed, auto reconnecting")
-                        // 标记本次失败的收尾由重连负责 + 捕获配置: vpnState=Failed 的观察者
-                        // (与本观察者触发顺序不确定) 据此跳过 disconnect, 不拆刚重建的会话
-                        poolFailReconnectPending = true
-                        // 不阻塞 collect: 重连要持锁数秒, 期间 StateFlow 的其它状态会被合并且丢失
-                        scope.launch { autoReconnect(currentServer) }
+                    when (
+                        val decision =
+                            decidePoolFailReconnect(
+                                poolFailed = poolFailed,
+                                canReconnect = canReconnect,
+                                nowMs = now,
+                                lastReconnectAtMs = lastPoolFailReconnectAt,
+                            )
+                    ) {
+                        PoolFailReconnectDecision.NotApplicable -> Unit
+                        is PoolFailReconnectDecision.RetryIn -> {
+                            // connectionState 是 StateFlow: 池持续 Failed 时不会重发该值, 退避窗口内
+                            // 被挡下的失败若不补跑就永久丢失 → 会话停在 "UI 已连接、隧道已死"。
+                            // 排一次延迟补跑 (以窗口结束时刻为准), 执行前重查条件。
+                            schedulePoolFailReconnectRetry(decision.delayMs)
+                        }
+                        PoolFailReconnectDecision.ReconnectNow -> {
+                            lastPoolFailReconnectAt = now
+                            Log.w("SshVpnService", "SSH session pool failed, auto reconnecting")
+                            // 标记本次失败的收尾由重连负责 + 捕获配置: vpnState=Failed 的观察者
+                            // (与本观察者触发顺序不确定) 据此跳过 disconnect, 不拆刚重建的会话
+                            poolFailReconnectPending = true
+                            // 不阻塞 collect: 重连要持锁数秒, 期间 StateFlow 的其它状态会被合并且丢失
+                            scope.launch { autoReconnect(currentServer) }
+                        }
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
@@ -1486,7 +1498,6 @@ class SshVpnService : VpnService() {
         const val EXTRA_SERVER_ID = "server_id"
         private const val CHANNEL_ID = "vpn_service_channel"
         private const val NOTIFICATION_ID = 1
-        private const val POOL_FAIL_RECONNECT_BACKOFF_MS = 10_000L
         private const val HEALTH_PROBE_INTERVAL_MS = 15_000L
         private const val MAX_EXIT_IP_FETCH_ATTEMPTS = 2
         private const val FORCE_DISCONNECT_LOCK_WAIT_MS = 3_000L // 强制断开抢锁限时, 超时降级为无锁强拆
