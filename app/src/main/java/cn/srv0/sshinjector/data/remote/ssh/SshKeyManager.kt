@@ -337,6 +337,9 @@ class SshKeyManager
             }
         }
 
+        // UI 导入与 SSH 线程加载会并发调用: containsAlias→generateKey 必须原子,
+        // 否则并发 generate 会覆盖 Keystore 中的 wrapper key, 已导入私钥永久解不开。
+        @Synchronized
         private fun getOrCreateImportWrapperKey(): SecretKey {
             if (keyStore.containsAlias(importWrapperAlias)) {
                 val entry =

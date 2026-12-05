@@ -137,6 +137,14 @@ interface ProxyExitDao {
     @Update
     suspend fun update(exit: ProxyExitEntity): Int
 
+    /** 改名只动 name/updatedAt: 整行 @Update 会覆盖并发的 setEnabled/优先级修改。 */
+    @Query("UPDATE proxy_exits SET name = :name, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun rename(
+        id: Long,
+        name: String,
+        updatedAt: Date,
+    ): Int
+
     @Query("DELETE FROM proxy_exits WHERE id = :id")
     suspend fun delete(id: Long): Int
 

@@ -4,6 +4,7 @@ import cn.srv0.sshinjector.data.local.dao.ProxyExitDao
 import cn.srv0.sshinjector.data.local.entity.ProxyExitEntity
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
 import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
@@ -12,6 +13,13 @@ import kotlinx.coroutines.withContext
 import java.util.Date
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/** `runCatching` 连 `CancellationException` 一起吞; 仓储层必须把取消原样交回调用方。 */
+private fun <T> Result<T>.rethrowCancellation(): Result<T> {
+    val error = exceptionOrNull()
+    if (error is CancellationException) throw error
+    return this
+}
 
 /**
  * 附加出口读写 (设计 §7.1 / §8.11)。
@@ -67,7 +75,7 @@ class ProxyExitRepository
                             updatedAt = now,
                         ),
                     )
-                }
+                }.rethrowCancellation()
             }
         }
 
@@ -86,12 +94,11 @@ class ProxyExitRepository
                 runCatching {
                     val existing = dao.getByName(name)
                     require(existing == null || existing.id == id) { "出口名已存在" }
-                    val current =
-                        dao.getAllBlocking().firstOrNull { it.id == id }
-                            ?: error("出口不存在")
-                    dao.update(current.copy(name = name, updatedAt = Date()))
+                    // 定点 UPDATE: 不再先读整行再整行写回, 避免覆盖并发的 enabled/priority 修改
+                    val affected = dao.rename(id, name, Date())
+                    if (affected == 0) error("出口不存在")
                     Unit
-                }
+                }.rethrowCancellation()
             }
         }
 

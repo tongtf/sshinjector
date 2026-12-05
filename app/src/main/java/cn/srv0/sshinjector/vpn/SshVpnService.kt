@@ -698,11 +698,16 @@ class SshVpnService : VpnService() {
             // 正是 DnsTransportPolicy 注释里那个 "DNS_PROBE_FINISHED_NO_INTERNET" 黑洞。
             // establishVpnInterface 只依赖入参 (allowedPackages/dnsMode), 不读 controller 状态。
             val fd = establishVpnInterface(config, allowedPackages, dnsMode)
-            // 白名单增删会翻转"空↔非空" → DNS 策略跟着变 (空名单不得劫持 DNS), 与路由变更同步重算
-            vpnController.setWhitelistPackages(allowedPackages, whitelistEnabled = dnsMode == DNS_MODE_WHITELIST)
-            vpnController.updateDnsMode()
-            // 关闭旧 TUN 接口并更新 VpnController 的流 (由 rebuildTunInterface 处理旧流关闭)
-            vpnController.rebuildTunInterface(fd)
+            // 旧 fd 已关闭: 从这一刻起安装新 fd 的流程不可被取消, 否则控制器会继续读已关闭的
+            // descriptor (packetLoop 忙循环)。updateDnsMode() 是可挂起点, 必须 NonCancellable。
+            withContext(NonCancellable) {
+                vpnController.setWhitelistPackages(allowedPackages, whitelistEnabled = dnsMode == DNS_MODE_WHITELIST)
+                vpnController.updateDnsMode()
+                vpnController.rebuildTunInterface(fd)
+            }
+        } catch (e: CancellationException) {
+            // 取消 ≠ 重建失败: 原样上抛, 不能误报 WARNING 或吞掉 collectLatest 的取消
+            throw e
         } catch (e: Exception) {
             Log.e("SshVpnService", "rebuildVpnInterfaceInternal failed", e)
             // 只写 logcat 等于没报: 设备上没有 adb, 半应用状态必须进应用内日志

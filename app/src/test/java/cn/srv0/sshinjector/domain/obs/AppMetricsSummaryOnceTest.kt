@@ -20,6 +20,15 @@ class AppMetricsSummaryOnceTest {
     }
 
     @Test
+    fun `an early empty summary does not consume the once per session token`() {
+        AppMetrics.resetSession()
+        assertEquals("", AppMetrics.summaryOnce())
+        AppMetrics.record(LogLevel.ERROR, "连接失败")
+        assertEquals("故障归因 · 本会话 1 类 1 次 — 连接失败 ×1", AppMetrics.summaryOnce())
+        assertEquals("", AppMetrics.summaryOnce())
+    }
+
+    @Test
     fun `resetSession allows a new session to emit again`() {
         AppMetrics.resetSession()
         AppMetrics.record(LogLevel.WARNING, "上行背压丢段 ·a.example — 1448B")

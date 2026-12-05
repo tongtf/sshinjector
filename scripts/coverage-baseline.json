@@ -1,5 +1,5 @@
 {
-  "overall_line": 0.3086,
+  "overall_line": 0.3091,
   "packages": {
     "cn.srv0.sshinjector": 0.0,
     "cn.srv0.sshinjector.data.local": 0.2831,
@@ -13,9 +13,9 @@
     "cn.srv0.sshinjector.data.remote.tunnel": 0.6083,
     "cn.srv0.sshinjector.di": 0.0,
     "cn.srv0.sshinjector.domain.model": 0.9544,
-    "cn.srv0.sshinjector.domain.obs": 0.7333,
-    "cn.srv0.sshinjector.domain.usecase": 0.3143,
-    "cn.srv0.sshinjector.domain.vpn": 0.7862,
+    "cn.srv0.sshinjector.domain.obs": 0.7368,
+    "cn.srv0.sshinjector.domain.usecase": 0.3148,
+    "cn.srv0.sshinjector.domain.vpn": 0.7893,
     "cn.srv0.sshinjector.domain.vpn.exit": 0.9744,
     "cn.srv0.sshinjector.domain.vpn.routing": 0.9594,
     "cn.srv0.sshinjector.domain.vpn.tunnel": 0.8835,

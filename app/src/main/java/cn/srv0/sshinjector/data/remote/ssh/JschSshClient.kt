@@ -1465,6 +1465,12 @@ class JschSshClient
                     try {
                         val newPooled = createSession(config, index, created)
                         if (newPooled != null) {
+                            // createSession 是非挂起的阻塞调用: 期间 disconnect() 可能已排空池。
+                            // 此时绝不能把新建的会话/读线程塞回已断开的池 (finally 会回收它)。
+                            if (!isConnectedFlag.get()) {
+                                Log.d(TAG, "Session pool-$index: discard reconnect result, client disconnected")
+                                return
+                            }
                             // 原子替换: 取出旧的, 放入新的
                             pool.remove(pooled)
                             pool.add(newPooled)

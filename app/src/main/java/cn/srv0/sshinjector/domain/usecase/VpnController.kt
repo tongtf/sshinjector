@@ -578,6 +578,10 @@ class VpnController
             droppedNoTun.set(0)
             // 故障归因按会话清零: "本会话 N 类 M 次" 必须名副其实
             AppMetrics.resetSession()
+            // 进程级只读计数/滞回状态: 不清零会让上一会话的 TUN 死流计数/内存收紧状态
+            // 带进新会话 (第一包失败就判死 / 92% 内存看门狗被静默跳过)
+            consecutiveReadFailures = 0
+            watchdogTightened = false
             // 新一轮连接: 清掉上一次的健康归因/出口 IP/流程阶段, 重新从"未验证"开始
             updateState {
                 it.copy(
@@ -719,25 +723,8 @@ class VpnController
                 updateState { it.copy(connectStage = ConnectStage.ROUTES) }
                 excludedRoutes = baseExcludedRoutes()
 
-                // SYSTEM 模式: 获取 DHCP 分配的 DNS 服务器，添加到绕过列表
-                if (transportMode == DnsInterceptor.DnsTransport.SYSTEM) {
-                    for (dnsIp in systemDns) {
-                        // 将 DNS 服务器 IP 转为 /32(/128) 路由加入排除列表
-                        dnsHostRouteOrNull(dnsIp)?.let { excludedRoutes += it }
-                    }
-                    if (systemDns.isNotEmpty()) {
-                        addLog(
-                            "SYSTEM 模式: 绕过 VPN 的 DNS 服务器: ${systemDns.joinToString(", ")}",
-                            LogLevel.INFO,
-                        )
-                    } else {
-                        addLog("SYSTEM 模式: 未获取到系统 DNS，使用默认 8.8.8.8", LogLevel.WARNING)
-                        // 兜底：添加常用公共 DNS 到排除路由
-                        for (dnsIp in listOf("8.8.8.8", "1.1.1.1", "114.114.114.114")) {
-                            dnsHostRouteOrNull(dnsIp)?.let { excludedRoutes += it }
-                        }
-                    }
-                }
+                // SYSTEM 模式: DNS 服务器必须走 protected socket, 不能被本 VPN 路由吞掉
+                addSystemDnsBypassRoutes(systemDns)
 
                 if (excludedRoutes.isNotEmpty()) {
                     addLog("排除路由: ${excludedRoutes.size} 条规则", LogLevel.INFO)
@@ -1022,6 +1009,23 @@ class VpnController
                 null
             }
 
+        /** SYSTEM 模式下把 DNS 服务器加入绕过列表; connect 与 updateDnsMode 共用同一份逻辑。 */
+        private fun addSystemDnsBypassRoutes(dnsServers: List<String>) {
+            if (transportMode != DnsInterceptor.DnsTransport.SYSTEM) return
+            if (dnsServers.isNotEmpty()) {
+                for (dnsIp in dnsServers) dnsHostRouteOrNull(dnsIp)?.let { excludedRoutes += it }
+                addLog(
+                    "SYSTEM 模式: 绕过 VPN 的 DNS 服务器: ${dnsServers.joinToString(", ")}",
+                    LogLevel.INFO,
+                )
+            } else {
+                addLog("SYSTEM 模式: 未获取到系统 DNS，使用默认 8.8.8.8", LogLevel.WARNING)
+                for (dnsIp in listOf("8.8.8.8", "1.1.1.1", "114.114.114.114")) {
+                    dnsHostRouteOrNull(dnsIp)?.let { excludedRoutes += it }
+                }
+            }
+        }
+
         /**
          * 实时更新 DNS 传输模式
          */
@@ -1058,8 +1062,10 @@ class VpnController
                 }
             }
 
-            // 所有模式都不排除 DNS 服务器，让 DNS 流量走 VPN 隧道 (只保留服务器配置的基础排除)
             excludedRoutes = baseExcludedRoutes()
+            // 切回 SYSTEM 时必须重新加上 DNS 服务器 /32(/128) 排除路由, 否则 protected socket
+            // 的 DNS 查询会被本 VPN 路由接走 → SYSTEM 模式直到重连才能解析
+            addSystemDnsBypassRoutes(getSystemDnsServers())
             addLog(
                 "DNS 模式已切换: $transportMode, 排除路由: ${excludedRoutes.size} 条",
                 LogLevel.INFO,

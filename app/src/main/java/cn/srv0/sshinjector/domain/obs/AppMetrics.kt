@@ -86,8 +86,11 @@ object AppMetrics {
     fun summaryOnce(): String =
         synchronized(this) {
             if (summaryEmitted) return ""
-            summaryEmitted = true
-            summary()
+            val text = summary()
+            // 早期调用时还没有任何 WARNING/ERROR: 不能把"本次"额度消耗掉,
+            // 否则本会话后续真实故障的汇总会被永久吞掉 (调用方按 isNotEmpty 决定是否输出)。
+            if (text.isNotEmpty()) summaryEmitted = true
+            text
         }
 
     /** 会话开始 (VpnController.connect) 清零: "本会话"必须名副其实。 */
