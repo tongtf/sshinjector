@@ -13,6 +13,7 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.android.components.ActivityComponent
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -89,11 +90,26 @@ class BiometricAuth
             prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
         }
 
-        private fun createAuthCipher(): Cipher {
+        // setInvalidatedByBiometricEnrollment(true): 用户新增/更换指纹或锁屏凭据后, 旧 key
+        // 会永久失效。不删掉重建的话此后每次认证都在 init 处抛异常 → 永久无法认证。
+        private fun createAuthCipher(): Cipher =
+            try {
+                initAuthCipher()
+            } catch (e: InvalidKeyException) {
+                deleteBiometricKey()
+                initAuthCipher()
+            }
+
+        private fun initAuthCipher(): Cipher {
             val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
-            val secretKey = getOrCreateBiometricSecretKey()
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateBiometricSecretKey())
             return cipher
+        }
+
+        private fun deleteBiometricKey() {
+            runCatching {
+                KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(BIOMETRIC_KEY_ALIAS)
+            }
         }
 
         private fun getOrCreateBiometricSecretKey(): SecretKey {

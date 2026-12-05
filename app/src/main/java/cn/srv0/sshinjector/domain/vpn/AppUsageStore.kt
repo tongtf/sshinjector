@@ -4,6 +4,7 @@ import cn.srv0.sshinjector.data.local.dao.AppUsageDao
 import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
 import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
 import cn.srv0.sshinjector.domain.model.AppCategory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
@@ -160,6 +161,10 @@ class AppUsageStore
                         pkg = null,
                         now = now,
                     )
+                } catch (e: CancellationException) {
+                    // 取消不是写失败: 回填后原样上抛, 否则断开/VM 清理会被当成统计错误继续写 Room
+                    requeue(uid, acc, peak)
+                    throw e
                 } catch (_: Exception) {
                     // 写失败不能丢数据: 回填内存, 下一次 30s 巡检再试 (统计不是功能可用性的一部分)
                     requeue(uid, acc, peak)

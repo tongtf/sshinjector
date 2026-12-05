@@ -636,11 +636,8 @@ fun AppListItem(
                     )
                 } else {
                     Text(
-                        text =
-                            app.name
-                                .first()
-                                .toString()
-                                .uppercase(),
+                        // 应用标签可能为空: first() 会抛 NoSuchElementException 直接崩列表
+                        text = app.name.firstOrNull()?.uppercase() ?: "?",
                         fontSize = 24.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

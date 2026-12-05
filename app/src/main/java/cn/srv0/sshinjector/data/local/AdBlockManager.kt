@@ -4,6 +4,7 @@ import android.content.Context
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.vpn.GfwListMatcher
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,15 +61,28 @@ class AdBlockManager
         init {
             // 配置了远程 URL 时启动周期刷新; 未配置则每隔一段时间复查一次, 以便开启后及时生效。
             scope.launch {
-                loadFromDisk()
-                while (true) {
-                    refreshOnce()
-                    val intervalMins =
-                        settings.adBlockRefreshInterval.first().toLong().coerceIn(
-                            MIN_INTERVAL_MINS,
-                            MAX_INTERVAL_MINS,
-                        )
-                    delay(intervalMins * REFRESH_PER_MINUTE_MILLIS)
+                try {
+                    loadFromDisk()
+                    while (true) {
+                        // 单次刷新/读设置失败不能让周期循环永久停摆 (统计/规则会静默停在旧值)
+                        try {
+                            refreshOnce()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // 下一拍重试
+                        }
+                        val intervalMins =
+                            settings.adBlockRefreshInterval.first().toLong().coerceIn(
+                                MIN_INTERVAL_MINS,
+                                MAX_INTERVAL_MINS,
+                            )
+                        delay(intervalMins * REFRESH_PER_MINUTE_MILLIS)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    _state.value = AdBlockRemoteState.Error("广告规则加载失败")
                 }
             }
         }
@@ -90,9 +104,15 @@ class AdBlockManager
             val url = settings.adBlockRemoteUrl.first()
             if (url.isNullOrBlank()) return
             val file = remoteFile()
-            // 拉取一次缓存 3 天: 未拉取过(文件不存在)或距上次写入 ≥ 3 天才重新拉取。
-            val shouldFetch =
-                !file.exists() || System.currentTimeMillis() - file.lastModified() >= CACHE_INTERVAL_MILLIS
+            // 用**用户配置的刷新间隔**判定是否该拉取 (5–1440 分钟)。
+            // 旧实现写死 3 天, 导致 UI 上设的任何小于 3 天的间隔永远不生效。
+            val intervalMins =
+                settings.adBlockRefreshInterval.first().toLong().coerceIn(
+                    MIN_INTERVAL_MINS,
+                    MAX_INTERVAL_MINS,
+                )
+            val maxAgeMs = intervalMins * REFRESH_PER_MINUTE_MILLIS
+            val shouldFetch = !file.exists() || System.currentTimeMillis() - file.lastModified() >= maxAgeMs
             if (shouldFetch) {
                 update(url)
             }
@@ -196,9 +216,6 @@ class AdBlockManager
             const val REMOTE_FILE_NAME = "adblock_remote.txt"
             const val CHECKSUM_FILE_NAME = "adblock_remote.txt.sha256"
             const val REFRESH_PER_MINUTE_MILLIS = 60_000L
-            // 拉取一次缓存 3 天: 距上次写入 ≥ 此时长才重新拉取。
-
-            const val CACHE_INTERVAL_MILLIS = 3L * 24 * 60 * 60 * 1000
 
             // 刷新间隔约束 (分钟)
             private val MIN_INTERVAL_MINS = SettingsDataStore.MIN_ADBLOCK_REFRESH_MINUTES

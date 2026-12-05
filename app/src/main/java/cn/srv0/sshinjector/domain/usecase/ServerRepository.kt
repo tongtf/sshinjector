@@ -8,6 +8,7 @@ import cn.srv0.sshinjector.data.remote.ssh.AesGcmCipher
 import cn.srv0.sshinjector.data.remote.ssh.CredentialCrypto
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.WhitelistApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
@@ -127,15 +128,23 @@ class ServerRepository
                     serverDao.getAllBlocking().filter {
                         !it.password.isNullOrEmpty() && !it.password.startsWith(AesGcmCipher.ENCRYPTED_PREFIX)
                     }
+                var migrated = 0
                 for (entity in legacy) {
-                    // encrypt 写端不降级 (失败抛出), 单行失败不阻断其余行的迁移。
+                    // encrypt 写端不降级 (失败抛异常), 必须逐行兜住: 一行失败不能阻断其余行。
                     // 只更新密码列 (CAS): 整行 UPDATE 会与用户编辑并发, 无条件列更新会覆盖新密码。
-                    val oldPassword = entity.password
-                    val encrypted = oldPassword?.let { credentialCrypto.encrypt(it) }
-                    if (oldPassword == null || encrypted == null) continue
-                    serverDao.updatePasswordIfUnchanged(entity.id, oldPassword, encrypted)
+                    try {
+                        val oldPassword = entity.password ?: continue
+                        credentialCrypto.encrypt(oldPassword)?.let { encrypted ->
+                            migrated += serverDao.updatePasswordIfUnchanged(entity.id, oldPassword, encrypted)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // 留待下次启动重试 (读端仍兼容明文)
+                    }
                 }
-                legacy.size
+                // 返回真实更新行数, 而不是候选数 (日志不能虚报迁移成功)
+                migrated
             }
 
         /**

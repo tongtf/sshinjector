@@ -111,15 +111,13 @@ fun MainScreen() {
                     .align(Alignment.BottomEnd)
                     .padding(bottom = 24.dp, end = 16.dp)
                     .offset {
+                        // 首次布局时 screenBounds 仍是 0: -(0 - buttonSize) > 0 会让
+                        // coerceIn(min>max) 直接抛 IllegalArgumentException。
+                        val maxOffsetX = -((screenBounds.width - buttonSizePx).coerceAtLeast(0))
+                        val maxOffsetY = -((screenBounds.height - buttonSizePx).coerceAtLeast(0))
                         IntOffset(
-                            iconOffset.x.roundToInt().coerceIn(
-                                -(screenBounds.width - buttonSizePx),
-                                0,
-                            ),
-                            iconOffset.y.roundToInt().coerceIn(
-                                -(screenBounds.height - buttonSizePx),
-                                0,
-                            ),
+                            iconOffset.x.roundToInt().coerceIn(maxOffsetX, 0),
+                            iconOffset.y.roundToInt().coerceIn(maxOffsetY, 0),
                         )
                     },
             onDragDelta = { delta ->

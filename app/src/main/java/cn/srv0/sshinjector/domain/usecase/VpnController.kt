@@ -758,8 +758,11 @@ class VpnController
                 addLog("VPN 连接已建立，开始处理数据包", LogLevel.SUCCESS)
 
                 // 7. 启动数据包处理循环
+                // 代际必须在 launch 之外同步递增: rebuildTunInterface 会同步 ++, 若这里在
+                // 协程体内才求值, 新旧两个 loop 可能拿到同一代际而并发读同一个 readBuffer。
                 packetLoopJob?.cancel()
-                packetLoopJob = launch { packetLoop(++tunGeneration) }
+                val generation = ++tunGeneration
+                packetLoopJob = launch { packetLoop(generation) }
 
                 Result.success(Unit)
             } catch (e: CancellationException) {

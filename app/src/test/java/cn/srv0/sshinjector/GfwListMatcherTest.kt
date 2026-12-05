@@ -36,6 +36,15 @@ class GfwListMatcherTest {
     }
 
     @Test
+    fun `exception pattern takes precedence over a block suffix`() {
+        // 同时命中 blockSuffix 与 @@ 通配时, 例外必须赢 (旧顺序先查 blockSuffix 会误拦)
+        val matcher = GfwListMatcher.parse("||tracker.example.com^\n||ads.other.com^\n@@*.example.com")
+        assertFalse("例外通配必须覆盖命中后缀", matcher.matches("tracker.example.com"))
+        assertFalse(matcher.matches("deep.tracker.example.com"))
+        assertTrue("例外之外的命中规则仍生效", matcher.matches("ads.other.com"))
+    }
+
+    @Test
     fun `双竖线规则匹配域名及其子域名`() {
         val matcher = parse()
         assertTrue(matcher.matches("google.com"))

@@ -26,9 +26,11 @@ class GfwListMatcher(
      */
     fun matches(host: String): Boolean {
         val h = normalize(host) ?: return false
+        // 例外优先于命中: 必须先评估全部例外 (后缀 + 通配), 再评估命中规则。
+        // 旧顺序把 exceptPatterns 放在 blockSuffixes 之后, 同时命中两者的域名会被误拦。
         if (matchSuffix(exceptSuffixes, h)) return false
-        if (matchSuffix(blockSuffixes, h)) return true
         if (exceptPatterns.any { it.matches(h) }) return false
+        if (matchSuffix(blockSuffixes, h)) return true
         return blockPatterns.any { it.matches(h) }
     }
 
