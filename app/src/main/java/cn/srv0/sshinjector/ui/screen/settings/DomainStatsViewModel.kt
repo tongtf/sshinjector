@@ -213,22 +213,31 @@ class DomainStatsViewModel
         fun refresh() {
             viewModelScope.launch {
                 _state.update { it.copy(loading = true) }
-                // 规则/出口可能在别的页面刚改过: 先重建路由快照 (只读 DataStore + Room, 不解析文本做决策)
-                val routing =
-                    withContext(Dispatchers.IO) {
-                        runCatching { routingTableStore.refresh() }.getOrElse { routingTableStore.current() }
+                try {
+                    // 规则/出口可能在别的页面刚改过: 先重建路由快照 (只读 DataStore + Room, 不解析文本做决策)
+                    val routing =
+                        withContext(Dispatchers.IO) {
+                            runCatching { routingTableStore.refresh() }.getOrElse { routingTableStore.current() }
+                        }
+                    withContext(Dispatchers.Default) {
+                        val rows = store.snapshot()
+                        allRows = rows
+                        applyRoutingState(rows, routing)
+                        val computed = computeMembership(rows)
+                        synchronized(membershipLock) { membership = computed }
+                        publishRows(
+                            total = store.size(),
+                            trimmed = store.trimmedTotal(),
+                            loading = false,
+                        )
                     }
-                withContext(Dispatchers.Default) {
-                    val rows = store.snapshot()
-                    allRows = rows
-                    applyRoutingState(rows, routing)
-                    val computed = computeMembership(rows)
-                    synchronized(membershipLock) { membership = computed }
-                    publishRows(
-                        total = store.size(),
-                        trimmed = store.trimmedTotal(),
-                        loading = false,
-                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 快照/路由/成员判定任一失败都不能把页面留在"加载中" (loading 只在成功分支里清)
+                    _state.update { it.copy(message = MSG_REFRESH_FAILED) }
+                } finally {
+                    _state.update { it.copy(loading = false) }
                 }
             }
         }
@@ -522,6 +531,9 @@ class DomainStatsViewModel
                     } ?: return@withContext exportFailure()
                     _state.update { it.copy(message = MSG_EXPORT_OK) }
                     Result.success(fileName)
+                } catch (e: CancellationException) {
+                    // 导航离开取消导出: 不是失败, 不上报 MSG_EXPORT_FAILED
+                    throw e
                 } catch (e: Exception) {
                     _state.update { it.copy(message = MSG_EXPORT_FAILED) }
                     Result.failure(e)
@@ -678,6 +690,9 @@ class DomainStatsViewModel
             const val MSG_EXPORT_FAILED = "export_failed"
             const val MSG_RESOLVE_FAILED = "resolve_failed"
             const val MSG_IP_UNAVAILABLE = "ip_unavailable"
+
+            /** 抓取快照/路由/名单成员失败 (loading 已复位, 列表保持上一次结果)。 */
+            const val MSG_REFRESH_FAILED = "refresh_failed"
 
             /** 远端解析不可用 → 已回退本地视角 (设计 §7.2 的 `本地视角 (远端不可用)`)。 */
             const val MSG_REMOTE_UNAVAILABLE = "remote_unavailable"

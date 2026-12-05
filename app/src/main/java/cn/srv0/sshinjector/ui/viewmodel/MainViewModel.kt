@@ -257,7 +257,11 @@ class MainViewModel
                 val interfaces = NetworkInterface.getNetworkInterfaces()
                 while (interfaces.hasMoreElements()) {
                     val networkInterface = interfaces.nextElement()
-                    if (networkInterface.isLoopback || !networkInterface.isUp) continue
+                    val name = networkInterface.name
+                    // 与 getDeviceIpv6 同口径: 排除本 VPN 的 tun/vpn 接口, 否则会回显
+                    // TUN 的 10.x 地址而不是物理网卡地址
+                    val virtual = name.startsWith("tun") || name.startsWith("vpn")
+                    if (networkInterface.isLoopback || !networkInterface.isUp || virtual) continue
                     val addresses = networkInterface.inetAddresses
                     while (addresses.hasMoreElements()) {
                         val address = addresses.nextElement()
@@ -435,8 +439,11 @@ class MainViewModel
                 val cpuTime = android.os.Process.getElapsedCpuTime()
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (lastCpuTimeRead > 0) {
-                    val processDeltaMs = cpuTime - lastCpuTime
                     val wallDeltaMs = now - lastCpuTimeRead
+                    // 同一毫秒内的两次采样 (wallDelta == 0) 会让百分比变成 NaN/"NaN%";
+                    // 且此时不能推进基线, 否则下一次真实间隔被吃掉, 保留旧基线等下一次。
+                    if (wallDeltaMs <= 0) return "-"
+                    val processDeltaMs = cpuTime - lastCpuTime
                     var percent = (processDeltaMs.toFloat() / wallDeltaMs.toFloat()) * 100f / cpuCoreCount
                     if (percent > CPU_PERCENT_CAP) percent = CPU_PERCENT_CAP
                     lastCpuTime = cpuTime
@@ -667,7 +674,9 @@ class MainViewModel
             }
             viewModelScope.launch {
                 kotlinx.coroutines.delay(3000)
-                if (_uiState.value.connectionStatus == "Disconnecting") {
+                // 以 VpnState 为准: connectionStatus 是展示字符串, 会被 refreshNetworkInfo/
+                // observeVpnState 用陈旧状态覆盖, 拿它做判断会漏掉兜底。
+                if (vpnController.vpnState.value.status == VpnState.VpnStatus.Disconnecting) {
                     // 兜底: 走 Service 层的 ACTION_FORCE_DISCONNECT (优先持会话锁串行),
                     // 不再 stopService + 直调 forceReset — 后者绕过锁, 会与持锁的
                     // 重连半途交错拆掉新会话
@@ -715,9 +724,9 @@ class MainViewModel
         fun refreshNetworkInfo() {
             viewModelScope.launch {
                 // F12-k: NetworkInterface 查询不进 Main
-                val (ipv4, ipv6) =
+                val (ipv4, ipv6, networkDetailText) =
                     withContext(Dispatchers.IO) {
-                        Pair(getDeviceIpv4(), getDeviceIpv6())
+                        Triple(getDeviceIpv4(), getDeviceIpv6(), getNetworkDetail())
                     }
                 val dnsModeValue = settingsDataStore.dnsMode.first()
                 val dnsModeText = dnsModeLabel(dnsModeValue, context)
@@ -728,10 +737,12 @@ class MainViewModel
                         deviceIpv6 = ipv6,
                         dnsMode = dnsModeText,
                         dnsModeValue = dnsModeValue,
+                        networkDetail = networkDetailText,
                     )
                 }
                 // 同时触发资源监控和 VPN 状态刷新
-                readProcessCpuUsage()
+                val cpuUsage = readProcessCpuUsage()
+                _uiState.update { it.copy(cpuUsage = cpuUsage) }
                 readProcessMemory()
                 val state = vpnController.vpnState.first()
                 val isConnected = state.status == VpnState.VpnStatus.Connected

@@ -5,7 +5,11 @@ import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.WhitelistApp
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
+import cn.srv0.sshinjector.domain.usecase.VpnController
+import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,6 +33,13 @@ class WhitelistViewModel
 
         private val _appsLoaded = MutableStateFlow(false)
         val appsLoaded: StateFlow<Boolean> = _appsLoaded.asStateFlow()
+
+        /**
+         * 在途的应用列表加载任务。`PackageManager` 全量扫描可能耗时几百毫秒, 期间用户下拉刷新 /
+         * 重进页面会再发一次 —— 两次结果完成的先后不确定, 后写的会覆盖先写的 (列表闪回旧数据)。
+         * 只保留一个在途任务, 重复请求直接忽略 (缓存由 [InstalledAppsSource] 兜底)。
+         */
+        private var loadJob: Job? = null
 
         /** 当前连接模式: 白名单只在 [DNS_MODE_WHITELIST] 下生效, 页面需要据此提示。 */
         private val _dnsMode = MutableStateFlow(0)
@@ -81,13 +92,30 @@ class WhitelistViewModel
 
         /**
          * 加载应用列表 (缓存与多出口应用选择器共用, 见 [InstalledAppsSource])。
+         *
+         * 失败必须自己收住: `PackageManager` 抛异常若逃出 `viewModelScope`, 协程直接结束,
+         * `_appsLoaded` 永远停在 false → 页面永远转圈。失败时保留上次结果并照常置
+         * [appsLoaded], 用户可显式刷新重试。
+         *
          * @param forceRefresh 是否强制刷新缓存
          */
         fun loadApps(forceRefresh: Boolean = false) {
-            viewModelScope.launch {
-                _cachedApps.value = installedAppsSource.load(forceRefresh)
-                _appsLoaded.value = true
-            }
+            if (loadJob?.isActive == true) return
+            loadJob =
+                viewModelScope.launch {
+                    try {
+                        _cachedApps.value = installedAppsSource.load(forceRefresh)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        VpnController.appLogThrottled(
+                            "应用列表加载失败 · ${e.message} — 保留上次结果, 可下拉刷新重试",
+                            level = LogLevel.WARNING,
+                            throttleKey = "应用列表加载失败",
+                        )
+                    }
+                    _appsLoaded.value = true
+                }
         }
 
         /**

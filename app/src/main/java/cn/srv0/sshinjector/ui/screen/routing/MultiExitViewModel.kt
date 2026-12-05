@@ -18,6 +18,7 @@ import cn.srv0.sshinjector.domain.vpn.routing.RoutingRuleEditor
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,7 +26,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
 /**
@@ -92,6 +96,9 @@ class MultiExitViewModel
 
         private var rulesText: String = ""
 
+        /** 出口增删改串行化: 上限判定必须以"检查时"的 DB 状态为准, 不能读会滞后的发布态。 */
+        private val exitMutationMutex = Mutex()
+
         init {
             val config =
                 combine(
@@ -120,7 +127,8 @@ class MultiExitViewModel
                 combine(config, data) { c, d -> buildState(c, d) }
                     // 每次开关/规则变化都要按出口数 × 规则行数算引用数: 放主线程会在长规则列表下卡 UI
                     .flowOn(Dispatchers.Default)
-                    .collect { mutableState.value = it }
+                    // 计算与发布之间用户可能已经写入一条瞬时提示: 保留当前 message, 只替换数据字段
+                    .collect { next -> mutableState.update { current -> next.copy(message = current.message) } }
             }
         }
 
@@ -164,26 +172,37 @@ class MultiExitViewModel
                         )
                     },
                 servers = data.servers,
-                message = mutableState.value.message,
             )
         }
 
         fun setEnabled(enabled: Boolean) {
             viewModelScope.launch {
-                settingsDataStore.setMultiExitEnabled(enabled)
-                routingTableStore.refresh()
-                // 会话中途打开: 附加出口不会当场拉起 (那会把 SSH 建池塞进 UI 操作)。
-                // 明确告知"重连后生效", 否则用户会以为规则立刻生效。
-                if (enabled && vpnController.isVpnRunning()) {
-                    mutableState.value = mutableState.value.copy(message = MSG_RECONNECT_REQUIRED)
+                try {
+                    settingsDataStore.setMultiExitEnabled(enabled)
+                    routingTableStore.refresh()
+                    // 会话中途打开: 附加出口不会当场拉起 (那会把 SSH 建池塞进 UI 操作)。
+                    // 明确告知"重连后生效", 否则用户会以为规则立刻生效。
+                    if (enabled && vpnController.isVpnRunning()) {
+                        mutableState.update { it.copy(message = MSG_RECONNECT_REQUIRED) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    mutableState.update { it.copy(message = MSG_UPDATE_FAILED) }
                 }
             }
         }
 
         fun setFailoverEnabled(enabled: Boolean) {
             viewModelScope.launch {
-                settingsDataStore.setMultiExitFailoverEnabled(enabled)
-                routingTableStore.refresh()
+                try {
+                    settingsDataStore.setMultiExitFailoverEnabled(enabled)
+                    routingTableStore.refresh()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    mutableState.update { it.copy(message = MSG_UPDATE_FAILED) }
+                }
             }
         }
 
@@ -191,14 +210,26 @@ class MultiExitViewModel
             name: String,
             serverId: Long,
         ) {
-            if (mutableState.value.exits.size >= MAX_ADDITIONAL_EXITS) {
-                mutableState.value = mutableState.value.copy(message = MSG_MAX_EXITS)
-                return
-            }
             viewModelScope.launch {
-                val result = proxyExitRepository.create(name, serverId)
-                mutableState.value = mutableState.value.copy(message = addFailureMessage(result))
-                routingTableStore.refresh()
+                try {
+                    val result =
+                        exitMutationMutex.withLock {
+                            // 发布态在 create 之后还要等 Room 回调, 连点会读到旧值; 上限一律按 DB 当前行数判定
+                            val existing = proxyExitRepository.allExitsFlow.first()
+                            if (existing.size >= MAX_ADDITIONAL_EXITS) {
+                                mutableState.update { it.copy(message = MSG_MAX_EXITS) }
+                                null
+                            } else {
+                                proxyExitRepository.create(name, serverId)
+                            }
+                        } ?: return@launch
+                    mutableState.update { it.copy(message = addFailureMessage(result)) }
+                    routingTableStore.refresh()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    mutableState.update { it.copy(message = MSG_ADD_FAILED) }
+                }
             }
         }
 
@@ -217,9 +248,9 @@ class MultiExitViewModel
                     ?.name
                     ?: return
             viewModelScope.launch {
-                val result = proxyExitRepository.rename(id, name)
+                val result = exitMutationMutex.withLock { proxyExitRepository.rename(id, name) }
                 if (result.isFailure) {
-                    mutableState.value = mutableState.value.copy(message = MSG_RENAME_FAILED)
+                    mutableState.update { it.copy(message = MSG_RENAME_FAILED) }
                     return@launch
                 }
                 if (updateRules && from != name) {
@@ -255,7 +286,7 @@ class MultiExitViewModel
         ) {
             val row = mutableState.value.exits.firstOrNull { it.exit.id == id } ?: return
             viewModelScope.launch {
-                proxyExitRepository.delete(id)
+                exitMutationMutex.withLock { proxyExitRepository.delete(id) }
                 if (deleteRules) {
                     rewriteRules { ExitRuleText.removeExitRules(it, row.exit.name).first }
                 }
@@ -293,7 +324,7 @@ class MultiExitViewModel
         }
 
         fun clearMessage() {
-            mutableState.value = mutableState.value.copy(message = null)
+            mutableState.update { it.copy(message = null) }
         }
 
         companion object {
@@ -302,6 +333,7 @@ class MultiExitViewModel
             const val MSG_MAX_EXITS = "MAX_EXITS"
             const val MSG_RENAME_FAILED = "RENAME_FAILED"
             const val MSG_RECONNECT_REQUIRED = "RECONNECT_REQUIRED"
+            const val MSG_UPDATE_FAILED = "UPDATE_FAILED"
 
             /**
              * 附加出口数量上限 (每个出口 = 独立 SSH 池 = 3 条会话 + 回程线程)。
