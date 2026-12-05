@@ -62,6 +62,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import cn.srv0.sshinjector.domain.model.VpnState as DomainVpnState
 
@@ -88,7 +89,12 @@ class SshVpnService : VpnService() {
     private var whitelistObserverJob: kotlinx.coroutines.Job? = null
     private var connectivityManager: ConnectivityManager? = null
 
-    /** 重连在途时到达的"切换服务器"请求: 由 [autoReconnect] 收尾时消费, 避免静默丢弃。 */
+    /**
+     * 重连在途时到达的"切换服务器"请求: 由 [autoReconnect] 收尾时消费, 避免静默丢弃。
+     * **生产者 ([switchServer]) 与消费者 ([autoReconnect] 的 finally) 都必须在
+     * [reconnectLock] 内读写** —— 否则"读到 reconnecting=true → 收尾置 false 并排空 →
+     * 生产者随后才入队"会让切换请求永久滞留 (旧实现的 TOCTOU)。
+     */
     @Volatile private var pendingSwitch: ServerConfig? = null
 
     private var reconnectJob: Job? = null
@@ -192,14 +198,15 @@ class SshVpnService : VpnService() {
     private var eventProbeJob: Job? = null
     private val healthTracker = HealthTracker()
 
-    /** 上次上报的故障步骤; 变化时写入应用内日志 (每 15s 评估, 不刷屏)。 */
+    /** 上次上报的故障步骤; 变化时写入应用内日志 (每 15s 评估, 不刷屏)。只在 this 监视器内读写。 */
     private var lastReportedStep: HealthStep? = null
 
     /**
      * 出口 IP 每会话已尝试轮数。候选端点全不可达时不每 15s 重试 (每次都要开 SSH 通道,
      * 且纯展示项): 试满 [MAX_EXIT_IP_FETCH_ATTEMPTS] 轮就放弃并写一条 INFO。
+     * 周期探测与事件触发探测可能并发, 必须原子占配额 (旧的非原子读改写会越过上限)。
      */
-    private var exitIpFetchAttempts = 0
+    private val exitIpFetchAttempts = AtomicInteger(0)
 
     /**
      * 连接刚建立 → 未验证 (UI 显示"网络验证中"): 立即探测 + 15s 周期循环。
@@ -208,8 +215,8 @@ class SshVpnService : VpnService() {
     private fun startHealthMonitor(config: ServerConfig) {
         stopHealthMonitor()
         healthTracker.reset()
-        lastReportedStep = null
-        exitIpFetchAttempts = 0
+        resetReportedHealthStep()
+        exitIpFetchAttempts.set(0)
         vpnController.reportHealth(verified = false, failedStep = null)
         healthJob =
             scope.launch {
@@ -268,20 +275,22 @@ class SshVpnService : VpnService() {
             when (result) {
                 is ConnectivityProber.Result.Ok -> {
                     healthTracker.onSuccess()
-                    // 出口 IP: 探测成功说明通道可用, 未取回时顺带回显取一次 (会话级, 成功后不再发请求)
-                    if (vpnController.vpnState.value.exitIp == null &&
-                        exitIpFetchAttempts < MAX_EXIT_IP_FETCH_ATTEMPTS
-                    ) {
-                        exitIpFetchAttempts++
-                        val exitIp = prober.fetchExitIp()
-                        if (exitIp != null) {
-                            vpnController.reportExitIp(exitIp)
-                            Log.d("SshVpnService", "exit ip: $exitIp")
-                        } else if (exitIpFetchAttempts >= MAX_EXIT_IP_FETCH_ATTEMPTS) {
-                            vpnController.addLog(
-                                "出口 IP 获取失败 · 回显端点均不可达 — 不影响隧道",
-                                LogLevel.INFO,
-                            )
+                    // 出口 IP: 探测成功说明通道可用, 未取回时顺带回显取一次 (会话级, 成功后不再发请求)。
+                    // 并发探测 (周期 + 事件触发) 用原子配额, 避免越过 MAX 或重复取证。
+                    if (vpnController.vpnState.value.exitIp == null) {
+                        val attempt = reserveExitIpFetchAttempt()
+                        if (attempt > 0) {
+                            val exitIp = prober.fetchExitIp()
+                            if (exitIp != null) {
+                                vpnController.reportExitIp(exitIp)
+                                Log.d("SshVpnService", "exit ip: $exitIp")
+                            } else if (attempt >= MAX_EXIT_IP_FETCH_ATTEMPTS) {
+                                // 只有最后一轮失败才写一条 INFO (并发探测不会重复打印)
+                                vpnController.addLog(
+                                    "出口 IP 获取失败 · 回显端点均不可达 — 不影响隧道",
+                                    LogLevel.INFO,
+                                )
+                            }
                         }
                     }
                     Log.d("SshVpnService", "health probe ok (verified)")
@@ -337,6 +346,24 @@ class SshVpnService : VpnService() {
             lastReportedStep = failedStep
         }
         vpnController.reportHealth(verified, failedStep)
+    }
+
+    /** [lastReportedStep] 的复位与 [reportMergedHealth] 共用同一把 (this) 监视器。 */
+    @Synchronized
+    private fun resetReportedHealthStep() {
+        lastReportedStep = null
+    }
+
+    /**
+     * 原子占用一次出口 IP 取证配额: 返回本次轮次 (1-based), 已满返回 0 (不再递增)。
+     * 周期探测与事件触发探测跑在不同协程, 非原子读改写会让轮数越过上限并多发请求。
+     */
+    private fun reserveExitIpFetchAttempt(): Int {
+        while (true) {
+            val current = exitIpFetchAttempts.get()
+            if (current >= MAX_EXIT_IP_FETCH_ATTEMPTS) return 0
+            if (exitIpFetchAttempts.compareAndSet(current, current + 1)) return current + 1
+        }
     }
 
     /** 连接期失败 → 步骤归因 (spec D4): 按异常消息映射, 与运行期探测共用 HealthStep。 */
@@ -578,9 +605,19 @@ class SshVpnService : VpnService() {
         val from = currentServer?.name ?: "当前会话"
         vpnController.addLog("切换服务器 · $from → ${target.name}", LogLevel.INFO)
         val merged = mergeGlobalSettings(target)
-        if (isReconnecting) {
-            // 重连在途 (网络切换/池失败) 时 CAS 会静默失败; 排队等它收尾, 不丢用户操作
-            pendingSwitch = merged
+        // 与 autoReconnect 的收尾 (置 reconnecting=false + 排空 pendingSwitch) 同锁:
+        // 旧实现先查 isReconnecting 再赋值, 若重连恰好在这两步之间收尾, 请求会永远滞留。
+        val queued =
+            synchronized(reconnectLock) {
+                if (isReconnecting) {
+                    // 重连在途 (网络切换/池失败) 时 CAS 会静默失败; 排队等它收尾, 不丢用户操作
+                    pendingSwitch = merged
+                    true
+                } else {
+                    false
+                }
+            }
+        if (queued) {
             vpnController.addLog("切换服务器已排队 · 等待当前重连完成 (${target.name})", LogLevel.INFO)
             return
         }
@@ -985,7 +1022,8 @@ class SshVpnService : VpnService() {
         // 残留的 2s 去抖重连会把刚建好的新会话拆掉; 池失败标志残留在补跑任务被取消时
         // 会让 Failed 观察者永远跳过清理 → isRunning 卡住, 下次 connect 被拒。
         cancelPendingReconnect()
-        pendingSwitch = null
+        // 与 switchServer 的入队 / autoReconnect 的排空同锁, 避免清空与入队交错留下陈旧请求
+        synchronized(reconnectLock) { pendingSwitch = null }
         poolFailReconnectPending = false
 
         if (userInitiated) {
@@ -1485,13 +1523,18 @@ class SshVpnService : VpnService() {
                 }
             }
         } finally {
-            reconnecting.set(false)
-            poolFailReconnectPending = false
+            // 置位与排空必须与 switchServer 的入队同持 reconnectLock (同一临界区):
+            // 否则排在"置 false 之后、入队之前"的切换请求永远没人消费 (TOCTOU)。
+            val queued =
+                synchronized(reconnectLock) {
+                    reconnecting.set(false)
+                    poolFailReconnectPending = false
+                    val pending = pendingSwitch
+                    pendingSwitch = null
+                    pending
+                }
             // 重连在途期间排队的切换请求: 出锁后立即补跑 (不丢用户操作)
-            pendingSwitch?.let { queued ->
-                pendingSwitch = null
-                scope.launch { performSwitch(queued) }
-            }
+            queued?.let { scope.launch { performSwitch(it) } }
         }
     }
 

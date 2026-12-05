@@ -387,10 +387,16 @@ class SshKeyManager
             val file = File(importedKeysDir, safeName)
             if (!file.exists()) return null
             return runCatching {
+                // 长度闸门必须在 doFinal 之前: 旧实现先解密再 require, 既限不住解密分配,
+                // 4096 的上限连 8k RSA / OpenSSH PEM 都装不下 (解出来就被判超限)
+                require(file.length() <= GCM_IV_BYTES + MAX_IMPORTED_KEY_SIZE + GCM_TAG_BYTES) {
+                    "imported key too large"
+                }
                 val data = file.readBytes()
-                require(data.size >= 12) { "data too short" }
-                val iv = data.copyOfRange(0, 12)
-                val ciphertext = data.copyOfRange(12, data.size)
+                require(data.size >= GCM_IV_BYTES) { "data too short" }
+                val iv = data.copyOfRange(0, GCM_IV_BYTES)
+                val ciphertext = data.copyOfRange(GCM_IV_BYTES, data.size)
+                require(ciphertext.size <= MAX_IMPORTED_KEY_SIZE + GCM_TAG_BYTES) { "imported key too large" }
                 val wrappingKey = getOrCreateImportWrapperKey()
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, wrappingKey, GCMParameterSpec(128, iv))
@@ -529,10 +535,17 @@ class SshKeyManager
                     pubMetaFile.exists() -> pubMetaFile.readText(StandardCharsets.UTF_8).lineSequence().firstOrNull()
                     else -> null
                 }
-            if (firstLine != null) return firstLine
+            // 必须缓存: 读 .meta 每次都要 AES-GCM 解密 (还要取一次 Keystore wrapper key),
+            // 不缓存等于每帧列表都重解一次密
+            if (firstLine != null) {
+                algorithmCache[fullAlias] = firstLine
+                return firstLine
+            }
 
             val entry = keyStore.getEntry(fullAlias, null) as? KeyStore.PrivateKeyEntry
-            return entry?.certificate?.publicKey?.algorithm ?: entry?.privateKey?.algorithm ?: "未知"
+            val keystoreAlgorithm = entry?.certificate?.publicKey?.algorithm ?: entry?.privateKey?.algorithm
+            if (keystoreAlgorithm != null) algorithmCache[fullAlias] = keystoreAlgorithm
+            return keystoreAlgorithm ?: "未知"
         }
 
         fun getKeyCreationDate(alias: String): String {
@@ -839,8 +852,13 @@ class SshKeyManager
             // PEM 缓存最大条目数，防止内存泄漏
             private const val MAX_PEM_CACHE_SIZE = 10
 
-            // 导入私钥解密后 payload 上限 (PEM+口令)，防止解密出异常大对象
-            private const val MAX_IMPORTED_KEY_SIZE = 4096
+            // 导入私钥解密后 payload 上限 (PEM+口令), 防止解密出异常大对象。
+            // 64KB: 4096 装不下 8k RSA / OpenSSH 格式的合法 PEM
+            private const val MAX_IMPORTED_KEY_SIZE = 64 * 1024
+
+            // 落盘格式 = 12B IV + ciphertext, ciphertext = payload + 16B GCM tag
+            private const val GCM_IV_BYTES = 12
+            private const val GCM_TAG_BYTES = 16
         }
     }
 

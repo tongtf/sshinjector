@@ -69,9 +69,18 @@ class MainViewModel
         // 峰值速率采样 (仅主线程访问): 计数器是进程累计的, 会话开始时清空样本/峰值,
         // delta 只含本会话字节。滑动 1s 窗口取平均值 —— 单看 100ms 单帧会把突发放大 10 倍,
         // 而空闲后只重设基线又会丢掉突发, 所以保留最近 1s 的 (t, up, down) 采样。
+        // 样本时间戳用 elapsedRealtime (单调时钟): 用 currentTimeMillis 时, 系统时间回拨会让
+        // span 变负/停滞, 窗口修剪失效且速率被算成 0 或负数。
         private val peakSamples = ArrayDeque<LongArray>()
         private var peakUpBps = 0L
         private var peakDownBps = 0L
+
+        // connectedDuration 的单调基线: startTime 是 wall clock (Date), 一旦系统时间被回拨,
+        // "now - startTime" 会变负或停滞。首次观测到某会话时用一次 wall 差值把已连接时长对齐,
+        // 之后只累加 elapsedRealtime 的差值, 系统时间跳变不再影响计时。
+        // 只在 connectedDuration 协程里访问, 不需要同步。
+        private var durationSessionStartWall = 0L
+        private var durationAnchorElapsedMs = 0L
 
         private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
@@ -383,10 +392,32 @@ class MainViewModel
             _uiState.update { it.copy(peakUpBps = 0, peakDownBps = 0) }
         }
 
+        /**
+         * 已连接时长 (monotonic)。
+         *
+         * [startTimeMs] 是 wall clock 的会话起点; 首次观测到该会话时用一次 wall 差值对齐
+         * `elapsedRealtime` 基线, 之后只用单调时钟做增量 —— 系统时间被回拨/向前跳时,
+         * 展示的时长既不倒退也不停滞。
+         */
+        private fun connectedDurationMs(startTimeMs: Long): Long {
+            val nowElapsed = android.os.SystemClock.elapsedRealtime()
+            if (durationSessionStartWall != startTimeMs) {
+                durationSessionStartWall = startTimeMs
+                val alreadyElapsed = (System.currentTimeMillis() - startTimeMs).coerceAtLeast(0L)
+                durationAnchorElapsedMs = nowElapsed - alreadyElapsed
+            }
+            return (nowElapsed - durationAnchorElapsedMs).coerceAtLeast(0L)
+        }
+
+        private fun resetConnectedDuration() {
+            durationSessionStartWall = 0L
+            durationAnchorElapsedMs = 0L
+        }
+
         private fun observeSessionStats() {
             viewModelScope.launch {
                 vpnController.connectionStats.collect { stats ->
-                    val now = System.currentTimeMillis()
+                    val now = android.os.SystemClock.elapsedRealtime()
                     val up = stats.bytesReceived
                     val down = stats.bytesSent
                     val previous = peakSamples.lastOrNull()
@@ -417,7 +448,13 @@ class MainViewModel
                     val vpn = vpnController.vpnState.value
                     val connected =
                         vpn.status == VpnState.VpnStatus.Connected
-                    val durationMs = if (connected) System.currentTimeMillis() - vpn.stats.startTime.time else 0L
+                    val durationMs =
+                        if (connected) {
+                            connectedDurationMs(vpn.stats.startTime.time)
+                        } else {
+                            resetConnectedDuration()
+                            0L
+                        }
                     _uiState.update { it.copy(connectedDurationMs = durationMs) }
                 }
             }
