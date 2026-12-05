@@ -43,6 +43,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
 /** 列表排序维度。 */
@@ -168,6 +170,27 @@ class DomainStatsViewModel
         /** [membership] 的读-改-写闸 (chip 按需解析 vs 叠加层整块重算)。锁内**不得**挂起。 */
         private val membershipLock = Any()
 
+        /**
+         * [allRows] 的写闸: 刷新/解析的"代际检查 + 赋值"与清空的重置必须在同一临界区 ——
+         * 否则清空之后仍可能被在途刷新的旧快照写回, 后续排序/搜索就会把已清掉的列表重新发布出来。
+         */
+        private val allRowsLock = Any()
+
+        /**
+         * [allRows] 的数据代际: 刷新/解析（写缓存）与清空（重置缓存）各占一代。只有最新一代的
+         * 快照才能落进缓存并被发布 —— 否则"先取到旧快照的慢任务"会把数据写回/覆盖新结果。
+         */
+        private val dataGeneration = AtomicLong()
+
+        /**
+         * 展示行发布的代际: 每次"重算并发布展示行"的请求开始时自增, 只有代际仍是**最新**的
+         * 那次才允许写 state —— 否则慢的老任务会用旧 rows/total 覆盖新结果。
+         */
+        private val publishGeneration = AtomicLong()
+
+        /** 「UID 归属探针」在途标志 (`appUidProbe` 结果在探针结束时才置, 只靠它挡不住连点)。 */
+        private val probeInFlight = AtomicBoolean(false)
+
         /** 搜索 debounce 任务。 */
         private var queryJob: Job? = null
 
@@ -212,6 +235,8 @@ class DomainStatsViewModel
         /** 抓一次快照并重建展示行。开屏与手动刷新调用; 数据面不触发它。 */
         fun refresh() {
             viewModelScope.launch {
+                // 取数也是一次"数据请求": 期间又刷新/清空过, 本次的旧快照就不再写缓存
+                val generation = dataGeneration.incrementAndGet()
                 _state.update { it.copy(loading = true) }
                 try {
                     // 规则/出口可能在别的页面刚改过: 先重建路由快照 (只读 DataStore + Room, 不解析文本做决策)
@@ -221,11 +246,16 @@ class DomainStatsViewModel
                         }
                     withContext(Dispatchers.Default) {
                         val rows = store.snapshot()
-                        allRows = rows
-                        applyRoutingState(rows, routing)
+                        // 已被更新的数据请求超越: 不写 allRows, 旧快照会污染后续排序/搜索的取数基准
+                        if (!replaceAllRowsIfCurrent(generation, rows)) return@withContext
                         val computed = computeMembership(rows)
-                        synchronized(membershipLock) { membership = computed }
+                        applyRoutingState(rows, routing, generation)
+                        synchronized(membershipLock) {
+                            if (dataGeneration.get() == generation) membership = computed
+                        }
+                        // 发布代际在这里才自增: 本次拿到的是最新数据, 排序/筛选按 state 里的**当前**选择渲染
                         publishRows(
+                            generation = publishGeneration.incrementAndGet(),
                             total = store.size(),
                             trimmed = store.trimmedTotal(),
                             loading = false,
@@ -319,10 +349,14 @@ class DomainStatsViewModel
          *
          * `canRoute` 要求多出口已启用且主出口之外还有出口 —— 否则建议卡片的「应用」只会写出
          * 规则却永远不生效 (保存本身仍允许, 由 `routingMessage` 提示"多出口未启用")。
+         *
+         * [generation] 非空时必须仍是最新一次**数据请求**才会写入 —— 否则一次慢的旧刷新会用旧的
+         * 建议/出口表覆盖新结果 (与 [replaceAllRowsIfCurrent] 同一个数据代际)。
          */
         private fun applyRoutingState(
             rows: List<DomainStatSnapshot>,
             snapshot: RoutingSnapshot,
+            generation: Long? = null,
         ) {
             val table = snapshot.table
             val exitCount = _state.value.routingExits.size
@@ -337,12 +371,16 @@ class DomainStatsViewModel
                     hasDomainRule = table::hasDomainRule,
                     canRoute = snapshot.enabled && exitCount > 1,
                 )
-            _state.update {
-                it.copy(
-                    routingEnabled = snapshot.enabled,
-                    domainExits = domainExits,
-                    routingSuggestions = suggestions,
-                )
+            _state.update { latest ->
+                if (generation != null && dataGeneration.get() != generation) {
+                    latest
+                } else {
+                    latest.copy(
+                        routingEnabled = snapshot.enabled,
+                        domainExits = domainExits,
+                        routingSuggestions = suggestions,
+                    )
+                }
             }
         }
 
@@ -353,18 +391,28 @@ class DomainStatsViewModel
             queryJob =
                 viewModelScope.launch {
                     delay(QUERY_DEBOUNCE_MS)
-                    withContext(Dispatchers.Default) { publishRows() }
+                    // 发布代际在 debounce 到期时才自增: 这 300ms 内用户点的排序/筛选各自是一次请求, 按时间先后定胜负
+                    val generation = publishGeneration.incrementAndGet()
+                    withContext(Dispatchers.Default) { publishRows(generation) }
                 }
         }
 
         fun setSort(s: DomainStatsSort) {
             _state.update { it.copy(sort = s) }
-            viewModelScope.launch { withContext(Dispatchers.Default) { publishRows() } }
+            publishFromCurrentRows()
         }
 
         fun setFilter(f: DomainStatsFilter) {
             _state.update { it.copy(filter = f) }
-            viewModelScope.launch { withContext(Dispatchers.Default) { publishRows() } }
+            publishFromCurrentRows()
+        }
+
+        /** 发起一次"按当前 query/filter/sort 重算展示行"的发布请求 (代际自增, 后发起者胜)。 */
+        private fun publishFromCurrentRows() {
+            viewModelScope.launch {
+                val generation = publishGeneration.incrementAndGet()
+                withContext(Dispatchers.Default) { publishRows(generation) }
+            }
         }
 
         /**
@@ -400,7 +448,9 @@ class DomainStatsViewModel
                                 }
                         )
                 }
-                suggestionStore.toggle(key, target, currentlyInList = inList, note = noteFor(key))
+                // 建议附带的用量快照要扫 allRows (最多 20000 行, 每行一次 normalize) —— 不能挂在主线程
+                val note = withContext(Dispatchers.Default) { noteFor(key) }
+                suggestionStore.toggle(key, target, currentlyInList = inList, note = note)
                 publishMarks()
             }
         }
@@ -409,14 +459,26 @@ class DomainStatsViewModel
         fun clear() {
             viewModelScope.launch {
                 withContext(Dispatchers.Default) {
-                    store.clear()
-                    allRows = emptyList()
+                    synchronized(allRowsLock) {
+                        store.clear()
+                        allRows = emptyList()
+                        // 清空既重置数据 (在途刷新/解析的旧快照不得写回), 也是一次发布 (在途渲染不得再写 state)
+                        dataGeneration.incrementAndGet()
+                        publishGeneration.incrementAndGet()
+                    }
                 }
+                // 成员关系由已清空的行推导而来; 待确认建议本身不是统计行, 保留 (marks 只留它们的 pending 标记)
+                synchronized(membershipLock) { membership = emptyMap() }
+                val pendingMarks = mergePending(emptyMap(), suggestionStore.state.value)
                 _state.update {
                     it.copy(
                         rows = emptyList(),
                         total = 0,
                         trimmed = 0,
+                        appLabels = emptyMap(),
+                        marks = pendingMarks,
+                        domainExits = emptyMap(),
+                        routingSuggestions = emptyList(),
                         message = MSG_CLEARED,
                     )
                 }
@@ -451,9 +513,12 @@ class DomainStatsViewModel
                         return@launch
                     }
                     withContext(Dispatchers.Default) {
+                        val generation = dataGeneration.incrementAndGet()
                         store.attachRealIp(domain, result.ips)
-                        allRows = store.snapshot()
-                        publishRows()
+                        // 数据代际在取快照前已自增; 若期间被清空/再刷新超越 (replace 返回 false), 本次结果不再写缓存
+                        if (replaceAllRowsIfCurrent(generation, store.snapshot())) {
+                            publishRows(publishGeneration.incrementAndGet())
+                        }
                     }
                     _state.update {
                         it.copy(
@@ -491,12 +556,23 @@ class DomainStatsViewModel
          */
         fun probeAppUid() {
             if (_state.value.appUidProbe != null) return
+            // 结果在探针结束时才写进 state, 只靠上面那行挡不住"探针在途时再点一次" → 用独立在途标志
+            if (!probeInFlight.compareAndSet(false, true)) return
             viewModelScope.launch {
-                // 该 API 只对**活动** VpnService 开放: 未连接时调用必然 SecurityException, 那不是结论
-                val vpnActive = vpnController.vpnState.value.status == VpnStatus.Connected
-                val dataPlane = vpnController.appUidDiagnostics()
-                val result = withContext(Dispatchers.Default) { appUidProbe.probe(vpnActive, dataPlane) }
-                _state.update { it.copy(appUidProbe = result) }
+                try {
+                    // 该 API 只对**活动** VpnService 开放: 未连接时调用必然 SecurityException, 那不是结论
+                    val vpnActive = vpnController.vpnState.value.status == VpnStatus.Connected
+                    // 数据面计数是纯诊断: 取不到就退化成空串 (probe 会把该项标注成"没取到")
+                    val dataPlane = runCatching { vpnController.appUidDiagnostics() }.getOrDefault("")
+                    val result = withContext(Dispatchers.Default) { appUidProbe.probe(vpnActive, dataPlane) }
+                    _state.update { it.copy(appUidProbe = result) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 探针本身失败: 没有结论可弹 (不留半成品), 用户可再点一次重试
+                } finally {
+                    probeInFlight.set(false)
+                }
             }
         }
 
@@ -545,27 +621,58 @@ class DomainStatsViewModel
             _state.update { it.copy(message = null) }
         }
 
-        /** 按当前 query/filter/sort 重建展示行; **只在 Default 线程调用**。 */
+        /**
+         * 在 [allRowsLock] 内完成"代际检查 + 替换 [allRows]"。返回 false = 本次数据请求已被更新的
+         * 请求 (再刷新/清空) 超越, 调用方必须放弃发布 —— 旧的快照不能再落进缓存。
+         */
+        private fun replaceAllRowsIfCurrent(
+            generation: Long,
+            rows: List<DomainStatSnapshot>,
+        ): Boolean =
+            synchronized(allRowsLock) {
+                if (dataGeneration.get() != generation) {
+                    false
+                } else {
+                    allRows = rows
+                    true
+                }
+            }
+
+        /**
+         * 按当前 query/filter/sort 重建展示行; **只在 Default 线程调用**。
+         *
+         * [generation] 是发布请求的代际 ([publishGeneration]): 计算完成后如果已有更新的请求
+         * (之后再刷新/排序/搜索/解析/清空), 本次结果直接丢弃 —— 否则慢的旧任务会用旧 rows/total
+         * 覆盖新结果。state 在 `update` 内重新读取, 本次没有显式给出的字段沿用**当时的**最新值。
+         */
         private fun publishRows(
-            total: Int = _state.value.total,
-            trimmed: Long = _state.value.trimmed,
-            loading: Boolean = _state.value.loading,
+            generation: Long,
+            total: Int? = null,
+            trimmed: Long? = null,
+            loading: Boolean? = null,
         ) {
+            // 已被更新的请求超越: 连排序/筛选都不必做 (20000 行排序在 packetLoop 之外, 但也不该白做)
+            if (publishGeneration.get() != generation) return
             val current = _state.value
             val filtered = allRows.filter { matchesFilter(it, current.query, current.filter) }
             val sorted = sortRows(filtered, current.sort)
             val labels = resolveAppLabels(sorted)
-            _state.update {
-                it.copy(
-                    rows = sorted,
-                    appLabels = labels,
-                    total = total,
-                    cap = store.maxDomains,
-                    trimmed = trimmed,
-                    loading = loading,
-                )
+            _state.update { latest ->
+                if (publishGeneration.get() != generation) {
+                    latest
+                } else {
+                    latest.copy(
+                        rows = sorted,
+                        appLabels = labels,
+                        total = total ?: latest.total,
+                        cap = store.maxDomains,
+                        trimmed = trimmed ?: latest.trimmed,
+                        loading = loading ?: latest.loading,
+                    )
+                }
             }
-            publishMarks()
+            // chip 状态只由最新一次发布刷新 —— 老任务不能把 marks 退回旧成员关系
+            if (publishGeneration.get() == generation) publishMarks()
         }
 
         /**

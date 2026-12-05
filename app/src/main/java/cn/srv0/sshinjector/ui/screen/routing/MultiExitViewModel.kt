@@ -241,12 +241,15 @@ class MultiExitViewModel
             name: String,
             updateRules: Boolean,
         ) {
-            val from =
-                mutableState.value.exits
-                    .firstOrNull { it.exit.id == id }
-                    ?.exit
-                    ?.name
-                    ?: return
+            val row = mutableState.value.exits.firstOrNull { it.exit.id == id } ?: return
+            val from = row.exit.name
+            // 出口名就是运行时键: 还有活跃连接时改名, 正在跑的 SSH 池会变成孤儿 (新键收不到
+            // 关闭/健康通知, 旧键被删) —— 列表已禁用入口, 这里兜住"对话框打开期间新连接建立"
+            // 的窗口 (对话框里的行数据是打开那一刻的快照)。
+            if (isExitBusy(from)) {
+                mutableState.update { it.copy(message = MSG_RENAME_FAILED) }
+                return
+            }
             viewModelScope.launch {
                 val result = exitMutationMutex.withLock { proxyExitRepository.rename(id, name) }
                 if (result.isFailure) {
@@ -294,6 +297,12 @@ class MultiExitViewModel
                 // 该出口可能还握着 SSH 池: 新连接已不再派发, 空闲后回收 (与"禁用"同一条路径)
                 vpnController.onExitDisabled(row.exit.name)
             }
+        }
+
+        /** 出口是否有活跃连接 (与列表行同源: [TunnelManager.exitsState] 的不可变快照)。 */
+        private fun isExitBusy(name: String): Boolean {
+            val exits = tunnelManager.exitsState.value
+            return exits.any { it.id == name && it.activeConnections > 0 }
         }
 
         /** 规则文本的读-改-写: 走 [RoutingRuleEditor.editText] 的互斥锁, 避免与规则页/统计页互相覆盖。 */

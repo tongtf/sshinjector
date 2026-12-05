@@ -60,6 +60,7 @@ import cn.srv0.sshinjector.ui.viewmodel.InstalledAppUi
 import cn.srv0.sshinjector.ui.viewmodel.ResourceProfileViewModel
 import cn.srv0.sshinjector.ui.viewmodel.ResourceUiState
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * 资源与用量 (P0-P3): 档位 / 分类配额 / 应用用量与推荐。
@@ -296,14 +297,18 @@ fun ResourceProfileScreen(
             onDismiss = { picking = false },
             onPick = { app ->
                 picking = false
+                // 已有限制的应用必须带出当前值, 否则对话框以空白打开, 保存时 clearCap=true 会把手动覆盖抹掉
+                val existing = state.appLimits.firstOrNull { it.uid == app.uid }
+                val cap = state.appCaps[app.uid] ?: existing?.maxConns ?: -1
                 editing =
-                    AppLimitUi(
-                        uid = app.uid,
-                        label = app.label,
-                        category = null,
-                        autoCategory = viewModel.autoCategoryOf(app.uid),
-                        maxConns = -1,
-                    )
+                    existing?.copy(label = app.label, maxConns = cap)
+                        ?: AppLimitUi(
+                            uid = app.uid,
+                            label = app.label,
+                            category = null,
+                            autoCategory = viewModel.autoCategoryOf(app.uid),
+                            maxConns = cap,
+                        )
             },
         )
     }
@@ -361,8 +366,8 @@ private fun AppLimitDialog(
     onSave: (AppCategory?, Int, Boolean, Boolean) -> Unit,
     onDelete: () -> Unit,
 ) {
-    var category by remember { mutableStateOf(limit.category) }
-    var conns by remember { mutableStateOf(if (limit.maxConns > 0) limit.maxConns.toString() else "") }
+    var category by remember(limit.uid) { mutableStateOf(limit.category) }
+    var conns by remember(limit.uid) { mutableStateOf(if (limit.maxConns > 0) limit.maxConns.toString() else "") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(limit.label) },
@@ -626,16 +631,22 @@ private fun LabeledSlider(
     step: Int,
     onChange: (Int) -> Unit,
 ) {
+    val lo = minOf(range.first, range.last)
+    val hi = maxOf(range.first, range.last)
+    val clamped = value.coerceIn(lo, hi)
+    // 拖动期间只改本地值 (立即反馈), 松手才落库 —— 否则 DataStore/Room 每帧写一次 (~60/s)
+    var drag by remember(clamped, lo, hi) { mutableStateOf(clamped) }
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = MaterialTheme.typography.bodyMedium)
-            Text("$value", style = MaterialTheme.typography.bodyMedium)
+            Text("$drag", style = MaterialTheme.typography.bodyMedium)
         }
         Slider(
-            value = value.toFloat(),
-            onValueChange = { onChange(it.toInt()) },
-            valueRange = range.first.toFloat()..range.last.toFloat(),
-            steps = ((range.last - range.first) / step).coerceAtLeast(0) - 1,
+            value = drag.coerceIn(lo, hi).toFloat(),
+            onValueChange = { drag = it.roundToInt().coerceIn(lo, hi) },
+            onValueChangeFinished = { if (drag != value) onChange(drag) },
+            valueRange = sliderRange(lo, hi),
+            steps = sliderSteps(lo, hi, step),
         )
     }
 }
@@ -647,18 +658,42 @@ private fun CategoryRow(
     maxPercent: Int,
     onChange: (Int) -> Unit,
 ) {
+    val lo = CategoryQuotaMath.MIN_PERCENT
+    val hi = maxPercent.coerceAtLeast(lo)
+    val clamped = percent.coerceIn(lo, hi)
+    var drag by remember(clamped, lo, hi) { mutableStateOf(clamped) }
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(stringResource(categoryLabel(category)), style = MaterialTheme.typography.bodyMedium)
-            Text("$percent%", style = MaterialTheme.typography.bodyMedium)
+            Text("$drag%", style = MaterialTheme.typography.bodyMedium)
         }
         Slider(
-            value = percent.coerceIn(5, maxPercent).toFloat(),
-            onValueChange = { onChange(it.toInt()) },
-            valueRange = 5f..maxPercent.toFloat(),
-            steps = ((maxPercent - 5) / 5 - 1).coerceAtLeast(0),
+            value = drag.coerceIn(lo, hi).toFloat(),
+            onValueChange = { drag = it.roundToInt().coerceIn(lo, hi) },
+            onValueChangeFinished = { if (drag != percent) onChange(drag) },
+            valueRange = sliderRange(lo, hi),
+            steps = sliderSteps(lo, hi, CategoryQuotaMath.MIN_PERCENT),
         )
     }
+}
+
+/** steps 不能为负: 区间放不下一个步长时退化为连续滑动。 */
+private fun sliderSteps(
+    lo: Int,
+    hi: Int,
+    step: Int,
+): Int {
+    if (step <= 0 || hi <= lo) return 0
+    return ((hi - lo) / step - 1).coerceAtLeast(0)
+}
+
+/** valueRange 必须 start < end (Slider 内部按区间宽度做除法), 单值区间扩成最小可用区间。 */
+private fun sliderRange(
+    lo: Int,
+    hi: Int,
+): ClosedFloatingPointRange<Float> {
+    val start = lo.toFloat()
+    return start..(if (hi > lo) hi.toFloat() else start + 1f)
 }
 
 @Composable

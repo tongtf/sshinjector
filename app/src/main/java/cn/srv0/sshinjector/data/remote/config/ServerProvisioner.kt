@@ -142,7 +142,17 @@ class ServerProvisioner
                 exec(login, sudoPrefix, "rm -f $scriptPath")
                 return ServerProvisioning.Outcome.Failed(Step.UPLOAD_PUBKEY, "公钥格式非法")
             }
-            exec(login, sudoPrefix, "cat > $pubKeyPath", publicKey.toByteArray(Charsets.UTF_8))
+            // 上传公钥的 exec 结果必须检查: 上传失败 (连接断/权限拒绝) 时若继续执行脚本,
+            // 脚本读到空/缺失的公钥文件, 最终只会报出一个误导性的 EXECUTE_SCRIPT 失败。
+            val pubKeyUpload = exec(login, sudoPrefix, "cat > $pubKeyPath", publicKey.toByteArray(Charsets.UTF_8))
+            if (pubKeyUpload.exitCode != 0) {
+                Log.e(tag, "pubkey upload failed: exit=${pubKeyUpload.exitCode} ${pubKeyUpload.stderr}")
+                exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath")
+                return ServerProvisioning.Outcome.Failed(
+                    Step.UPLOAD_PUBKEY,
+                    pubKeyUpload.stderr.ifBlank { "上传公钥失败 (exit ${pubKeyUpload.exitCode})" },
+                )
+            }
 
             step(emit, Step.EXECUTE_SCRIPT)
             val run = exec(login, sudoPrefix, "sh $scriptPath $pubKeyPath")
@@ -156,15 +166,15 @@ class ServerProvisioner
             }
 
             step(emit, Step.VERIFY)
-            val verify =
-                exec(
-                    login,
-                    sudoPrefix,
-                    "id ${ServerProvisioning.TUNNEL_ACCOUNT} && (" +
-                        "grep -c 'Match User ${ServerProvisioning.TUNNEL_ACCOUNT}' " +
-                        "/etc/ssh/sshd_config || " +
-                        "test -f /etc/dropbear/sshinjector.configured)",
-                )
+            // 整个验证必须整体跑在 sudoPrefix 下: 旧实现只把 sudo 前缀加在 `id` 上,
+            // `&&` 之后的 grep/test 以普通用户身份执行, 读 /etc/ssh/sshd_config 权限不足时
+            // 会把一个已正确配置的服务器误判成 VERIFY 失败。用 `sh -c "..."` 包住整段,
+            // exec() 的 sudoPrefix 便作用于整条命令 (同时保留 dropbear marker 检查)。
+            val verifyBody =
+                "id ${ServerProvisioning.TUNNEL_ACCOUNT} && (" +
+                    "grep -c 'Match User ${ServerProvisioning.TUNNEL_ACCOUNT}' /etc/ssh/sshd_config || " +
+                    "test -f /etc/dropbear/sshinjector.configured)"
+            val verify = exec(login, sudoPrefix, "sh -c \"$verifyBody\"")
             if (verify.exitCode != 0) {
                 exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath")
                 return ServerProvisioning.Outcome.Failed(Step.VERIFY, "配置验证失败: ${verify.stderr}")

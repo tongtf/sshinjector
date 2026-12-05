@@ -340,6 +340,10 @@ private fun ExitRow(
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    // 活跃连接 > 0 时禁止改名/删除: 改名会更换运行时键 (= 出口名), 正在跑的 SSH 池再也不会
+    // 收到关闭/健康通知 (成孤儿); 删除同理。运行态快照已经带了连接数, 直接拿它当闸门。
+    val activeConnections = row.runtime?.activeConnections ?: 0
+    val editable = activeConnections == 0
     Row(
         modifier =
             Modifier
@@ -368,10 +372,16 @@ private fun ExitRow(
                             },
                     )
                     if (runtime.activeConnections > 0) {
+                        // 这个计数同时是改名/删除被禁用的原因: 保持可见并高亮, 否则用户只会看到两个灰按钮
                         Text(
                             " · " + stringResource(R.string.multi_exit_runtime_conns, runtime.activeConnections),
                             fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color =
+                                if (editable) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.tertiary
+                                },
                         )
                     }
                     if (runtime.failTotal > 0) {
@@ -385,10 +395,10 @@ private fun ExitRow(
             }
         }
         Switch(checked = row.exit.enabled, onCheckedChange = onToggle)
-        IconButton(onClick = onRename) {
+        IconButton(onClick = onRename, enabled = editable) {
             Icon(Icons.Default.Edit, contentDescription = stringResource(R.string.multi_exit_rename))
         }
-        IconButton(onClick = onDelete) {
+        IconButton(onClick = onDelete, enabled = editable) {
             Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.multi_exit_delete))
         }
     }
@@ -471,6 +481,15 @@ private fun AddExitDialog(
     var serverId by remember { mutableStateOf(servers.firstOrNull()?.id ?: 0L) }
     var expanded by remember { mutableStateOf(false) }
     val nameOk = ExitId.isValid(name)
+
+    // 服务器列表是异步到达的 (Room 查询 + 解密), 对话框可能在它还空的时候就打开了:
+    // 只在进入时取一次 firstOrNull() 会让选中项永远停在 0 ("—") 且确认按钮一直禁用。
+    // 列表变化后重新校准: 当前选中项失效/未选中就自动选第一台, 用户的手动选择保持不变。
+    LaunchedEffect(servers) {
+        if (servers.none { it.id == serverId }) {
+            serverId = servers.firstOrNull()?.id ?: 0L
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,

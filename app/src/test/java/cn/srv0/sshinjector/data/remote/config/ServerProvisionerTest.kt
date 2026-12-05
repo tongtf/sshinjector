@@ -134,6 +134,59 @@ class ServerProvisionerTest {
         }
 
     @Test
+    fun `script upload failure is not reported as tampering`() =
+        runBlocking {
+            val executor =
+                mockExecutor { cmd, _ ->
+                    when {
+                        cmd == "id -u" -> ExecResult(0, "0\n", "")
+                        cmd.contains("sha256sum") && cmd.contains("cat > /tmp/sshinjector_setup_") ->
+                            ExecResult(-1, "", "connection lost")
+                        cmd.startsWith("rm -f") -> ExecResult(0, "", "")
+                        else -> ExecResult(0, "", "")
+                    }
+                }
+            provisioner = ServerProvisioner(Mockito.mock(android.content.Context::class.java), executor)
+            provisioner.scriptLoader = { scriptContent }
+
+            val finished =
+                provisioner
+                    .provision(login, validPubKey)
+                    .toList()
+                    .filterIsInstance<ServerProvisioning.ProvisionEvent.Finished>()
+                    .last()
+            val failed = finished.outcome as ServerProvisioning.Outcome.Failed
+            assertEquals(ServerProvisioning.Step.UPLOAD_SCRIPT, failed.step)
+        }
+
+    @Test
+    fun `public key upload failure is reported before executing the script`() =
+        runBlocking {
+            val executor =
+                mockExecutor { cmd, _ ->
+                    when {
+                        cmd == "id -u" -> ExecResult(0, "0\n", "")
+                        cmd.contains("sha256sum") && cmd.contains("cat > /tmp/sshinjector_setup_") ->
+                            ExecResult(0, "${sha256(scriptContent)}  /tmp/sshinjector_setup_hash.sh\n", "")
+                        cmd.startsWith("cat > /tmp/sshinjector_pubkey") -> ExecResult(-1, "", "disk full")
+                        cmd.startsWith("rm -f") -> ExecResult(0, "", "")
+                        else -> ExecResult(0, "", "")
+                    }
+                }
+            provisioner = ServerProvisioner(Mockito.mock(android.content.Context::class.java), executor)
+            provisioner.scriptLoader = { scriptContent }
+
+            val finished =
+                provisioner
+                    .provision(login, validPubKey)
+                    .toList()
+                    .filterIsInstance<ServerProvisioning.ProvisionEvent.Finished>()
+                    .last()
+            val failed = finished.outcome as ServerProvisioning.Outcome.Failed
+            assertEquals(ServerProvisioning.Step.UPLOAD_PUBKEY, failed.step)
+        }
+
+    @Test
     fun `tampered script detected remotely`() =
         runBlocking {
             val executor =

@@ -31,6 +31,18 @@ private const val MAX_CONNECTIONS = ConnectionBudget.DEFAULT_LIMIT
 /** 握手期 (未进 Relaying) 空闲超时: 未认证连接 3s 即回收, 不给 10s 的资源占用窗口。 */
 private const val UNAUTHENTICATED_TIMEOUT_MS = 3000L
 
+/**
+ * 握手总时长绝对上限 (从连接建立起算, 独立于 [Socks5Connection] 的 activity)。
+ *
+ * 只靠 activity 超时会有一个洞: 本地任意应用可以每 <3s 滴 1 字节不断刷新 lastActivity,
+ * 让未认证连接无限占住一个 MAX_CONNECTIONS 名额 (本地 DoS)。这里给"握手/认证/请求"三个阶段
+ * 一个与活动无关的死线; 到期回明确的 SOCKS 拒绝码再关闭。
+ *
+ * 不含 Connecting: 该阶段本地读已被按下 (不会再有 drip), 且 SSH direct-tcpip 建连实测可达
+ * 4s+, 由 connectionTimeoutMs 的 stall 预算单独覆盖, 不能被这里提前砍掉。
+ */
+private const val HANDSHAKE_ABSOLUTE_TIMEOUT_MS = 10_000L
+
 /** 连接数超限的节流日志键。 */
 private const val THROTTLE_KEY_CONN_LIMIT = "本地代理连接数超限"
 
@@ -467,6 +479,11 @@ private class Socks5Connection(
     // 直写 channel 的互斥: eventLoop handleWrite 与 sshIoDispatcher 的 sendReplyAndClose
     // (connectToTarget 失败路径) 并发直写同一 SocketChannel 时串行化, 避免字节交错
     private val writeLock = Any()
+
+    // eventLoop (handleAccept) 写入, sshIoDispatcher / 回程 / 超时线程读取, close() 还会置 null:
+    // 必须是 @Volatile, 否则跨线程可能读到陈旧的 null/失效 key, 静默跳过 OP_READ 的暂停/恢复
+    // (连接此后再也不会被读) 或漏置 OP_WRITE。使用点一律先取本地快照, 避免检查后又被 close() 清空。
+    @Volatile
     internal var selectionKey: SelectionKey? = null
     internal var tunCallbackKey: Int = 0
     internal var pendingTunCallbacksRef: ConcurrentHashMap<Int, (ByteArray, Int, Int) -> Unit>? = null
@@ -558,7 +575,7 @@ private class Socks5Connection(
             // 检查超时
             if (checkTimeout()) {
                 Log.w("Socks5Proxy", "[conn=$id] handleRead: timeout, closing")
-                close()
+                closeOnTimeout()
                 return
             }
 
@@ -1217,17 +1234,20 @@ private class Socks5Connection(
         offset: Int,
         length: Int,
     ) {
+        // 本地快照: selectionKey 可能被 close() 并发置 null, 反复读字段会在 check 与 use
+        // 之间变化 (stale/null → 静默走直写分支, 错过 OP_WRITE 置位 = 应答永远不写出)。
+        val sk = selectionKey
         try {
-            if (selectionKey != null && selectionKey!!.isValid) {
+            if (sk != null && sk.isValid) {
                 // Queue the reply for writing
                 pendingWrites.add(ByteBuffer.wrap(data, offset, length))
                 // 与 handleWrite (eventLoop) 并发修改 interestOps, 加锁避免 RMW 丢失位
                 synchronized(backpressureLock) {
-                    selectionKey!!.interestOps(selectionKey!!.interestOps() or SelectionKey.OP_WRITE)
+                    sk.interestOps(sk.interestOps() or SelectionKey.OP_WRITE)
                 }
                 // 唤醒阻塞中的 selector, 避免跨线程 interestOps 修改后写入延迟
                 try {
-                    selectionKey!!.selector().wakeup()
+                    sk.selector().wakeup()
                 } catch (e: Exception) {
                     VpnController.appLogThrottled(
                         "本地代理唤醒失败 · ${targetForLog()} — ${e.message}",
@@ -1452,20 +1472,32 @@ private class Socks5Connection(
 
     /**
      * 检查连接超时
+     *
+     * activity 超时判"卡住不动"(lastActivity 每读/写都刷新); 握手阶段额外叠加一条
+     * [HANDSHAKE_ABSOLUTE_TIMEOUT_MS] 绝对死线 —— 否则 drip 式客户端 (每 <3s 1 字节)
+     * 能靠续命 lastActivity 无限占用 MAX_CONNECTIONS 名额。
+     *
      * @return true 表示已超时，应关闭连接
      */
     private fun checkTimeout(): Boolean {
         val now = System.currentTimeMillis()
         val elapsed = now - lastActivity
+        // 绝对握手死线: 从连接建立起算, 与任何活动无关。
+        val handshakeExpired = now - openedAt > HANDSHAKE_ABSOLUTE_TIMEOUT_MS
 
         return when (state) {
             SocksState.Handshake, SocksState.AuthMethods -> {
                 // 认证前阶段: 连接可能来自任意同设备应用, 3s 未完成协商即回收,
                 // 不给未认证连接 10s 的资源占用窗口 (每条 32KB buffer + 协程)
-                elapsed > UNAUTHENTICATED_TIMEOUT_MS
+                elapsed > UNAUTHENTICATED_TIMEOUT_MS || handshakeExpired
             }
-            SocksState.Request, SocksState.Connecting -> {
-                // 认证后的 CONNECT 在等 SSH direct-tcpip 通道 (实测可达 4s+), 保留完整预算
+            SocksState.Request -> {
+                // 认证后、CONNECT 请求未齐: 同样受绝对死线约束 (drip 可续命 activity)
+                elapsed > connectionTimeoutMs || handshakeExpired
+            }
+            SocksState.Connecting -> {
+                // 已在等 SSH direct-tcpip 通道 (实测可达 4s+), 只按 stall 判; 此时本地读
+                // 已按下, 不存在 drip 占位, 绝对死线不参与 (否则会砍掉合法的慢建连)
                 elapsed > connectionTimeoutMs
             }
             SocksState.Relaying -> {
@@ -1473,6 +1505,19 @@ private class Socks5Connection(
                 elapsed > idleTimeoutMs
             }
             else -> false
+        }
+    }
+
+    /**
+     * 超时收尾: 握手/认证阶段回与 processHandshake/processAuthMethods 一致的拒绝码再关闭,
+     * 别让客户端只看到一个按不上号的 EOF; 其余阶段保持原有 close() 语义。
+     */
+    private fun closeOnTimeout() {
+        when (state) {
+            SocksState.Handshake -> sendReplyAndClose(byteArrayOf(0x05, 0xFF.toByte()))
+            SocksState.AuthMethods -> sendReplyAndClose(byteArrayOf(0x01, 0x01))
+            SocksState.Request -> sendErrorReplyAndClose(0x05)
+            else -> close()
         }
     }
 
@@ -1489,7 +1534,7 @@ private class Socks5Connection(
                     reportZeroReturnIfNeeded()
                     if (state != SocksState.Closed && checkTimeout()) {
                         Log.w("Socks5Proxy", "Connection $id timed out (state=$state)")
-                        close()
+                        closeOnTimeout()
                         break
                     }
                 }
