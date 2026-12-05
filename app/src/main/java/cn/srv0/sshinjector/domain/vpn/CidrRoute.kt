@@ -14,11 +14,14 @@ data class CidrRoute(
     val prefixLength: Int,
 ) {
     /**
-     * 预编译的网段字节。`InetAddress.address` 每次调用都会克隆一个 ByteArray —— 数据面热路径
-     * 会对**每条**排除路由取一次, 排除规则有 N 条就是 N 次分配/包。构造时取一次即可。
+     * 预编译的网段字节。数据面热路径会对**每条**排除路由取一次 —— 构造时取一次即可,
+     * 避免每包重复访问 [InetAddress] 并复制。
+     *
+     * **必须 `copyOf()`**: 直接持有 `network.address` 会与 [InetAddress] 共享同一个可变
+     * ByteArray, 任何持有者改写它都会静默改掉匹配语义 ([matches] / [matchesRaw] 都读它)。
      * 放在类体内 (而非构造参数) 以免影响 data class 的 equals/hashCode 语义。
      */
-    val networkBytes: ByteArray = network.address
+    val networkBytes: ByteArray = network.address.copyOf()
 
     companion object {
         /**

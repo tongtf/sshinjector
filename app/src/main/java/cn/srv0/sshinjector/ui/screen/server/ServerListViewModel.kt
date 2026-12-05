@@ -12,6 +12,7 @@ import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.vpn.SshVpnService
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -39,6 +40,13 @@ class ServerListViewModel
         private val _servers = MutableStateFlow<List<ServerConfig>>(emptyList())
         val servers = _servers.asStateFlow()
 
+        /**
+         * 首次 [ServerRepository.allServersFlow] 发射 (或加载失败) 之前为 true。
+         * `servers` 的初值就是空列表, 没有这个标志时首帧会误显示"没有服务器"空态。
+         */
+        private val _loading = MutableStateFlow(true)
+        val loading = _loading.asStateFlow()
+
         private val _connectingServerId = MutableStateFlow<Long?>(null)
         val connectingServerId = _connectingServerId.asStateFlow()
 
@@ -62,7 +70,20 @@ class ServerListViewModel
 
         init {
             viewModelScope.launch {
-                serverRepository.allServersFlow.collect { _servers.value = it }
+                try {
+                    serverRepository.allServersFlow.collect {
+                        _servers.value = it
+                        _loading.value = false
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("ServerListViewModel", "Failed to load servers: ${e.message}", e)
+                    _error.tryEmit("加载服务器列表失败: ${e.message}")
+                } finally {
+                    // 正常结束 / 失败 / 取消都不会让 UI 永远停在转圈状态
+                    _loading.value = false
+                }
             }
             viewModelScope.launch {
                 vpnController.vpnState.collect { state ->

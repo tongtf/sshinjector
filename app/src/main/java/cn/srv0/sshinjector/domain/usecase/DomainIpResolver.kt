@@ -57,16 +57,23 @@ class DomainIpResolver
             domain: String,
             useRemote: Boolean,
         ): DomainResolveResult {
+            // 两条腿必须吃**同一份**规范化后的名字: 本地腿 (`resolveLocally`) 自己会 trim 尾点,
+            // 远端腿的 `RemoteLookup.isValidHost` 却把尾点当非法字符 —— 不统一时 "example.com."
+            // 会拿到一条误导性的 `域名不合法 (拒绝查询)` 回退记录 (看似远端坏了, 其实只是名字形态)。
+            val host = normalizeHost(domain)
             if (useRemote) {
-                val remote = tryRemote(domain)
+                val remote = tryRemote(host)
                 if (remote != null) return DomainResolveResult(remote, ResolvePath.REMOTE)
             }
-            val ips = withContext(Dispatchers.IO) { dnsInterceptor.resolveLocally(domain) }
+            val ips = withContext(Dispatchers.IO) { dnsInterceptor.resolveLocally(host) }
             return DomainResolveResult(
                 ips = ips,
                 path = if (useRemote) ResolvePath.LOCAL_FALLBACK else ResolvePath.LOCAL,
             )
         }
+
+        /** 统一名字形态: 去首尾空白 + 尾点 + 大小写 (DNS 大小写不敏感)。两腿共用。 */
+        private fun normalizeHost(raw: String): String = raw.trim().trimEnd('.').lowercase()
 
         /** 远端一次尝试; 返回 null = 不可用 (已记 INFO), 调用方回退本地。 */
         private suspend fun tryRemote(domain: String): List<String>? {

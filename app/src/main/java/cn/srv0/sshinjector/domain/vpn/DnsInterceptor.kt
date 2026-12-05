@@ -1025,26 +1025,45 @@ class DnsInterceptor
 
         /**
          * 处理来自远程 DNS 的响应
+         *
+         * **必须先解析并校验报文头** (QR 已置位 + header.id == queryId) 再动任何状态:
+         * 受保护 socket 上可能收到无关/伪造的应答, 只凭调用方传入的 queryId 就把它
+         * 当成该 pending 查询的答案, 会污染 DNS 缓存与真实 IP 映射。校验失败直接丢弃,
+         * 对应 pending 查询由 30s 超时清理兜底。
          */
         fun onDnsResponse(
             queryId: Int,
             responseData: ByteArray,
         ) {
-            val pending = pendingQueries.remove(queryId)
-            if (pending == null) {
-                // 会话切换时 resetSessionState 会清空 pendingQueries, 在途应答在这里被丢弃是常态,
-                // 不是故障 (WARN 会进"故障归因"并制造假噪声)。
-                Log.d(TAG, ">>> [DnsInterceptor] [$queryId] onDnsResponse: pending already cleared")
-                return
-            }
-            if (pending.generation != sessionGeneration.get()) {
-                // 跨会话应答: 旧 TUN 的 5-tuple, 投给新会话只会污染结果
-                Log.d(TAG, ">>> [DnsInterceptor] [$queryId] stale response from previous session dropped")
+            val response =
+                try {
+                    Message(responseData)
+                } catch (e: Exception) {
+                    // 空/损坏应答 (e.g. 查询失败路径的 ByteArray(0)): 仍是本查询的终态, 回 SERVFAIL
+                    takePendingQueryOrNull(queryId)?.let { pending ->
+                        Log.e(TAG, ">>> [DnsInterceptor] [$queryId] onDnsResponse 解析失败: ${e.message}", e)
+                        VpnController.appLogThrottled(
+                            "DNS 响应解析失败 — ${e.message}",
+                            level = LogLevel.WARNING,
+                            throttleKey = "DNS 响应解析失败",
+                        )
+                        sendErrorResponse(pending, Rcode.SERVFAIL)
+                    }
+                    return
+                }
+            val isResponse = response.header.getFlag(Flags.QR.toInt())
+            if (!isResponse || response.header.id != queryId) {
+                Log.d(
+                    TAG,
+                    ">>> [DnsInterceptor] [$queryId] 应答头部与在途查询不匹配 " +
+                        "(id=${response.header.id} qr=$isResponse), 已丢弃",
+                )
                 return
             }
 
+            val pending = takePendingQueryOrNull(queryId) ?: return
+
             try {
-                val response = Message(responseData)
                 val records = response.getSection(Section.ANSWER)
 
                 // 缓存结果 (真实 IP 应答固定直连标签)
@@ -1106,6 +1125,26 @@ class DnsInterceptor
                 // 发送 SERVFAIL
                 sendErrorResponse(pending, Rcode.SERVFAIL)
             }
+        }
+
+        /**
+         * 取出并校验在途查询 (remove 即消费); 会话已切换或已被清理时返回 null。
+         *
+         * 会话切换时 resetSessionState 会清空 pendingQueries, 在途应答在这里被丢弃是常态,
+         * 不是故障 (WARN 会进"故障归因"并制造假噪声)。
+         */
+        private fun takePendingQueryOrNull(queryId: Int): DnsPendingQuery? {
+            val pending = pendingQueries.remove(queryId)
+            if (pending == null) {
+                Log.d(TAG, ">>> [DnsInterceptor] [$queryId] onDnsResponse: pending already cleared")
+                return null
+            }
+            if (pending.generation != sessionGeneration.get()) {
+                // 跨会话应答: 旧 TUN 的 5-tuple, 投给新会话只会污染结果
+                Log.d(TAG, ">>> [DnsInterceptor] [$queryId] stale response from previous session dropped")
+                return null
+            }
+            return pending
         }
 
         /**

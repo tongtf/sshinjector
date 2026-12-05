@@ -33,11 +33,7 @@ class ResourceArbiter
             uid: Int,
         ): Boolean =
             synchronized(lock) {
-                val globalCap =
-                    limits.forcedMaxConnections
-                        .takeIf { it > 0 }
-                        ?.let { minOf(it, limits.limits.maxConnections) }
-                        ?: limits.limits.maxConnections
+                val globalCap = effectiveMaxConnections()
                 val total = activeByCategory.values.sum()
                 val catActive = activeByCategory[category] ?: 0
                 if (total >= globalCap) return false
@@ -88,8 +84,19 @@ class ResourceArbiter
         fun diagnostics(): String =
             synchronized(lock) {
                 AppCategory.entries.joinToString(" · ") { "${it.name.lowercase()} ${activeByCategory[it] ?: 0}" } +
-                    " · 合计 ${activeByCategory.values.sum()}/${limits.limits.maxConnections}"
+                    " · 合计 ${activeByCategory.values.sum()}/${effectiveMaxConnections()}"
             }
+
+        /**
+         * 准入真正使用的总连接上限 = `min(看门狗临时上限, 档位上限)` (临时上限 0 = 未收紧)。
+         * [diagnostics] 必须打印它而不是 `limits.limits.maxConnections`, 否则看门狗收紧期间
+         * "分类配额已满" 日志会写着一份准入根本没用到的上限。
+         */
+        private fun effectiveMaxConnections(): Int =
+            limits.forcedMaxConnections
+                .takeIf { it > 0 }
+                ?.let { minOf(it, limits.limits.maxConnections) }
+                ?: limits.limits.maxConnections
 
         private fun shareOf(
             quota: CategoryQuota,

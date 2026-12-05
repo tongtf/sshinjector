@@ -38,6 +38,7 @@ class ResourceLimits
         var appCaps: Map<Int, Int> = emptyMap()
             private set
 
+        @Synchronized
         fun setAppCaps(caps: Map<Int, Int>) {
             appCaps = caps
         }
@@ -50,6 +51,7 @@ class ResourceLimits
         var appCategories: Map<Int, AppCategory> = emptyMap()
             private set
 
+        @Synchronized
         fun setAppCategories(categories: Map<Int, AppCategory>) {
             appCategories = categories
         }
@@ -59,6 +61,7 @@ class ResourceLimits
         var manualAppUids: Set<Int> = emptySet()
             private set
 
+        @Synchronized
         fun setManualAppUids(uids: Set<Int>) {
             manualAppUids = uids
         }
@@ -68,6 +71,7 @@ class ResourceLimits
         var lastAutoSummary: String = ""
             private set
 
+        @Synchronized
         fun setAutoSummary(summary: String) {
             lastAutoSummary = summary
         }
@@ -80,11 +84,19 @@ class ResourceLimits
         var forcedMaxConnections: Int = 0
             private set
 
+        @Synchronized
         fun setForcedMax(limit: Int) {
             forcedMaxConnections = limit.coerceAtLeast(0)
         }
 
-        /** 应用一档配置; [quotas] 为空时用档位默认。 */
+        /**
+         * 应用一档配置; [quotas] 为空时用档位默认。
+         *
+         * [apply] / [applyQuotas] / [setForcedMax] 都是**读改写同一份 state** —— UI 手动应用
+         * 与 `AutoTuner` 自动优化并发时, 未加锁的 `state = state.copy(...)` 会互相覆盖
+         * (对方刚写入的档位/配额丢失)。统一用 `@Synchronized` 串行化写入。
+         */
+        @Synchronized
         fun apply(
             tier: ResourceTier,
             limits: ProfileLimits = tier.preset(),
@@ -94,14 +106,17 @@ class ResourceLimits
         }
 
         /** 只改分类配额 (设置页实时调整), 保留当前档位与容量参数。 */
+        @Synchronized
         fun applyQuotas(quotas: Map<AppCategory, CategoryQuota>) {
             state = state.copy(quotas = quotas)
         }
 
         /** 快照里用的短摘要: 目标 PSS 已由 `内存 PSS x/target` 表达, 这里不重复。 */
+        @Synchronized
         fun snapshotText(): String = "档位 ${state.tier.name.lowercase()} · 并发 ${state.limits.maxConnections}"
 
         /** 当前配置的一句话摘要 (连接日志用)。 */
+        @Synchronized
         fun summary(): String =
             "档位 ${state.tier.name.lowercase()} · 并发 ${state.limits.maxConnections} · " +
                 "目标 PSS ${state.limits.targetPssMb}MB"

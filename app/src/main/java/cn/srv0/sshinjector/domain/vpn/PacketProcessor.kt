@@ -1,7 +1,10 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import cn.srv0.sshinjector.ui.viewmodel.LogLevel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -72,10 +75,24 @@ class PacketProcessor
             statsScope.launch {
                 while (isActive) {
                     delay(STATS_FLUSH_INTERVAL_MS)
-                    stats.syncToFlows()
-                    // 域名统计的低频维护: 清超窗 + 超限淘汰 (maybeTrim 内部按 30s 门控, 这里每 100ms
-                    // 调一次几乎全是 no-op)。**绝不**放进任何逐包路径 —— 淘汰含 O(n log n) 排序。
-                    domainStats.maybeTrim(System.currentTimeMillis())
+                    // 单轮异常**绝不能**打死整个心跳: 否则统计与域名淘汰从此永久停更, 而隧道仍显示
+                    // "已连接" —— 无 adb 现场只表现为"页面数字不动", 没有任何可见迹象。
+                    // delay 留在 try 外: 取消必须原样传播, 不能被这里吞成"跳过一轮"。
+                    try {
+                        stats.syncToFlows()
+                        // 域名统计的低频维护: 清超窗 + 超限淘汰 (maybeTrim 内部按 30s 门控, 这里每 100ms
+                        // 调一次几乎全是 no-op)。**绝不**放进任何逐包路径 —— 淘汰含 O(n log n) 排序。
+                        domainStats.maybeTrim(System.currentTimeMillis())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // 静态 throttleKey: 动态文案 (含 message) 会让每条都成为新键, 节流失效。
+                        VpnController.appLogThrottled(
+                            "统计心跳异常 · 已跳过本轮 — ${e.javaClass.simpleName}: ${e.message}",
+                            level = LogLevel.WARNING,
+                            throttleKey = "统计心跳异常",
+                        )
+                    }
                 }
             }
         }

@@ -769,6 +769,7 @@ private fun AppUidProbeDialog(
     val copyLabel = stringResource(R.string.copy)
     val closeLabel = stringResource(R.string.close)
     val copiedLabel = stringResource(R.string.domain_stats_app_uid_probe_copied)
+    val copyFailedLabel = stringResource(R.string.dashboard_copy_failed)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.domain_stats_app_uid_probe)) },
@@ -783,10 +784,25 @@ private fun AppUidProbeDialog(
             TextButton(
                 onClick = {
                     // 走平台剪贴板 (与日志页/密钥页同一姿势), 不用已废弃的 LocalClipboardManager
-                    val clipboard =
-                        context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    clipboard?.setPrimaryClip(ClipData.newPlainText(copyLabel, text))
-                    Toast.makeText(context, copiedLabel, Toast.LENGTH_SHORT).show()
+                    val copied =
+                        try {
+                            val clipboard =
+                                context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            if (clipboard == null) {
+                                false
+                            } else {
+                                clipboard.setPrimaryClip(ClipData.newPlainText(copyLabel, text))
+                                true
+                            }
+                        } catch (_: Exception) {
+                            false
+                        }
+                    Toast
+                        .makeText(
+                            context,
+                            if (copied) copiedLabel else copyFailedLabel,
+                            Toast.LENGTH_SHORT,
+                        ).show()
                 },
             ) {
                 Text(copyLabel)

@@ -24,7 +24,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -43,6 +42,13 @@ data class LogEntry(
      * 有默认值: 既有构造点 (其它单测) 不必跟着改。
      */
     val domain: String? = null,
+    /**
+     * 单调递增的行号 —— 只服务 UI 的稳定 key。
+     *
+     * 时间戳是毫秒级, 同一毫秒内可以有多行 (数据面一次性打多条), 直接拿 timestamp 当 LazyColumn
+     * key 会重复; 用行号则天然唯一。默认值 0 让既有构造点 (其它单测) 不必跟着改。
+     */
+    val id: Long = 0L,
 )
 
 /**
@@ -89,6 +95,14 @@ class LogViewModel
         settingsDataStore: SettingsDataStore,
         private val limits: cn.srv0.sshinjector.domain.vpn.ResourceLimits,
     ) : ViewModel() {
+        // 有界环形缓冲, 保留 newest-last 语义: 逐行 append 只从队首淘汰一条, 不再做
+        // `list + entry` 与 `takeLast(cap)` 两次整表复制。StateFlow 仍发布**不可变快照**
+        // (UI 需要稳定不可变列表), 但复制只发生一次 (`toList()`)。
+        private val buffer = ArrayDeque<LogEntry>()
+
+        // 只在 viewModelScope (主线程) 内递增; 与 buffer 同线程, 不需要加锁
+        private var nextEntryId = 0L
+
         private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
         val entries = _entries.asStateFlow()
 
@@ -120,13 +134,15 @@ class LogViewModel
             viewModelScope.launch {
                 vpnController.logFlow.collect { line ->
                     if (line.timestamp < clearedAt) return@collect
+                    val cap = limits.limits.logUiMax
+                    if (cap <= 0) return@collect
                     // 域名解析与落列在同一次 collect 里完成: 解析失败 (null) 只表示该行没有一键入口
                     val domain = LogDomainParser.domainOf(line.message)
-                    _entries.update { list ->
-                        val next = list + LogEntry(line.timestamp, line.level, line.message, domain)
-                        val cap = limits.limits.logUiMax
-                        if (next.size > cap) next.takeLast(cap) else next
-                    }
+                    nextEntryId += 1
+                    buffer.addLast(LogEntry(line.timestamp, line.level, line.message, domain, nextEntryId))
+                    // 只淘汰队首: O(超限条数) 而不是 O(n) 的整表重排
+                    while (buffer.size > cap) buffer.removeFirst()
+                    _entries.value = buffer.toList()
                 }
             }
             viewModelScope.launch {
@@ -142,6 +158,7 @@ class LogViewModel
         fun clear() {
             clearedAt = System.currentTimeMillis()
             vpnController.clearLogs()
+            buffer.clear()
             _entries.value = emptyList()
         }
 

@@ -396,6 +396,35 @@ class DnsInterceptorTest {
      * 既不能进 `dnsCache`, 也不能建 `realIpToDomain` 映射 (旧 TUN 的 5-tuple)。
      */
     @Test
+    fun `response with a mismatched header id is dropped without consuming the pending query`() {
+        val dns = DnsInterceptor()
+        dns.seedPendingQueryForTest(queryId = 7100, qname = "id.example")
+
+        dns.onDnsResponse(7100, buildResponse("id.example", id = 7101))
+
+        assertEquals("错配 ID 不得取走在途查询", 1, dns.getStats().pendingQueries)
+        assertEquals("错配 ID 不得进缓存", 0, dns.getStats().cacheSize)
+    }
+
+    @Test
+    fun `response without the QR flag is dropped`() {
+        val dns = DnsInterceptor()
+        dns.seedPendingQueryForTest(queryId = 7102, qname = "qr.example")
+        val query = Message()
+        query.header.id = 7102
+        query.header.setFlag(Flags.RD.toInt())
+        query.addRecord(
+            Record.newRecord(Name.fromString("qr.example."), Type.A, DClass.IN),
+            Section.QUESTION,
+        )
+
+        dns.onDnsResponse(7102, query.toWire())
+
+        assertEquals("没有 QR 位的报文不是应答", 1, dns.getStats().pendingQueries)
+        assertEquals(0, dns.getStats().cacheSize)
+    }
+
+    @Test
     fun `stale session generation response is dropped before cache and mapping`() {
         val dns = DnsInterceptor()
         dns.resetSessionState()
@@ -403,7 +432,7 @@ class DnsInterceptorTest {
         // 模拟"上一会话发起、本会话才回来"的在途查询
         dns.seedPendingQueryForTest(queryId = 7001, qname = "stale.example", generation = current - 1)
         val ip = "93.184.216.34"
-        dns.onDnsResponse(7001, buildResponse("stale.example", listOf(aRecord("stale.example", ip))))
+        dns.onDnsResponse(7001, buildResponse("stale.example", listOf(aRecord("stale.example", ip)), id = 7001))
 
         assertEquals("跨会话应答不得入缓存", 0, dns.getStats().cacheSize)
         assertNull("跨会话应答不得建立真实 IP 映射", dns.lookupDomain(ip))
@@ -417,7 +446,7 @@ class DnsInterceptorTest {
         dns.resetSessionState()
         dns.seedPendingQueryForTest(queryId = 7002, qname = "fresh.example")
         val ip = "93.184.216.35"
-        dns.onDnsResponse(7002, buildResponse("fresh.example", listOf(aRecord("fresh.example", ip))))
+        dns.onDnsResponse(7002, buildResponse("fresh.example", listOf(aRecord("fresh.example", ip)), id = 7002))
 
         assertEquals("成功应答必须入缓存", 1, dns.getStats().cacheSize)
         assertEquals("真实 IP 必须映射回域名", "fresh.example", dns.lookupDomain(ip))
@@ -433,11 +462,11 @@ class DnsInterceptorTest {
         dns.resetSessionState()
 
         dns.seedPendingQueryForTest(queryId = 7003, qname = "servfail.example")
-        dns.onDnsResponse(7003, buildResponse("servfail.example", rcode = Rcode.SERVFAIL))
+        dns.onDnsResponse(7003, buildResponse("servfail.example", rcode = Rcode.SERVFAIL, id = 7003))
         assertEquals("SERVFAIL 不得缓存", 0, dns.getStats().cacheSize)
 
         dns.seedPendingQueryForTest(queryId = 7004, qname = "empty.example")
-        dns.onDnsResponse(7004, buildResponse("empty.example"))
+        dns.onDnsResponse(7004, buildResponse("empty.example", id = 7004))
         assertEquals("空 ANSWER 不得缓存", 0, dns.getStats().cacheSize)
     }
 
@@ -448,7 +477,7 @@ class DnsInterceptorTest {
         dns.resetSessionState()
         dns.seedPendingQueryForTest(queryId = 7005, qname = "session.example")
         val ip = "93.184.216.36"
-        dns.onDnsResponse(7005, buildResponse("session.example", listOf(aRecord("session.example", ip))))
+        dns.onDnsResponse(7005, buildResponse("session.example", listOf(aRecord("session.example", ip)), id = 7005))
         assertEquals("前置: 成功应答已入缓存", 1, dns.getStats().cacheSize)
 
         val generationBefore = dns.sessionGenerationForTest()
@@ -599,9 +628,10 @@ class DnsInterceptorTest {
         answers: List<Record> = emptyList(),
         rcode: Int = Rcode.NOERROR,
         qtype: Int = Type.A,
+        id: Int = 0x1234,
     ): ByteArray {
         val m = Message()
-        m.header.id = 0x1234
+        m.header.id = id
         m.header.setFlag(Flags.QR.toInt())
         m.header.rcode = rcode
         m.addRecord(Record.newRecord(Name.fromString("$qname."), qtype, DClass.IN, 0), Section.QUESTION)

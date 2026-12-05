@@ -362,12 +362,38 @@ object ExitRuleParser {
         return labels.all { DOMAIN_LABEL.matches(it) }
     }
 
+    /**
+     * 网段的**规范化键**: 先把前缀以外的宿主位全部归零, 再拼前缀长度。
+     *
+     * `203.0.113.0/24` 与 `203.0.113.9/24` 命中同一个网段, 但 `hostAddress` 会保留宿主位 ——
+     * 用原值做键时两条规则键不同, [RuleIssue.DUPLICATE_TARGET] 检测失效; 而 `RoutingTable`
+     * 是首条命中即返回, 于是第二条规则**静默永不生效** (用户以为改了出口, 实际还是第一条)。
+     *
+     * 纯函数 (IPv4/IPv6 同构): 前缀长度越界时收敛到合法范围, 不抛异常。
+     */
+    internal fun networkKey(route: CidrRoute): String {
+        val bytes = route.networkBytes
+        val prefix = route.prefixLength.coerceIn(0, bytes.size * 8)
+        val masked = bytes.copyOf()
+        val fullBytes = prefix / 8
+        if (fullBytes < masked.size) {
+            val remainingBits = prefix % 8
+            masked[fullBytes] =
+                if (remainingBits == 0) {
+                    0.toByte()
+                } else {
+                    (masked[fullBytes].toInt() and (0xFF shl (8 - remainingBits))).toByte()
+                }
+            for (i in fullBytes + 1 until masked.size) masked[i] = 0
+        }
+        return "${InetAddress.getByAddress(masked).hostAddress}/$prefix"
+    }
+
     private fun targetKey(rule: ExitRule): String =
         when (rule) {
             is ExitRule.App -> "app:${rule.pkg}:${rule.port ?: "*"}"
             is ExitRule.Domain -> "domain:${rule.suffix}:${rule.port ?: "*"}"
-            is ExitRule.Network ->
-                "net:${rule.route.network.hostAddress}/${rule.route.prefixLength}:${rule.port ?: "*"}"
+            is ExitRule.Network -> "net:${networkKey(rule.route)}:${rule.port ?: "*"}"
             is ExitRule.Default -> "default"
         }
 }

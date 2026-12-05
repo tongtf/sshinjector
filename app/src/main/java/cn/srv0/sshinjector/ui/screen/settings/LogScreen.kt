@@ -260,7 +260,14 @@ fun LogScreen(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    items(display) { entry ->
+                    items(items = display, key = { it.id }) { entry ->
+                        // 时间戳格式化只在该行变化时算一次: LazyColumn 每帧重组不能每条都跑
+                        // SimpleDateFormat + Date 分配 (日志页一次可见十几行, 追加一行会重组整屏)。
+                        val line =
+                            remember(entry, lineFormat) {
+                                "${lineFormat.format(Date(entry.timestamp))} " +
+                                    "[${entry.level.name}] ${entry.message}"
+                            }
                         val domain = entry.domain
                         // 原来是整行一个 Text; 改成 Row 后仍保留 monospace/级别颜色/自动换行:
                         // 文本占余下宽度 (weight(1f)), 按钮只在"有域名且存在可选出口"时出现
@@ -273,9 +280,7 @@ fun LogScreen(
                             verticalAlignment = Alignment.Top,
                         ) {
                             Text(
-                                text =
-                                    "${lineFormat.format(Date(entry.timestamp))} " +
-                                        "[${entry.level.name}] ${entry.message}",
+                                text = line,
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
                                 color = logLevelColor(entry.level),

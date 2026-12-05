@@ -68,6 +68,7 @@ fun ServerListScreen(
     viewModel: ServerListViewModel = hiltViewModel(),
 ) {
     val servers by viewModel.servers.collectAsState()
+    val loading by viewModel.loading.collectAsState()
     val connectingServerId by viewModel.connectingServerId.collectAsState()
     val connectedServerId by viewModel.connectedServerId.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -144,7 +145,18 @@ fun ServerListScreen(
             )
         },
     ) { innerPadding ->
-        if (servers.isEmpty()) {
+        if (loading) {
+            // 首帧 servers 还是空列表, 先转圈, 避免闪一下"没有服务器"空态
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator()
+            }
+        } else if (servers.isEmpty()) {
             Box(
                 modifier =
                     Modifier

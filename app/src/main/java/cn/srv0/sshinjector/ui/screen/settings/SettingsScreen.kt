@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -96,6 +97,16 @@ fun SettingsScreen(
     var showLicenseDialog by remember { mutableStateOf(false) }
     var showMtuInput by remember { mutableStateOf(false) }
     var showKeepAliveInput by remember { mutableStateOf(false) }
+    // 滑杆位置只在本地状态里跟手, 松手 (onValueChangeFinished) 才落 DataStore ——
+    // 旧实现每帧拖拽 (~60/s) 都 DataStore.edit + 重组。
+    var mtuSliderPosition by remember { mutableFloatStateOf((mtu ?: 1500).toFloat()) }
+    var keepAliveSliderPosition by remember { mutableFloatStateOf((keepAlive ?: 30).toFloat()) }
+    LaunchedEffect(mtu) {
+        mtuSliderPosition = (mtu ?: 1500).coerceIn(576, 1500).toFloat()
+    }
+    LaunchedEffect(keepAlive) {
+        keepAliveSliderPosition = (keepAlive ?: 30).coerceIn(0, 3600).toFloat()
+    }
     // probe URL 草稿: 只在失焦/初始时与存储同步 — 旧实现每敲一键写一次 DataStore 且立即
     // 生效, 半截 URL 会让 ConnectivityProber 误判 invalid endpoint → 2 连败降级显示"连接异常"
     var probeDraft by rememberSaveable { mutableStateOf(probeUrl ?: "") }
@@ -237,13 +248,16 @@ fun SettingsScreen(
 
             SettingsSection(stringResource(R.string.settings_network)) {
                 Text(
-                    stringResource(R.string.settings_mtu, mtu ?: 1500),
+                    stringResource(R.string.settings_mtu, mtuSliderPosition.toInt()),
                     fontSize = 14.sp,
                     modifier = Modifier.padding(start = 16.dp, top = 8.dp),
                 )
                 Slider(
-                    value = (mtu ?: 1500).toFloat(),
-                    onValueChange = { viewModel.setMtu(it.toInt()) },
+                    value = mtuSliderPosition,
+                    onValueChange = { mtuSliderPosition = it.coerceIn(576f, 1500f) },
+                    onValueChangeFinished = {
+                        viewModel.setMtu(mtuSliderPosition.toInt().coerceIn(576, 1500))
+                    },
                     valueRange = 576f..1500f,
                     steps = 0,
                     modifier =
@@ -261,13 +275,16 @@ fun SettingsScreen(
                 }
 
                 Text(
-                    stringResource(R.string.settings_keepalive, keepAlive ?: 30),
+                    stringResource(R.string.settings_keepalive, keepAliveSliderPosition.toInt()),
                     fontSize = 14.sp,
                     modifier = Modifier.padding(start = 16.dp, top = 8.dp),
                 )
                 Slider(
-                    value = (keepAlive ?: 30).toFloat(),
-                    onValueChange = { viewModel.setKeepAlive(it.toInt()) },
+                    value = keepAliveSliderPosition,
+                    onValueChange = { keepAliveSliderPosition = it.coerceIn(0f, 3600f) },
+                    onValueChangeFinished = {
+                        viewModel.setKeepAlive(keepAliveSliderPosition.toInt().coerceIn(0, 3600))
+                    },
                     valueRange = 0f..3600f,
                     steps = 0,
                     modifier =
