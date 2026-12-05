@@ -41,6 +41,26 @@
 | `domain/vpn/AdBlocker.kt:55` | IPv4 正则缺 `$`，`1.2.3.4.tracker.example.com` 会绕过拦截 | **误报**：Kotlin 的 `Regex.matches()` 要求整串匹配，不需要 `$`。 |
 | `domain/vpn/SessionTeardown.kt:40` | `CancellationException` 跳过剩余步骤，违反「清理链不得中途放弃」契约 | **误报**：契约明确「普通异常继续、取消原样上抛」，`SessionTeardownTest` 已锁定该语义。 |
 
+## 关于其余 200 条的口径修正
+
+初版把剩余 200 条写成「可维护性噪音，暂不处理」，**该说法不成立**：
+
+- 这 200 条里按 OCR 自己的分类是 **bug 104 / 性能 19 / 安全 6 / 可维护性 56 / 文档 11 / 风格 1 / 其它 3**，并非主要是可维护性问题。
+- 当时的实际依据只是：按 `severity` 一刀切（medium/low 视为低置信）+ 控制整理成本，**没有逐条验证**。
+- 抽样反证（均为 low，但看起来是真实正确性问题，尚未逐条核实）：
+  - `Socks5ProxyServer.kt:1475` — `startTimeoutChecker()` 被 eventLoop 与 sshIoDispatcher 并发调用，`timeoutCheckJob` 非 volatile、check-then-act 无锁。
+  - `Socks5ProxyServer.kt:378` — `tunCallbackKey` 直接用源端口，端口为 0 时所有连接共用键，回程回调/TargetEof 键碰撞。
+  - `TunWriter.kt:212` — `try` 同时包住写流与 `onWritten()` 回调；回调抛异常会把**已成功写入 TUN** 的包记成失败并二次触发失败回调。
+  - `UdpRelay.kt:164` — DNS 异常处已 `stats.addError()`，`processUdpPacket` 返回 false 后可能再次计数（重复计错）。
+  - `StageCounters.kt:66` — `reset()` 逐字段清零，与热路径 `incrementAndGet()` 之间非原子。
+  - `DataPlaneSnapshot.kt:109` — 计数器回退时 `up - prevUp` 未防护，可能出现负速率。
+  - `GfwListMatcher.kt:117` — 只去掉尾部 `^`，未处理 gfwlist 的尾部 `|` 锚，规则永远匹配不上。
+  - `ExitRuleParser.kt:125` — `TOO_MANY_RULES` 行号写死 `MAX_RULES + 1`，注释/空行会让 UI 标错行。
+  - `RoutingProbe.kt:47` — 粘贴 URL 只截 `/` 和 `?`，未截 `#`/userinfo。
+  - `AppUidProbe.kt:170` — `getLoopbackAddress()` 在 Android 上常返回 `::1`，与只绑 IPv4 的探测端口不匹配。
+
+修正后的口径：剩余 200 条应标记为**未验证**，而不是「已判定为噪音」；需第二轮按 `category=bug|security` + 关键字（race/leak/order/loss/null/exception/counter/key）筛选并逐条核实后再决定。
+
 ## 建议执行顺序
 
 1. **先修 A1/A2/A3**：数据损坏与通道泄漏，且都能用纯单测锁死；A1 补并发用例，A2 补粘连 IPv6 用例，A3 补异常路径通道释放断言。
