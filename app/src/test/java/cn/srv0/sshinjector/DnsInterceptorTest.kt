@@ -387,8 +387,95 @@ class DnsInterceptorTest {
         dns.clearPendingResponses()
     }
 
+    /**
+     * 会话代际 (2026-11-25): 上一会话发起的查询在新会话才回来时, 必须整条丢弃 ——
+     * 既不能进 `dnsCache`, 也不能建 `realIpToDomain` 映射 (旧 TUN 的 5-tuple)。
+     */
+    @Test
+    fun `stale session generation response is dropped before cache and mapping`() {
+        val dns = DnsInterceptor()
+        dns.resetSessionState()
+        val current = dns.sessionGenerationForTest()
+        // 模拟"上一会话发起、本会话才回来"的在途查询
+        dns.seedPendingQueryForTest(queryId = 7001, qname = "stale.example", generation = current - 1)
+        val ip = "93.184.216.34"
+        dns.onDnsResponse(7001, buildResponse("stale.example", listOf(aRecord("stale.example", ip))))
+
+        assertEquals("跨会话应答不得入缓存", 0, dns.getStats().cacheSize)
+        assertNull("跨会话应答不得建立真实 IP 映射", dns.lookupDomain(ip))
+        assertEquals("在途查询应已被取走 (remove-and-drop)", 0, dns.getStats().pendingQueries)
+    }
+
+    /** 当前代际的成功应答必须入缓存并建立 IP→域名映射 (反向表供 CONNECT/日志使用)。 */
+    @Test
+    fun `current generation NOERROR answer is cached and mapped to the domain`() {
+        val dns = DnsInterceptor()
+        dns.resetSessionState()
+        dns.seedPendingQueryForTest(queryId = 7002, qname = "fresh.example")
+        val ip = "93.184.216.35"
+        dns.onDnsResponse(7002, buildResponse("fresh.example", listOf(aRecord("fresh.example", ip))))
+
+        assertEquals("成功应答必须入缓存", 1, dns.getStats().cacheSize)
+        assertEquals("真实 IP 必须映射回域名", "fresh.example", dns.lookupDomain(ip))
+    }
+
+    /**
+     * 只缓存成功且有答案的应答: NXDOMAIN/SERVFAIL/空 ANSWER 若按 300s 缓存,
+     * 上游一次抖动会让域名在 5 分钟内一直"解析不到"。
+     */
+    @Test
+    fun `SERVFAIL and empty answers are not cached`() {
+        val dns = DnsInterceptor()
+        dns.resetSessionState()
+
+        dns.seedPendingQueryForTest(queryId = 7003, qname = "servfail.example")
+        dns.onDnsResponse(7003, buildResponse("servfail.example", rcode = Rcode.SERVFAIL))
+        assertEquals("SERVFAIL 不得缓存", 0, dns.getStats().cacheSize)
+
+        dns.seedPendingQueryForTest(queryId = 7004, qname = "empty.example")
+        dns.onDnsResponse(7004, buildResponse("empty.example"))
+        assertEquals("空 ANSWER 不得缓存", 0, dns.getStats().cacheSize)
+    }
+
+    /** 会话边界: `resetSessionState()` 推进代际并清空在途查询与缓存。 */
+    @Test
+    fun `resetSessionState clears cache and in-flight queries`() {
+        val dns = DnsInterceptor()
+        dns.resetSessionState()
+        dns.seedPendingQueryForTest(queryId = 7005, qname = "session.example")
+        val ip = "93.184.216.36"
+        dns.onDnsResponse(7005, buildResponse("session.example", listOf(aRecord("session.example", ip))))
+        assertEquals("前置: 成功应答已入缓存", 1, dns.getStats().cacheSize)
+
+        val generationBefore = dns.sessionGenerationForTest()
+        dns.resetSessionState()
+        assertEquals("会话边界必须推进代际", generationBefore + 1, dns.sessionGenerationForTest())
+        assertEquals("会话边界必须清缓存", 0, dns.getStats().cacheSize)
+        assertEquals("会话边界必须清在途查询", 0, dns.getStats().pendingQueries)
+    }
+
     private val clientIp: InetAddress = InetAddress.getByName("10.0.0.2")
     private val gatewayIp: InetAddress = InetAddress.getByName("10.0.0.2")
+
+    private fun aRecord(
+        qname: String,
+        ip: String,
+    ): Record = ARecord(Name.fromString("$qname."), DClass.IN, 300, InetAddress.getByName(ip))
+
+    private fun buildResponse(
+        qname: String,
+        answers: List<Record> = emptyList(),
+        rcode: Int = Rcode.NOERROR,
+        qtype: Int = Type.A,
+    ): ByteArray {
+        val m = Message()
+        m.header.id = 0x1234
+        m.header.setFlag(Flags.QR.toInt())
+        m.header.rcode = rcode
+        m.addRecord(Record.newRecord(Name.fromString("$qname."), qtype, DClass.IN, 0), Section.QUESTION)
+        answers.forEach { m.addRecord(it, Section.ANSWER) }
+        return m.toWire()
+    }
 
     /** 取走一条待投递应答并返回 ANSWER 段首个 A 记录的地址 (有界等待; 队列是 companion 共享的)。 */
     private suspend fun firstAnsweredIp(dns: DnsInterceptor): String {

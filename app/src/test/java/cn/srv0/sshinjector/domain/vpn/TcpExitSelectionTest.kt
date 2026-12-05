@@ -79,17 +79,23 @@ class TcpExitSelectionTest {
     fun `a pre-connect exit failure does not retry when failover is off`() {
         val primaryServer = FakeSocksServer()
         val deadPort = java.net.ServerSocket(0).use { it.localPort }
+        val tunPackets = CopyOnWriteArrayList<ByteArray>()
         val sm =
             newStateMachine(
                 primary = FakeSocksPlugin(primaryServer.port),
                 additional = FakeSocksPlugin(deadPort),
                 failover = false,
+                tunPackets = tunPackets,
             )
 
         try {
             sendSyn(sm, srcPort = 41000)
 
-            assertTrue("必须等到重试判定走完", awaitUntil(timeoutMs = 1500) { false }.not())
+            // RST 是"重试判定已走完且决定不换出口"的可观测信号; 等它而不是空等一段固定时间
+            assertTrue(
+                "failover 关: 判定完成后必须发 RST, 不许静默换出口",
+                awaitUntil { tunPackets.any { isRst(it) } },
+            )
             assertEquals("关掉回退后不许静默换出口", 0, primaryServer.accepted.get())
         } finally {
             primaryServer.close()

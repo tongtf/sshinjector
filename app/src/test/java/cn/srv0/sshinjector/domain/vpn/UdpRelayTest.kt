@@ -61,6 +61,59 @@ class UdpRelayTest {
         assertTrue("IPv6 UDP 校验和不能是 0", written != 0)
     }
 
+    /**
+     * 非 53 UDP (QUIC/游戏) 必须按**目的端口**归因: 出现 443 才能判断"卡顿是不是 QUIC 被黑洞"。
+     */
+    @Test
+    fun `non-DNS UDP is dropped and attributed to its destination port`() {
+        val relay = UdpRelay(PacketStats())
+        val src = InetAddress.getByName("10.0.0.2")
+        val dst = InetAddress.getByName("142.250.0.1")
+
+        assertTrue(
+            "非 53 UDP 必须被消费 (返回 true 表示已处理/丢弃, 不再回注)",
+            relay.processUdpPacket(udpPacket(51000, 443), src, dst, 0, 12),
+        )
+        assertEquals("QUIC=443 必须被计入丢弃分布", mapOf(443 to 1L), relay.droppedByDstPortForTest())
+
+        // 重复丢弃同一端口必须累加 (不是只留最后一次)
+        relay.processUdpPacket(udpPacket(51001, 443), src, dst, 0, 12)
+        relay.processUdpPacket(udpPacket(51002, 1234), src, dst, 0, 12)
+        assertEquals(
+            mapOf(443 to 2L, 1234 to 1L),
+            relay.droppedByDstPortForTest(),
+        )
+    }
+
+    /** 53 端口走 DNS 拦截, **不得**计入"UDP 丢弃"分布 (否则运维会以为 DNS 也在黑洞)。 */
+    @Test
+    fun `DNS port 53 is not counted as a dropped UDP destination`() {
+        val relay = UdpRelay(PacketStats())
+        val src = InetAddress.getByName("10.0.0.2")
+        val dst = InetAddress.getByName("8.8.8.8")
+
+        // 未注入 DnsInterceptor → handleDnsPacket 返回 false, 但归因表必须保持干净
+        relay.processUdpPacket(udpPacket(51000, 53), src, dst, 0, 12)
+        relay.processUdpPacket(udpPacket(53, 51000), src, dst, 0, 12)
+
+        assertTrue("53 端口不是'非 DNS UDP 丢弃'", relay.droppedByDstPortForTest().isEmpty())
+    }
+
+    private fun udpPacket(
+        srcPort: Int,
+        dstPort: Int,
+        payloadSize: Int = 4,
+    ): ByteBuffer {
+        val buf = ByteBuffer.allocate(UDP_HDR_LEN + payloadSize).order(ByteOrder.BIG_ENDIAN)
+        buf.putShort(srcPort.toShort())
+        buf.putShort(dstPort.toShort())
+        buf.putShort((UDP_HDR_LEN + payloadSize).toShort())
+        buf.putShort(0)
+        buf.put(ByteArray(payloadSize))
+        buf.flip()
+        return buf
+    }
+
     /** 与 [UdpRelay.buildUdpResponsePacket] 内部组的 UDP 段逐字节一致 (csum 字段为 0)。 */
     private fun udpHeader(payload: ByteArray): ByteArray {
         val udpLen = UDP_HDR_LEN + payload.size

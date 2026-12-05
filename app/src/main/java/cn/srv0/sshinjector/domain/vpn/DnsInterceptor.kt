@@ -1466,6 +1466,32 @@ class DnsInterceptor
             clearPendingResponses()
         }
 
+        /** 仅供单测: 种一条在途查询, 返回当前会话代际 (用于验证代际丢弃与成功缓存语义)。 */
+        @VisibleForTesting
+        internal fun seedPendingQueryForTest(
+            queryId: Int,
+            qname: String,
+            qtype: Int = Type.A,
+            generation: Long? = null,
+        ): Long {
+            pendingQueries[queryId] =
+                DnsPendingQuery(
+                    queryId = queryId,
+                    originalQueryId = 0x1234,
+                    srcIp = InetAddress.getByName("10.0.0.2"),
+                    srcPort = 40000,
+                    dstIp = InetAddress.getByName("8.8.8.8"),
+                    dstPort = 53,
+                    question = Record.newRecord(absoluteName(qname), qtype, DClass.IN, 0),
+                    generation = generation ?: sessionGeneration.get(),
+                )
+            return sessionGeneration.get()
+        }
+
+        /** 仅供单测: 当前会话代际。 */
+        @VisibleForTesting
+        internal fun sessionGenerationForTest(): Long = sessionGeneration.get()
+
         fun getStats() =
             DnsStats(
                 queriesIntercepted = queriesIntercepted.get(),

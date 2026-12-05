@@ -1,6 +1,7 @@
 package cn.srv0.sshinjector.domain.vpn
 
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import java.net.InetAddress
@@ -111,6 +112,10 @@ class UdpRelay(
             .take(3)
             .joinToString(",") { "${it.key}→${it.value}" }
             .ifEmpty { "无" }
+
+    /** 仅供单测: 丢弃包的目的端口分布 (快照副本, 验证 QUIC=443 归因)。 */
+    @VisibleForTesting
+    internal fun droppedByDstPortForTest(): Map<Int, Long> = droppedByDstPort.toMap()
 
     /**
      * DNS 包处理: 委托 DnsInterceptor 进行解析

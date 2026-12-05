@@ -11,11 +11,11 @@ import java.io.File
  * 但会让用例数量和报告的"通过率"产生错误的安全感。这里用源码扫描把这两类挡在 CI 外。
  *
  * 只做**无争议**的检查 (没有 allowlist), 避免规则本身变成维护负担:
- * - `assertTrue(true)` / `assertTrue( true )`
- * - `assertEquals(x, x)` 同表达式自比较
+ * - `assertTrue(true)` / `assertTrue( true )` (含任意空白)
+ * - `assertEquals(x, x)` 同表达式自比较 (含三参数 `assertEquals(msg, x, x)`)
  * - Kotlin 裸 `assert(...)` (不是 JUnit, 依赖 `-ea`, 且失败信息不可读)
  * - `@Ignore` / `Assume.` (静默跳过 = 用例不存在)
- * - `runCatching { ... }.isSuccess` (吞掉异常, 失败路径不报错)
+ * - `runCatching { ... }.isSuccess` (吞掉异常, 失败路径不报错; 支持跨行)
  *
  * 规则扩展前先观察误报: 条件断言 (`if (x != null) { assert… }`) 与测试方法内
  * `Thread.sleep` 需要 allowlist, 暂不纳入。
@@ -29,11 +29,13 @@ class TestHygieneTest {
             "working dir must be app/ (cwd=${File(".").absolutePath}), otherwise this gate silently scans nothing",
             testRoot.isDirectory,
         )
-        val vacuous = "assertTrue(" + "true)"
+        val vacuous = Regex("assertTrue\\s*\\(\\s*true\\s*\\)")
         val bareAssert = Regex("(?<![.\\w])" + "assert" + "\\s*\\(")
-        val selfCompare = Regex("assertEquals\\(\\s*([A-Za-z_][\\w.]*)\\s*,\\s*\\1\\s*\\)")
+        val selfCompareTwoArgs = Regex("assertEquals\\s*\\(\\s*([A-Za-z_][\\w.]*)\\s*,\\s*\\1\\s*\\)")
+        val selfCompareThreeArgs = Regex("assertEquals\\s*\\([^,()]+,\\s*([A-Za-z_][\\w.]*)\\s*,\\s*\\1\\s*\\)")
         val skipped = Regex("@Ignore|Assume\\.")
-        val swallowed = Regex("runCatching[^\\n]*\\.isSuccess")
+        // 跨行形态: runCatching { ... } 与 .isSuccess 之间允许换行 (lambda 体内不含嵌套花括号)
+        val swallowed = Regex("runCatching\\s*\\{[^{}]*\\}\\s*\\.isSuccess", RegexOption.DOT_MATCHES_ALL)
         val offenders = mutableListOf<String>()
 
         testRoot
@@ -43,15 +45,23 @@ class TestHygieneTest {
             .forEach { file ->
                 // 扫描器自身必然包含这些规则字符串, 不参与自检 (它不是业务用例)。
                 if (file.name == "TestHygieneTest.kt") return@forEach
+                val text = file.readText()
                 file.readLines().forEachIndexed { index, line ->
                     val trimmed = line.trim()
                     if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
                     val where = "${file.name}:${index + 1}"
-                    if (line.contains(vacuous)) offenders += "$where 恒真断言 (assert true)"
+                    if (vacuous.containsMatchIn(line)) offenders += "$where 恒真断言 (assert true)"
                     if (bareAssert.containsMatchIn(line)) offenders += "$where Kotlin 裸断言调用 (应使用 JUnit 断言)"
-                    if (selfCompare.containsMatchIn(line)) offenders += "$where 自比较断言 (两个参数是同一表达式)"
+                    if (selfCompareTwoArgs.containsMatchIn(line) || selfCompareThreeArgs.containsMatchIn(line)) {
+                        offenders += "$where 自比较断言 (两个参数是同一表达式)"
+                    }
                     if (skipped.containsMatchIn(line)) offenders += "$where 静默跳过的用例 (@Ignore/Assume)"
-                    if (swallowed.containsMatchIn(line)) offenders += "$where runCatching.isSuccess 吞掉异常"
+                }
+                swallowed.findAll(text).forEach { match ->
+                    val line = text.substring(0, match.range.first).count { it == '\n' } + 1
+                    if (!isCommentLine(text, match.range.first)) {
+                        offenders += "${file.name}:$line runCatching.isSuccess 吞掉异常"
+                    }
                 }
             }
 
@@ -59,5 +69,16 @@ class TestHygieneTest {
             "测试源码里存在无意义断言 (不会因生产代码改坏而失败):\n" + offenders.joinToString("\n"),
             offenders.isEmpty(),
         )
+    }
+
+    /** 匹配起点所在行是否整行注释 (`//` 或 KDoc `*`), 避免文档示例被误报。 */
+    private fun isCommentLine(
+        text: String,
+        offset: Int,
+    ): Boolean {
+        val lineStart = text.lastIndexOf('\n', offset - 1).let { if (it < 0) 0 else it + 1 }
+        val lineEnd = text.indexOf('\n', offset).let { if (it < 0) text.length else it }
+        val line = text.substring(lineStart, lineEnd).trim()
+        return line.startsWith("//") || line.startsWith("*")
     }
 }

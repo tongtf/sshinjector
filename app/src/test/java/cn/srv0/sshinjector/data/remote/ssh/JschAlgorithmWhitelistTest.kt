@@ -3,6 +3,7 @@ package cn.srv0.sshinjector.data.remote.ssh
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -38,6 +39,19 @@ class JschAlgorithmWhitelistTest {
         assertTrue(
             "ECDH must stay in the KEX whitelist",
             JschSshClient.KEX_ALGORITHMS.contains("ecdh-sha2-nistp256"),
+        )
+    }
+
+    @Test
+    fun `legacy ssh-rsa is never offered`() {
+        // ssh-rsa = SHA-1 签名, 已从 OpenSSH 默认里移除; 白名单不得把它放回来
+        assertFalse(
+            "ssh-rsa 不得出现在主机密钥白名单",
+            JschSshClient.HOST_KEY_ALGORITHMS.split(",").contains("ssh-rsa"),
+        )
+        assertFalse(
+            "ssh-rsa 不得出现在公钥认证白名单",
+            JschSshClient.PUBKEY_ACCEPTED_ALGORITHMS.split(",").contains("ssh-rsa"),
         )
     }
 

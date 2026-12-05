@@ -55,6 +55,32 @@ class ResourceProfileTest {
         assertTrue(day.targetPssMb < bulk.targetPssMb)
     }
 
+    /**
+     * 档位数字是**给用户的容量承诺** (设置页展示), 也是仲裁器/看门狗的输入。
+     * 审计值一旦松动 (比如把 LITE 提到 96 条), 低端机会 OOM 且 `estimateWorstPssMb ≤ targetPssMb`
+     * 仍可能因同步改了 target 而"自洽" —— 所以必须单独钉死绝对值。
+     */
+    @Test
+    fun `audited tier numbers stay pinned`() {
+        val expected =
+            mapOf(
+                ResourceTier.LITE to Triple(48, 300, 256 * 1024),
+                ResourceTier.DAY to Triple(96, 400, 512 * 1024),
+                ResourceTier.BULK to Triple(144, 500, 512 * 1024),
+            )
+        for ((tier, spec) in expected) {
+            val (conns, pssMb, pendingReturn) = spec
+            val limits = tier.preset()
+            assertEquals("$tier maxConnections", conns, limits.maxConnections)
+            assertEquals("$tier targetPssMb", pssMb, limits.targetPssMb)
+            assertEquals("$tier pendingReturnBytes", pendingReturn, limits.pendingReturnBytes)
+            // 三档 sshPipeBytes 必须都是 1MB (小于它会重开"单通道慢消费者冻结整条会话")
+            assertEquals("$tier sshPipeBytes", 1 shl 20, limits.sshPipeBytes)
+            // 64 段实测会出上行重传风暴, 三档都必须是 128
+            assertEquals("$tier sshSendQueue", 128, limits.sshSendQueue)
+        }
+    }
+
     @Test
     fun `windowScale stays inside the tcp option range and pairs with pendingReturn`() {
         // 0..14 是 TCP 窗口缩放因子的合法/实用区间: RFC 7323 允许 0..14 (shift 15 被保留)。
