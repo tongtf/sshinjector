@@ -1,9 +1,5 @@
 package cn.srv0.sshinjector.ui.screen.whitelist
 
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,7 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,8 +22,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -45,7 +38,6 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -62,14 +54,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.ui.component.BackNavIcon
-import cn.srv0.sshinjector.ui.component.rememberClickGuard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -81,64 +72,23 @@ fun WhitelistScreen(
     modifier: Modifier = Modifier,
     viewModel: WhitelistViewModel = hiltViewModel(),
 ) {
-    val context = LocalContext.current
     var searchQuery by remember { mutableStateOf("") }
     var isSearchActive by remember { mutableStateOf(false) }
     var hideSystemApps by remember { mutableStateOf(true) }
-    var hasPermission by remember { mutableStateOf(false) }
-    var showPermissionDialog by remember { mutableStateOf(false) }
     var filterMode by remember { mutableIntStateOf(WHITELIST_FILTER_ALL) }
 
     val enabledPackages by viewModel.enabledPackages.collectAsState()
     val dnsMode by viewModel.dnsMode.collectAsState()
     val allApps by viewModel.cachedApps.collectAsState()
     val loaded by viewModel.appsLoaded.collectAsState()
+    val isLoading by viewModel.isLoading.collectAsState()
 
-    fun checkPermission(): Boolean =
-        try {
-            val apps =
-                context.packageManager.getInstalledApplications(
-                    PackageManager.ApplicationInfoFlags.of(0),
-                )
-            apps.isNotEmpty()
-        } catch (_: SecurityException) {
-            false
-        } catch (_: Exception) {
-            true
-        }
-
-    fun openAppSettings() {
-        try {
-            val intent =
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                    .apply { data = Uri.parse("package:${context.packageName}") }
-            context.startActivity(intent)
-        } catch (_: Exception) {
-            try {
-                context.startActivity(Intent(Settings.ACTION_SETTINGS))
-            } catch (e: Exception) {
-                cn.srv0.sshinjector.domain.usecase.VpnController.appLogThrottled(
-                    "打开系统设置失败 — ${e.message}",
-                    level = cn.srv0.sshinjector.ui.viewmodel.LogLevel.WARNING,
-                    throttleKey = "打开系统设置失败",
-                )
-            }
-        }
-    }
-
-    fun loadApps(forceRefresh: Boolean = false) {
-        if (!checkPermission()) {
-            showPermissionDialog = true
-            return
-        }
-        viewModel.loadApps(forceRefresh)
-    }
-
-    LaunchedEffect(Unit) {
-        hasPermission = checkPermission()
-        if (hasPermission) {
-            loadApps()
-        }
+    // 初始加载与"从系统设置/安装器返回"共用这一条路径: `loadApps` 只在 ViewModel 内起协程,
+    // 真正的 PackageManager 全量扫描由 InstalledAppsSource 切到 Dispatchers.IO —— 主线程
+    // 不再有任何扫描。清单已声明 QUERY_ALL_PACKAGES, 旧的主线程权限探测/权限页不可达, 已删除。
+    LifecycleResumeEffect(Unit) {
+        viewModel.loadApps()
+        onPauseOrDispose {}
     }
 
     val filteredApps by remember(
@@ -156,6 +106,15 @@ fun WhitelistScreen(
                 filterMode = filterMode,
                 enabledPackages = enabledPackages,
             )
+        }
+    }
+
+    // 三个 chip 的计数口径见 countWhitelistFilters: 每个 chip 显示「切到那一页会看到多少行」。
+    // 旧实现取当前页的 filteredApps.size, 「已选」页会把「全部」显示成已选数, 默认
+    // hideSystemApps=true 下「系统」恒为 0 —— 计数与页面内容不一致。
+    val filterCounts by remember(allApps, searchQuery, hideSystemApps, enabledPackages) {
+        derivedStateOf {
+            countWhitelistFilters(allApps, searchQuery, hideSystemApps, enabledPackages)
         }
     }
 
@@ -223,9 +182,10 @@ fun WhitelistScreen(
                             )
                         }
                     }
-                    IconButton(onClick = {
-                        viewModel.refreshApps()
-                    }) {
+                    IconButton(
+                        onClick = { viewModel.refreshApps() },
+                        enabled = !isLoading,
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
                             contentDescription =
@@ -280,281 +240,165 @@ fun WhitelistScreen(
                     .fillMaxSize()
                     .padding(innerPadding),
         ) {
-            if (!hasPermission) {
-                PermissionRequestScreen(
-                    onOpenSettings = { openAppSettings() },
-                    onRefresh = {
-                        hasPermission = checkPermission()
-                        if (hasPermission) loadApps()
-                    },
-                )
-            } else {
-                val mismatch = dnsMode != DNS_MODE_WHITELIST
-                val emptyList = enabledPackages.isEmpty()
-                val bannerColor =
-                    if (mismatch || emptyList) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.primaryContainer
-                    }
-                val bannerContent =
-                    if (mismatch || emptyList) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    }
-                Box(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp)
-                            .background(bannerColor, RoundedCornerShape(8.dp))
-                            .padding(12.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            if (mismatch || emptyList) Icons.Default.Warning else Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = bannerContent,
-                            modifier = Modifier.size(24.dp),
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Text(
-                            text =
-                                stringResource(
-                                    when {
-                                        mismatch -> R.string.whitelist_mode_mismatch
-                                        emptyList -> R.string.whitelist_mode_empty
-                                        else -> R.string.whitelist_banner
-                                    },
-                                ),
-                            fontSize = 15.sp,
-                            color = bannerContent,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (mismatch) {
-                            TextButton(onClick = onNavigateToSettings) {
-                                Text(
-                                    text = stringResource(R.string.whitelist_go_settings),
-                                    fontSize = 13.sp,
-                                    color = bannerContent,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Box(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FilterChip(
-                            selected = filterMode == WHITELIST_FILTER_ALL,
-                            onClick = { filterMode = WHITELIST_FILTER_ALL },
-                            label = {
-                                Text(
-                                    stringResource(
-                                        R.string.whitelist_filter_all,
-                                        filteredApps.size,
-                                    ),
-                                )
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        FilterChip(
-                            selected = filterMode == WHITELIST_FILTER_SELECTED,
-                            onClick = { filterMode = WHITELIST_FILTER_SELECTED },
-                            label = {
-                                Text(
-                                    stringResource(
-                                        R.string.whitelist_filter_selected,
-                                        enabledPackages.size,
-                                    ),
-                                )
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        FilterChip(
-                            selected = filterMode == WHITELIST_FILTER_SYSTEM,
-                            onClick = { filterMode = WHITELIST_FILTER_SYSTEM },
-                            label = {
-                                Text(
-                                    stringResource(
-                                        R.string.whitelist_filter_system,
-                                        filteredApps.count { it.isSystem },
-                                    ),
-                                )
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-
-                if (!loaded) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            stringResource(R.string.whitelist_loading),
-                            fontSize = 16.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                } else if (filteredApps.isEmpty()) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                stringResource(R.string.whitelist_no_results),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            TextButton(onClick = {
-                                searchQuery = ""
-                                isSearchActive = false
-                            }) {
-                                Text(stringResource(R.string.whitelist_clear_search))
-                            }
-                        }
-                    }
+            val mismatch = dnsMode != DNS_MODE_WHITELIST
+            val emptyList = enabledPackages.isEmpty()
+            val bannerColor =
+                if (mismatch || emptyList) {
+                    MaterialTheme.colorScheme.errorContainer
                 } else {
-                    LazyColumn(
-                        modifier =
-                            Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(filteredApps, key = { it.packageName }) { app ->
-                            AppListItem(
-                                app = app,
-                                isEnabled = app.packageName in enabledPackages,
-                                onToggle = { pkg, enabled ->
-                                    viewModel.togglePackage(
-                                        pkg,
-                                        app.name,
-                                        enabled,
-                                    )
+                    MaterialTheme.colorScheme.primaryContainer
+                }
+            val bannerContent =
+                if (mismatch || emptyList) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                }
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp)
+                        .background(bannerColor, RoundedCornerShape(8.dp))
+                        .padding(12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        if (mismatch || emptyList) Icons.Default.Warning else Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = bannerContent,
+                        modifier = Modifier.size(24.dp),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text =
+                            stringResource(
+                                when {
+                                    mismatch -> R.string.whitelist_mode_mismatch
+                                    emptyList -> R.string.whitelist_mode_empty
+                                    else -> R.string.whitelist_banner
                                 },
+                            ),
+                        fontSize = 15.sp,
+                        color = bannerContent,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (mismatch) {
+                        TextButton(onClick = onNavigateToSettings) {
+                            Text(
+                                text = stringResource(R.string.whitelist_go_settings),
+                                fontSize = 13.sp,
+                                color = bannerContent,
                             )
                         }
                     }
                 }
             }
-        }
-    }
 
-    if (showPermissionDialog) {
-        AlertDialog(
-            onDismissRequest = { showPermissionDialog = false },
-            icon = {
-                Icon(
-                    Icons.Default.Warning,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error,
-                )
-            },
-            title = {
-                Text(
-                    stringResource(
-                        R.string.whitelist_permission_title,
-                    ),
-                )
-            },
-            text = {
-                Text(
-                    stringResource(
-                        R.string.whitelist_permission_msg,
-                    ),
-                )
-            },
-            confirmButton = {
-                val guard = rememberClickGuard()
-                Button(onClick = {
-                    guard {
-                        showPermissionDialog = false
-                        openAppSettings()
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = filterMode == WHITELIST_FILTER_ALL,
+                        onClick = { filterMode = WHITELIST_FILTER_ALL },
+                        label = {
+                            Text(
+                                stringResource(
+                                    R.string.whitelist_filter_all,
+                                    filterCounts.all,
+                                ),
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilterChip(
+                        selected = filterMode == WHITELIST_FILTER_SELECTED,
+                        onClick = { filterMode = WHITELIST_FILTER_SELECTED },
+                        label = {
+                            Text(
+                                stringResource(
+                                    R.string.whitelist_filter_selected,
+                                    filterCounts.selected,
+                                ),
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilterChip(
+                        selected = filterMode == WHITELIST_FILTER_SYSTEM,
+                        onClick = { filterMode = WHITELIST_FILTER_SYSTEM },
+                        label = {
+                            Text(
+                                stringResource(
+                                    R.string.whitelist_filter_system,
+                                    filterCounts.system,
+                                ),
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            if (!loaded) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        stringResource(R.string.whitelist_loading),
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else if (filteredApps.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            stringResource(R.string.whitelist_no_results),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = {
+                            searchQuery = ""
+                            isSearchActive = false
+                        }) {
+                            Text(stringResource(R.string.whitelist_clear_search))
+                        }
                     }
-                }) {
-                    Text(stringResource(R.string.whitelist_permission_btn))
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPermissionDialog = false }) {
-                    Text(stringResource(R.string.cancel))
+            } else {
+                LazyColumn(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(filteredApps, key = { it.packageName }) { app ->
+                        AppListItem(
+                            app = app,
+                            isEnabled = app.packageName in enabledPackages,
+                            onToggle = { pkg, enabled ->
+                                viewModel.togglePackage(
+                                    pkg,
+                                    app.name,
+                                    enabled,
+                                )
+                            },
+                        )
+                    }
                 }
-            },
-        )
-    }
-}
-
-@Composable
-fun PermissionRequestScreen(
-    onOpenSettings: () -> Unit,
-    onRefresh: () -> Unit,
-) {
-    Column(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .padding(32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(
-            imageVector = Icons.Default.Warning,
-            contentDescription = null,
-            modifier = Modifier.size(80.dp),
-            tint = MaterialTheme.colorScheme.error,
-        )
-        Spacer(modifier = Modifier.height(24.dp))
-        Text(
-            text = stringResource(R.string.whitelist_need_permission),
-            fontSize = 24.sp,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        Spacer(modifier = Modifier.height(16.dp))
-        Text(
-            text = stringResource(R.string.whitelist_need_permission_desc),
-            fontSize = 16.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = stringResource(R.string.whitelist_need_permission_hint),
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(modifier = Modifier.height(32.dp))
-        val guard = rememberClickGuard()
-        Button(
-            onClick = { guard { onOpenSettings() } },
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                stringResource(R.string.whitelist_goto_settings),
-                fontSize = 16.sp,
-            )
-        }
-        Spacer(modifier = Modifier.height(16.dp))
-        TextButton(
-            onClick = onRefresh,
-        ) {
-            Text(
-                stringResource(R.string.whitelist_have_permission_refresh),
-                fontSize = 14.sp,
-            )
+            }
         }
     }
 }

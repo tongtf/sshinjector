@@ -253,16 +253,27 @@ class DomainStatsStore
             trimmedTotalCount.set(0L)
             appUidOverflowCount.set(0L)
             trimPending = false
+            // 归零门控: 新会话的第一批域名必须能立刻触发清理 (否则上一会话的窗口会
+            // 压住 post-clear 的突发流量, 表现与"trim 被跳过"相同)。
             synchronized(gate) { nextTrimAllowedAtMs = 0L }
         }
 
-        /** 低频: 只在 PacketProcessor 的 100ms 巡检里调, 内部按 [TRIM_INTERVAL_MS] 门控。返回本次淘汰数。 */
+        /**
+         * 低频: 只在 PacketProcessor 的 100ms 巡检里调, 内部按 [TRIM_INTERVAL_MS] 门控。返回本次淘汰数。
+         *
+         * 门控只用来压住**常规**超限的 O(n log n) 排序; 一旦明显超过容量
+         * (`size > maxDomains * 1.25`) 就**绕过门控立刻淘汰** —— 否则持续涌入的唯一域名会在
+         * 30s 窗口内无界增长 (每个新域名一次 `putIfAbsent`, 而淘汰被门控压住)。
+         */
         fun maybeTrim(
             nowMs: Long,
             force: Boolean = false,
         ): Int {
             synchronized(gate) {
-                if (!force && nowMs < nextTrimAllowedAtMs) return 0
+                // 上限的 125%: 给"刚好超一点"的正常流量留余量, 避免每秒多次排序。
+                val hardOverflow = map.size > maxDomains + maxDomains / 4
+                if (!force && !hardOverflow && nowMs < nextTrimAllowedAtMs) return 0
+                // 无论常规/紧急/强制, 本次真的扫过之后就重新开一个窗口。
                 nextTrimAllowedAtMs = nowMs + TRIM_INTERVAL_MS
             }
             return sweepAndTrim(nowMs)

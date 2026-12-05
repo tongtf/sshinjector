@@ -125,22 +125,9 @@ class AppUsageStore
         private suspend fun flushLocked() {
             val day = todayKey()
             // 保留/有界清理**不能**被"本窗口没有新用量"跳过: 否则连续几天没连接时表会长期超限。
-            // 清理失败 (busy/磁盘满) 只记日志继续写用量 —— 它绝不能中断调用方 (disconnect 的清理链)。
+            // 每个自然日至多一次 (writeLock 内串行, lastRetentionDay 只在这里读写)。
             if (day != lastRetentionDay) {
-                try {
-                    val cutoff = dayKey(LocalDate.now().minusDays(RETENTION_DAYS.toLong() - 1))
-                    dao.deleteBefore(cutoff)
-                    var rows = dao.countAll()
-                    var guard = 0
-                    while (rows > MAX_ROWS && guard < MAX_TRIM_DAYS_PER_CYCLE) {
-                        if (dao.deleteOldestDay() <= 0) break
-                        rows = dao.countAll()
-                        guard++
-                    }
-                    lastRetentionDay = day // 清理成功后才置位, 失败下次重试
-                } catch (_: Exception) {
-                    // 下次巡检再试
-                }
+                pruneRetentionLocked(day)
             }
             val (rows, peaks, now) = drain()
             if (rows.isEmpty() && peaks.isEmpty()) return
@@ -169,6 +156,36 @@ class AppUsageStore
                     // 写失败不能丢数据: 回填内存, 下一次 30s 巡检再试 (统计不是功能可用性的一部分)
                     requeue(uid, acc, peak)
                 }
+            }
+        }
+
+        /**
+         * 90 天保留 + [MAX_ROWS] 有界清理 (每天最多一次, 由 [flushLocked] 的 `lastRetentionDay`
+         * 门控 + `writeLock` 保证串行)。
+         *
+         * 两条纪律:
+         * 1. **无新用量也要跑** —— 调用点在 [drain] / 空表早退之前, 否则连续闲置几天表会长期超限;
+         * 2. **失败不置位, 下次重试**; 但 `CancellationException` 必须原样上抛 (它不是"失败",
+         *    吞掉会让已取消的 flush 继续往 Room 写)。
+         */
+        private suspend fun pruneRetentionLocked(day: Int) {
+            try {
+                val cutoff = dayKey(LocalDate.now().minusDays(RETENTION_DAYS.toLong() - 1))
+                dao.deleteBefore(cutoff)
+                // 90 天窗内仍超硬上限时按"最旧的一天"整天淘汰; 单次最多
+                // [MAX_TRIM_DAYS_PER_CYCLE] 天, 避免一次巡检删太多把 flush 拖到超时。
+                var rows = dao.countAll()
+                var guard = 0
+                while (rows > MAX_ROWS && guard < MAX_TRIM_DAYS_PER_CYCLE) {
+                    if (dao.deleteOldestDay() <= 0) break
+                    rows = dao.countAll()
+                    guard++
+                }
+                lastRetentionDay = day // 清理成功后才置位, 失败下次重试
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // busy / 磁盘满: 下次巡检再试; 绝不能中断调用方 (disconnect 的清理链)
             }
         }
 

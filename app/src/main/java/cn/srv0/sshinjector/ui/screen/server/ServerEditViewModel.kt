@@ -131,7 +131,7 @@ class ServerEditViewModel
         fun generateAndAssociate(onGenerated: (String) -> Unit) {
             viewModelScope.launch {
                 try {
-                    val newAlias = "server_key_${System.currentTimeMillis()}"
+                    val newAlias = newServerKeyAlias()
                     val useBiometric = settingsDataStore.biometricUnlock.first()
                     withContext(Dispatchers.IO) { keyManager.generateKeyPair(newAlias, 0, useBiometric) }
                     refreshKeysNow()

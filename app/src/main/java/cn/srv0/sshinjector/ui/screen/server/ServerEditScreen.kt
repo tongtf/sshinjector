@@ -66,7 +66,11 @@ import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.rememberClickGuard
 import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/** 已信任指纹刷新的防抖窗口: 输入 host/port 时不要在每次按键都读一次 known_hosts。 */
+private const val FINGERPRINT_DEBOUNCE_MS = 300L
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Suppress("CyclomaticComplexMethod") // 表单校验/提示组合的分支; 拆成多个 composable 反而更难读
@@ -134,8 +138,12 @@ fun ServerEditScreen(
         }
     }
 
-    // T-11: host/port 变化 (含加载完成) 时刷新已信任指纹, 重置后由 VM 置空
+    // T-11: host/port 变化 (含加载完成) 时刷新已信任指纹, 重置后由 VM 置空。
+    // 300ms 防抖: 按键会取消上一轮 effect, 停手后才起一次 IO 协程 (旧实现每敲一个字符
+    // 就 launch 一次读取); 最终仍以最后的 host/port 刷新, 值正确。
     LaunchedEffect(serverId, host, port) {
+        if (isNew) return@LaunchedEffect
+        delay(FINGERPRINT_DEBOUNCE_MS)
         viewModel.refreshStoredFingerprint(host, port.toIntOrNull() ?: 0)
     }
 

@@ -27,7 +27,8 @@ import java.util.concurrent.ConcurrentHashMap
  *    各成一键, 汇总退化成"每类各 1 次"。同对象下的细分变体会合并成一类
  *    (`组包失败·SYN-ACK` 与 `组包失败·ACK` 同键) —— 归因只回答"从哪查起", 精确定位仍看正文。
  * 3. **不清表**: 满 [MAX_KEYS] 后**忽略新键**而不是清空 —— 清表等于把已归因的故障抹掉,
- *    而故障归因必须单调 (会话内只由 [resetSession] 清零)。
+ *    而故障归因必须单调 (会话内只由 [resetSession] 清零)。上限判定与插入在同一临界区
+ *    ([keyGate]) 内完成, 并发新键不会越过 [MAX_KEYS]。
  *
  * 纯计数 + 纯字符串, 无 Android 依赖, 可单测。
  */
@@ -43,6 +44,12 @@ object AppMetrics {
     private const val DASH = " — "
 
     private val counts = ConcurrentHashMap<String, Long>()
+
+    /**
+     * [MAX_KEYS] 上限的临界区。键数是**全局**约束, 而 `ConcurrentHashMap.compute` 只锁单个桶
+     * —— 并发新键各自看到 `size == MAX_KEYS - 1` 时会一起插入, 所以"是否已满"必须与插入同锁。
+     */
+    private val keyGate = Any()
 
     /**
      * 本会话是否已经输出过汇总。
@@ -63,8 +70,22 @@ object AppMetrics {
         if (level != LogLevel.WARNING && level != LogLevel.ERROR) return
         val k = normalize(key)
         if (k.isEmpty()) return
-        if (!counts.containsKey(k) && counts.size >= MAX_KEYS) return
-        counts.merge(k, 1L) { a, b -> a + b }
+        // 已存在的键只累加, 不改变键数 (可以无锁走快路径)。
+        if (counts.containsKey(k)) {
+            counts.merge(k, 1L) { a, b -> a + b }
+            return
+        }
+        // 新键: `containsKey + size >= MAX_KEYS + merge` 是 check-then-act, 并发新键能一起
+        // 越过上限; 把判定与插入放进同一临界区 (compute 内只做"已存在就 +1 / 满就放弃")。
+        synchronized(keyGate) {
+            counts.compute(k) { _, cur ->
+                when {
+                    cur != null -> cur + 1 // 临界区内发现已被别的线程插入: 照常累加
+                    counts.size >= MAX_KEYS -> null // 满: 忽略新键, 已存在的键不受影响
+                    else -> 1L
+                }
+            }
+        }
     }
 
     /**
@@ -95,7 +116,8 @@ object AppMetrics {
 
     /** 会话开始 (VpnController.connect) 清零: "本会话"必须名副其实。 */
     fun resetSession() {
-        counts.clear()
+        // 与 [record] 的插入路径同锁: 否则 clear 与新键插入交错会留下"上一个会话的键"。
+        synchronized(keyGate) { counts.clear() }
         summaryEmitted = false
     }
 

@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.util.UUID
 import javax.inject.Inject
 
 /** 向导步骤 */
@@ -136,6 +137,8 @@ class ServerWizardViewModel
         override fun onCleared() {
             // 用户放弃向导 (未 save) 时不留无主密钥; 已保存的由服务器引用, 不能删
             if (!_saved.value) discardProvisionAlias()
+            // 登录密码只服务本次 provisioning: 不随 ViewModel 继续留在内存 (页面也在 collect)
+            _loginPassword.value = ""
             super.onCleared()
         }
 
@@ -199,7 +202,7 @@ class ServerWizardViewModel
             _currentStep.value = WizardStep.PROVISIONING
             _result.value = WizardResult.None
             viewModelScope.launch {
-                val alias = provisionAlias ?: "server_key_${System.currentTimeMillis()}".also { provisionAlias = it }
+                val alias = provisionAlias ?: newServerKeyAlias().also { provisionAlias = it }
                 try {
                     // 与 KeyManager/ServerEdit 对齐: 生物识别解锁开关打开时, 向导生成的密钥
                     // 也必须 setUserAuthenticationRequired — 否则向导(密钥主入口)建的密钥
@@ -244,9 +247,12 @@ class ServerWizardViewModel
                             when (val outcome = event.outcome) {
                                 is ServerProvisioning.Outcome.FullSuccess -> {
                                     _result.value = WizardResult.Success(outcome.account, alias)
+                                    // provisioning 已完成, 凭证不再需要: 立刻从内存里清掉
+                                    _loginPassword.value = ""
                                 }
                                 is ServerProvisioning.Outcome.LocalOnly -> {
                                     _result.value = WizardResult.LocalOnly(outcome.reason, alias)
+                                    _loginPassword.value = ""
                                 }
                                 is ServerProvisioning.Outcome.TamperDetected -> {
                                     _result.value = WizardResult.Tampered("脚本完整性校验失败，可能被篡改")
@@ -294,7 +300,24 @@ class ServerWizardViewModel
                     return@launch
                 }
                 _saved.value = true
+                // 保存成功后凭证使命结束, 不留在内存
+                _loginPassword.value = ""
                 onDone()
             }
         }
     }
+
+/** 生成的密钥别名的最大长度 (Keystore 接受任意长度, 但日志/UID 备注不宜太长)。 */
+private const val MAX_KEY_ALIAS_LENGTH = 64
+
+/**
+ * 新建服务器密钥的别名 (`server_key_` + 32 位十六进制)。
+ *
+ * 用 UUID 而不是时间戳: 同一毫秒内完成两次生成会得到**相同**别名, 后一次
+ * `generateKeyPair` 会覆盖前一条 Keystore 记录, 让先绑定该别名的服务器
+ * 静默失去私钥。UUID 无需额外同步即可保证唯一。
+ */
+internal fun newServerKeyAlias(): String {
+    val compact = UUID.randomUUID().toString().replace("-", "")
+    return ("server_key_$compact").take(MAX_KEY_ALIAS_LENGTH)
+}

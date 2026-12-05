@@ -21,6 +21,7 @@ import cn.srv0.sshinjector.domain.vpn.routing.SimpleRoutingPolicyCodec
 import cn.srv0.sshinjector.ui.screen.whitelist.InstalledApp
 import cn.srv0.sshinjector.ui.screen.whitelist.InstalledAppsSource
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -113,19 +114,36 @@ class MultiExitRulesViewModel
             // 顺序执行而不是两个 launch: 并行时"加载应用列表"可能先完成, 随后被
             // 规则分析里那份 `mutableState.value.apps` (还是空表) 覆盖 —— 应用选择器会永久空着
             viewModelScope.launch {
-                val saved = settingsDataStore.multiExitRules.first()
-                val enabled = proxyExitRepository.getEnabled().map { it.name }
-                val base =
-                    MultiExitRulesUiState(
-                        exits = enabled,
-                        knownExits = enabled,
-                        appsLoading = true,
-                    )
-                // 文本可表达 → 直接进简单模式 (新用户默认体验); 否则高级模式 + banner
-                mutableState.value = recompute(saved, saved, base, mode = initialMode(saved))
+                try {
+                    val saved = settingsDataStore.multiExitRules.first()
+                    val enabled = proxyExitRepository.getEnabled().map { it.name }
+                    val base =
+                        MultiExitRulesUiState(
+                            exits = enabled,
+                            knownExits = enabled,
+                            appsLoading = true,
+                        )
+                    // 文本可表达 → 直接进简单模式 (新用户默认体验); 否则高级模式 + banner
+                    mutableState.value = recompute(saved, saved, base, mode = initialMode(saved))
 
-                val apps = installedAppsSource.load()
-                mutableState.update { it.copy(apps = apps, appsLoading = false) }
+                    val apps = installedAppsSource.load()
+                    mutableState.update { it.copy(apps = apps, appsLoading = false) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // DataStore / Room / 应用列表任一抛错都不能把界面永久钉在 loading 上
+                    // (当前没有可复用的"加载失败"文案资源, 这里退化成可编辑的空状态)
+                } finally {
+                    // 成功路径上这里已是 no-op; 失败路径靠它收起两个 loading 位,
+                    // 否则页面永久停在首帧 (输入框不可用且没有任何提示)。
+                    mutableState.update { current ->
+                        if (!current.loading && !current.appsLoading) {
+                            current
+                        } else {
+                            current.copy(loading = false, appsLoading = false)
+                        }
+                    }
+                }
             }
             // 出口增删/启停即时反映到下拉候选; 只更新候选与派生字段, 绝不覆盖用户正在编辑的策略
             viewModelScope.launch {
@@ -281,7 +299,7 @@ class MultiExitRulesViewModel
                 val result =
                     try {
                         routingRuleEditor.replaceText(savedText)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
+                    } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         mutableState.update { it.copy(message = MSG_SAVE_FAILED) }

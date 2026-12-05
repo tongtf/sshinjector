@@ -55,6 +55,7 @@ import cn.srv0.sshinjector.domain.vpn.routing.SimpleRoutingPolicyCodec
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 import cn.srv0.sshinjector.ui.screen.whitelist.InstalledApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -84,6 +85,10 @@ fun MultiExitRulesScreen(
     val scope = rememberCoroutineScope()
     var testQuery by remember { mutableStateOf("") }
     var testResult by remember { mutableStateOf<RoutingProbe.Evaluation?>(null) }
+    // 测试结论只对"评估时的那份文本"有效: 文本被编辑/导入/随模式切换重写后必须清空,
+    // 否则会看到"新规则命中了旧出口"的假结论。键只取 text + mode 的具体值 ——
+    // 无关字段变化 (应用列表加载完成等) 不会重启该 effect, 也就不会清掉刚跑出的结果。
+    LaunchedEffect(state.text, state.mode) { testResult = null }
     var showAppPicker by remember { mutableStateOf(false) }
     var showDomainDialog by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
@@ -126,13 +131,19 @@ fun MultiExitRulesScreen(
             // SAF 可能是云盘/远程 provider: 读写必须离开主线程 (审计 P2)
             scope.launch {
                 val ok =
-                    withContext(Dispatchers.IO) {
-                        runCatching {
+                    try {
+                        withContext(Dispatchers.IO) {
                             val text = viewModel.exportText()
                             context.contentResolver.openOutputStream(uri)?.use { stream ->
                                 stream.write(text.toByteArray(Charsets.UTF_8))
                             } ?: error("openOutputStream returned null")
-                        }.isSuccess
+                        }
+                        true
+                    } catch (e: CancellationException) {
+                        // 页面/作用域被取消时不是导出失败, 也不能把取消吞成一条"导出失败"的提示
+                        throw e
+                    } catch (_: Exception) {
+                        false
                     }
                 Toast.makeText(context, if (ok) exportOkLabel else exportFailedLabel, Toast.LENGTH_SHORT).show()
             }
@@ -144,8 +155,13 @@ fun MultiExitRulesScreen(
             if (uri == null) return@rememberLauncherForActivityResult
             scope.launch {
                 val text =
-                    withContext(Dispatchers.IO) {
-                        runCatching { readTextLimited(context, uri, MAX_IMPORT_BYTES) }.getOrNull()
+                    try {
+                        withContext(Dispatchers.IO) { readTextLimited(context, uri, MAX_IMPORT_BYTES) }
+                    } catch (e: CancellationException) {
+                        // 取消不是"导入失败": 原样上抛, 由作用域收尾
+                        throw e
+                    } catch (_: Exception) {
+                        null
                     }
                 if (text == null) {
                     Toast.makeText(context, importFailedLabel, Toast.LENGTH_SHORT).show()
@@ -256,7 +272,15 @@ fun MultiExitRulesScreen(
                         testResult = testResult,
                         onTextChange = viewModel::updateText,
                         onTestQueryChange = { testQuery = it },
-                        onRunTest = { scope.launch { testResult = viewModel.test(testQuery) } },
+                        onRunTest = {
+                            scope.launch {
+                                // 评估期间文本被改掉的话, 结论对当前规则已无效 (LaunchedEffect 只清
+                                // 已显示的结果, 清不掉在途返回), 所以回写前再比对一次。
+                                val evaluatedText = state.text
+                                val result = viewModel.test(testQuery)
+                                if (state.text == evaluatedText) testResult = result
+                            }
+                        },
                         onOpenAppPicker = { showAppPicker = true },
                     )
             }

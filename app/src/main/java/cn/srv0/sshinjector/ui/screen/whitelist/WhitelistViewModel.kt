@@ -35,6 +35,13 @@ class WhitelistViewModel
         val appsLoaded: StateFlow<Boolean> = _appsLoaded.asStateFlow()
 
         /**
+         * 应用列表是否在加载中。页面据此禁用刷新按钮 —— 刷新与首次加载都会走
+         * [loadApps] 的在途闸, 但按钮本身要给出可见反馈 (否则连点两次看起来像没反应)。
+         */
+        private val _isLoading = MutableStateFlow(false)
+        val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+
+        /**
          * 在途的应用列表加载任务。`PackageManager` 全量扫描可能耗时几百毫秒, 期间用户下拉刷新 /
          * 重进页面会再发一次 —— 两次结果完成的先后不确定, 后写的会覆盖先写的 (列表闪回旧数据)。
          * 只保留一个在途任务, 重复请求直接忽略 (缓存由 [InstalledAppsSource] 兜底)。
@@ -103,6 +110,7 @@ class WhitelistViewModel
             if (loadJob?.isActive == true) return
             loadJob =
                 viewModelScope.launch {
+                    _isLoading.value = true
                     try {
                         _cachedApps.value = installedAppsSource.load(forceRefresh)
                     } catch (e: CancellationException) {
@@ -113,8 +121,10 @@ class WhitelistViewModel
                             level = LogLevel.WARNING,
                             throttleKey = "应用列表加载失败",
                         )
+                    } finally {
+                        _appsLoaded.value = true
+                        _isLoading.value = false
                     }
-                    _appsLoaded.value = true
                 }
         }
 
@@ -172,3 +182,48 @@ internal fun areAllSelected(
     filtered: List<InstalledApp>,
     enabledPackages: Set<String>,
 ): Boolean = filtered.isNotEmpty() && filtered.all { it.packageName in enabledPackages }
+
+/** 三个滤器 chip 的计数 (纯数据, 与页面渲染解耦便于单测)。 */
+internal data class WhitelistFilterCounts(
+    val all: Int,
+    val selected: Int,
+    val system: Int,
+)
+
+/**
+ * 滤器 chip 的计数口径: 每个 chip 显示「切到那一页会看到多少行」。
+ *
+ * - [WhitelistFilterCounts.all]: 当前搜索与系统开关下「全部」页的行数;
+ * - [WhitelistFilterCounts.system]: 当前搜索命中的系统应用数。**刻意不受 `hideSystemApps` 影响** ——
+ *   系统页本来就绕过该开关 (见 [filterWhitelistApps]), 用 `filteredApps.count { isSystem }` 在默认
+ *   `hideSystemApps=true` 时会把「系统」页显示成 0;
+ * - [WhitelistFilterCounts.selected]: 已选包总数, 是白名单的全局事实, 不随搜索/滤器/系统开关变化。
+ *
+ * 旧实现直接取当前页的 `filteredApps.size`, 在「已选」页会把「全部」显示成已选数, 三个数字
+ * 互不同源 —— 本次统一成「每个 chip 的口径固定」。
+ */
+internal fun countWhitelistFilters(
+    allApps: List<InstalledApp>,
+    searchQuery: String,
+    hideSystemApps: Boolean,
+    enabledPackages: Set<String>,
+): WhitelistFilterCounts =
+    WhitelistFilterCounts(
+        all =
+            filterWhitelistApps(
+                allApps = allApps,
+                searchQuery = searchQuery,
+                hideSystemApps = hideSystemApps,
+                filterMode = WHITELIST_FILTER_ALL,
+                enabledPackages = enabledPackages,
+            ).size,
+        selected = enabledPackages.size,
+        system =
+            filterWhitelistApps(
+                allApps = allApps,
+                searchQuery = searchQuery,
+                hideSystemApps = hideSystemApps,
+                filterMode = WHITELIST_FILTER_SYSTEM,
+                enabledPackages = enabledPackages,
+            ).size,
+    )
