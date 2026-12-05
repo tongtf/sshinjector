@@ -1652,25 +1652,20 @@ class JschSshClient
             }
 
             var lastError: Exception? = null
-            var attempted = 0
-            var lastAttemptMs = 0L
-            // 全部候选都被"秒拒"(没有任何一次拖到 OPEN_STALL_MIN_MS) = 服务器主动回了
-            // CHANNEL_OPEN_FAILURE, 与"等不到 OPEN_CONFIRMATION 的超时"是两回事 (见下方归类)。
-            var stalledAny = false
-            val connectStartedAt = System.currentTimeMillis()
-            val deadlineAtMs = connectStartedAt + CHANNEL_BUDGET_MS
+            // 预算/迟滞/秒拒的账本 (纯逻辑, 有 JVM 单测): attempted 只在真正开始一次尝试时 +1。
+            val planner =
+                ChannelOpenPlanner(
+                    candidateCount = candidates.size,
+                    totalBudgetMs = CHANNEL_BUDGET_MS,
+                    shareMs = CHANNEL_BUDGET_PER_CANDIDATE_MS,
+                    maxAttemptMs = CHANNEL_CONNECT_TIMEOUT_MS.toLong(),
+                    stallThresholdMs = OPEN_STALL_MIN_MS,
+                )
             for (pooled in candidates) {
                 // 单候选超时 = min(候选份额, 剩余总预算, 硬上限): 份额保证首个候选吃满就换人,
                 // 总预算保证所有候选加起来不超 CHANNEL_BUDGET_MS (代理 10s 关连接前必须收尾)。
-                val attemptMs =
-                    ChannelOpenBudget.attemptTimeoutMs(
-                        deadlineAtMs = deadlineAtMs,
-                        nowMs = System.currentTimeMillis(),
-                        shareMs = CHANNEL_BUDGET_PER_CANDIDATE_MS,
-                        maxMs = CHANNEL_CONNECT_TIMEOUT_MS.toLong(),
-                    )
+                val attemptMs = planner.nextAttemptMs()
                 if (attemptMs <= 0) break
-                attempted++
                 val candidateStartedAt = System.currentTimeMillis()
                 try {
                     val channel =
@@ -1701,13 +1696,11 @@ class JschSshClient
                     }
                 } catch (e: Exception) {
                     val elapsedMs = System.currentTimeMillis() - candidateStartedAt
-                    lastAttemptMs = elapsedMs
                     // 拖到秒级 = 等不到 OPEN_CONFIRMATION (服务器还没把目标连上/会话读线程被堵),
                     // 与"服务器秒回 OPEN_FAILURE (目标不可达)"是两回事: 后者是目标问题, 不该怪会话。
                     // 这个区分只能靠耗时 —— JSch 对两种情况抛的是**同一条** "channel is not opened."
-                    if (elapsedMs >= OPEN_STALL_MIN_MS) {
+                    if (planner.onFailure(elapsedMs)) {
                         pooled.lastOpenStallAtMs = System.currentTimeMillis()
-                        stalledAny = true
                     }
                     Log.w(TAG, "createDirectChannel failed: $host:$port", e)
                     lastError = e
@@ -1721,10 +1714,12 @@ class JschSshClient
                     // (服务器禁用 exec 时探活返回 ROUND_TRIP_UNAVAILABLE, 不置位) —— 否则
                     // exec 受限的服务器上 suspect 常驻, 一次正常的目标层失败就会凑成 sessionDead。
                     val sessionDead =
-                        !pooled.session.isConnected ||
-                            e.message?.contains("session is down") == true ||
-                            pooled.suspect ||
-                            !isSessionWritable(pooled)
+                        planner.classifyFailure(
+                            sessionConnected = pooled.session.isConnected,
+                            message = e.message,
+                            suspect = pooled.suspect,
+                            sessionWritable = isSessionWritable(pooled),
+                        ) == ChannelOpenFailureKind.SESSION_DEAD
                     if (sessionDead) {
                         statChannelSessionFail.incrementAndGet()
                         pooled.healthy = false
@@ -1757,10 +1752,10 @@ class JschSshClient
                     "conn=${it.session.isConnected}/healthy=${it.healthy}"
                 }
             val detail =
-                "${lastError?.message} · 试了 $attempted/${candidates.size} 个候选" +
-                    " · 末次耗时 ${lastAttemptMs}ms · 在途通道 ${pool.sumOf { it.activeChannels.get() }}" +
+                "${lastError?.message} · 试了 ${planner.attempted}/${candidates.size} 个候选" +
+                    " · 末次耗时 ${planner.lastAttemptMs}ms · 在途通道 ${pool.sumOf { it.activeChannels.get() }}" +
                     " (pool: $poolState)"
-            if (ChannelOpenBudget.isFastRejectOnAllCandidates(attempted, candidates.size, stalledAny)) {
+            if (planner.isFastRejectOnAllCandidates()) {
                 // 每个候选都是 RTT 级被拒 = 服务器立刻回 CHANNEL_OPEN_FAILURE, 目标**在服务器上**
                 // 连不上/解析不出来 —— 假 IP 模式下客户端拿到 198.18.x.x 照常建连, 而真实 DNS
                 // 本该回 NXDOMAIN (真机: `update.kiwibrowser.com.unused`, 三个候选全 124ms 秒拒)。

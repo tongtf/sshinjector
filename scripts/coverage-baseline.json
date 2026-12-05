@@ -1,5 +1,5 @@
 {
-  "overall_line": 0.2923,
+  "overall_line": 0.2937,
   "packages": {
     "cn.srv0.sshinjector": 0.0,
     "cn.srv0.sshinjector.data.local": 0.0049,
@@ -9,7 +9,7 @@
     "cn.srv0.sshinjector.data.local.entity": 0.8507,
     "cn.srv0.sshinjector.data.local.preferences": 0.1167,
     "cn.srv0.sshinjector.data.remote.config": 0.8707,
-    "cn.srv0.sshinjector.data.remote.ssh": 0.2662,
+    "cn.srv0.sshinjector.data.remote.ssh": 0.2865,
     "cn.srv0.sshinjector.data.remote.tunnel": 0.6083,
     "cn.srv0.sshinjector.di": 0.0,
     "cn.srv0.sshinjector.domain.model": 0.9544,
