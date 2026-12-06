@@ -340,7 +340,11 @@ def prepare_worktree(repo_dir: Path, sha: str, run_id: int) -> Path:
     if worktree.exists():
         run_cmd(["git", "worktree", "remove", "--force", str(worktree)], repo_dir, timeout=120)
         shutil.rmtree(worktree, ignore_errors=True)
-    run_cmd(["git", "fetch", "origin", sha], repo_dir, timeout=600, check=True)
+    # 先取 main（失败 run 的 sha 一定可达）；直接 fetch 任意 sha 在某些服务器配置下会被拒。
+    run_cmd(["git", "fetch", "origin", "main"], repo_dir, timeout=600, check=True)
+    exists = run_cmd(["git", "cat-file", "-e", f"{sha}^{{commit}}"], repo_dir, timeout=60)
+    if exists.returncode != 0:
+        run_cmd(["git", "fetch", "origin", sha], repo_dir, timeout=600, check=True)
     run_cmd(["git", "worktree", "add", "--detach", str(worktree), sha], repo_dir, timeout=600, check=True)
     return worktree
 
