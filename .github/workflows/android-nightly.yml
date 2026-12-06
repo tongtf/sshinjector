@@ -53,6 +53,7 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Instrumented tests on emulator (Keystore / Room migration / DAO)
+        timeout-minutes: 30
         uses: reactivecircus/android-emulator-runner@v2
         env:
           # GitHub 托管 runner 没有 /dev/kvm 时, emulator-runner 会传 `-accel off`;
@@ -70,8 +71,22 @@ jobs:
           # x86_64 模拟器 vs arm-only ABI split: 用 universal APK 才能安装 (见 app/build.gradle.kts)
           script: ./gradlew connectedDebugAndroidTest -PuniversalApk
 
+      # 先上传报告: instrumented 失败后 mutation smoke 若卡住, 报告仍然可下载。
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: nightly-reports
+          path: |
+            app/build/reports/tests
+            app/build/test-results
+            app/build/reports/androidTests
+            app/build/outputs/androidTest-results
+          if-no-files-found: ignore
+
       - name: Repeat data-plane unit tests for flake detection
         if: always()
+        timeout-minutes: 15
         run: |
           for i in 1 2 3; do
             echo "=== flake run $i/3 ==="
@@ -85,15 +100,5 @@ jobs:
 
       - name: Mutation smoke (3 critical invariants)
         if: always()
+        timeout-minutes: 15
         run: python3 scripts/mutation_smoke.py
-
-      - name: Upload reports
-        if: failure()
-        uses: actions/upload-artifact@v5
-        with:
-          name: nightly-reports
-          path: |
-            app/build/reports/tests
-            app/build/test-results
-            app/build/reports/androidTests
-          if-no-files-found: ignore
