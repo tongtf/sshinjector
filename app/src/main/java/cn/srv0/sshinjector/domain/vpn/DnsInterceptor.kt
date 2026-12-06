@@ -1117,7 +1117,7 @@ class DnsInterceptor
                         cacheKey,
                         CacheEntry(
                             records = records.toList(),
-                            expireAt = System.currentTimeMillis() + minTtl.toLong() * 1000,
+                            expireAt = System.currentTimeMillis() + minTtl * 1000,
                         ),
                     )
                 }

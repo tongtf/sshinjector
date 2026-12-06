@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd 模板（默认每 5 分钟轮询一次，只处理新的失败 run）。
+
+  安装:
+    mkdir -p ~/.local/state/sshinjector-ci-autofix
+    sed -e "s#__REPO_DIR__#$HOME/workspace/sshinjector#g" \
+        -e "s#__HOME__#$HOME#g" \
+        scripts/com.tongtf.sshinjector.ci-autofix.plist.example \
+        > ~/Library/LaunchAgents/com.tongtf.sshinjector.ci-autofix.plist
+    launchctl unload ~/Library/LaunchAgents/com.tongtf.sshinjector.ci-autofix.plist 2>/dev/null || true
+    launchctl load ~/Library/LaunchAgents/com.tongtf.sshinjector.ci-autofix.plist
+
+  查看:
+    launchctl list | grep sshinjector
+    tail -f ~/.local/state/sshinjector-ci-autofix/watcher.log
+
+  卸载:
+    launchctl unload ~/Library/LaunchAgents/com.tongtf.sshinjector.ci-autofix.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tongtf.sshinjector.ci-autofix</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>__REPO_DIR__/scripts/ci_autofix.py</string>
+        <string>--once</string>
+        <string>--repo</string>
+        <string>tongtf/sshinjector</string>
+        <string>--repo-dir</string>
+        <string>__REPO_DIR__</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__REPO_DIR__</string>
+
+    <key>StartInterval</key>
+    <integer>300</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/.local/state/sshinjector-ci-autofix/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.local/state/sshinjector-ci-autofix/launchd.err.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/opt/homebrew/opt/openjdk@17/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>JAVA_HOME</key>
+        <string>/opt/homebrew/opt/openjdk@17</string>
+        <key>HOME</key>
+        <string>__HOME__</string>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

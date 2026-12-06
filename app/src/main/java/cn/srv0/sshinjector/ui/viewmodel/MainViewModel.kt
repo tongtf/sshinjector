@@ -94,12 +94,12 @@ class MainViewModel
         private val networkCallback =
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    Log.d("MainViewModel", "Network available: ${network?.networkHandle}")
+                    Log.d("MainViewModel", "Network available: ${network.networkHandle}")
                     onNetworkChanged()
                 }
 
                 override fun onLost(network: Network) {
-                    Log.d("MainViewModel", "Network lost: ${network?.networkHandle}")
+                    Log.d("MainViewModel", "Network lost: ${network.networkHandle}")
                     onNetworkChanged()
                 }
             }

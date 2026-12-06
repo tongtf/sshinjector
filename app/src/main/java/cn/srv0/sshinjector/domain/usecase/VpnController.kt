@@ -411,6 +411,7 @@ class VpnController
         }
 
         /** 清空日志 (replay 缓存 + 订阅方各自的列表由 LogViewModel 同步清理)。 */
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
         fun clearLogs() {
             _logFlow.resetReplayCache()
         }
@@ -2103,8 +2104,9 @@ class VpnController
                             LogLevel.DEBUG,
                         )
                     }
-                    socket = DatagramSocket()
-                    val protected = protectDatagramChannel?.invoke(socket!!) ?: false
+                    val datagramSocket = DatagramSocket()
+                    socket = datagramSocket
+                    val protected = protectDatagramChannel?.invoke(datagramSocket) ?: false
                     if (IS_DEBUG) {
                         addLog(
                             "DNS 绕过转发 · protect()=$protected",
@@ -2118,7 +2120,7 @@ class VpnController
                             throttleKey = "DNS 绕过保护失败",
                         )
                     }
-                    socket!!.soTimeout = SOCKET_TIMEOUT_MS
+                    datagramSocket.soTimeout = SOCKET_TIMEOUT_MS
 
                     // DNS 消息 = IP 载荷 − IP 头 − **8 字节 UDP 头**。
                     // 少减 8 会把 UDP 头一起当 DNS 发出去 (dstPort=0x0035 被对端当成 QDCOUNT
@@ -2154,13 +2156,13 @@ class VpnController
                             LogLevel.DEBUG,
                         )
                     }
-                    socket!!.send(packet)
+                    datagramSocket.send(packet)
 
                     // 接收响应 (F8: 512 → 4096, 与受保护 socket 的一致 —— 512 会截断带 EDNS/多条
                     // 记录/TXT 的应答, 截断后的报文解析必失败, 而客户端只看到"解析不到")
                     val responseBuf = ByteArray(4096)
                     val responsePacket = java.net.DatagramPacket(responseBuf, responseBuf.size)
-                    socket!!.receive(responsePacket)
+                    datagramSocket.receive(responsePacket)
                     val responseData = responseBuf.copyOfRange(0, responsePacket.length)
                     if (IS_DEBUG) {
                         addLog(
@@ -2289,6 +2291,7 @@ class VpnController
          * 非白名单模式 App 被 `addDisallowedApplication` 排除, 取到的本来就是物理网络 ——
          * 过滤对它是恒等变换, 无行为变化。
          */
+        @Suppress("DEPRECATION") // getAllNetworks 在 API 31+ 标记 deprecated, 但 VPN 活动时仍需枚举物理网络
         private fun getSystemDnsServers(): List<String> =
             try {
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager

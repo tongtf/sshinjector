@@ -218,6 +218,7 @@ class ConnectivityAppUidResolver
                 return uid ?: AppUidResolver.NO_UID
             }
 
+            @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
             override fun onComplete(onDone: (Int) -> Unit) {
                 deferred.invokeOnCompletion { cause ->
                     val uid = if (cause == null) deferred.getCompleted() else AppUidResolver.NO_UID

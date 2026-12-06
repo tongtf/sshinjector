@@ -87,6 +87,9 @@ class AdBlockManagerTest {
                         val reader = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
                         var line = reader.readLine()
                         while (!line.isNullOrEmpty()) line = reader.readLine()
+                        // 先计数再写: 客户端可能在 write/flush 返回后立刻结束 update()，
+                        // 旧顺序会让断言偶发看到 served=0（flaky）。
+                        served.incrementAndGet()
                         val header =
                             "HTTP/1.1 200 OK\r\n" +
                                 "Content-Length: ${bytes.size}\r\n" +
@@ -96,7 +99,6 @@ class AdBlockManagerTest {
                             write(bytes)
                             flush()
                         }
-                        served.incrementAndGet()
                     }
                 }
             } catch (_: Exception) {

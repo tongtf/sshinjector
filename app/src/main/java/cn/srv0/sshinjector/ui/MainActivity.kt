@@ -53,7 +53,7 @@ class MainActivity : FragmentActivity() {
             when (lang) {
                 LocaleManager.LANGUAGE_CHINESE -> Locale.SIMPLIFIED_CHINESE
                 LocaleManager.LANGUAGE_ENGLISH -> Locale.ENGLISH
-                LocaleManager.LANGUAGE_RUSSIAN -> Locale("ru")
+                LocaleManager.LANGUAGE_RUSSIAN -> Locale.forLanguageTag("ru")
                 else -> return
             }
         val config = resources.configuration

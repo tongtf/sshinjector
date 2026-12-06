@@ -476,7 +476,11 @@ class TcpStateMachine(
         /** 客户端 SYN 声明的 Window Scale shift (已 clamp 0..14); null = 未提供 (未协商缩放)。 */
         @Volatile var clientWscaleOffered: Int? = null
 
-        /** 窗口闸门的等待/唤醒监视器; 谓词与 wait 必须同持此锁, TUN 写入严禁在锁内 (见 awaitFlowCapacity)。 */
+        /**
+         * 窗口闸门的等待/唤醒监视器; 谓词与 wait 必须同持此锁, TUN 写入严禁在锁内 (见 awaitFlowCapacity)。
+         * 必须保留 `java.lang.Object`: wait/notifyAll 是 monitor 方法, `kotlin.Any` 没有。
+         */
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
         val flowLock = java.lang.Object()
 
         enum class TcpState {
