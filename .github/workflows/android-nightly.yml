@@ -18,7 +18,8 @@ permissions:
 jobs:
   instrumented:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 软件 TCG 启动 x86_64 API 33 比 KVM 慢很多, 给足余量 (仍需 emulator-boot-timeout)
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -53,12 +54,19 @@ jobs:
 
       - name: Instrumented tests on emulator (Keystore / Room migration / DAO)
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          # GitHub 托管 runner 没有 /dev/kvm 时, emulator-runner 会传 `-accel off`;
+          # 新版 emulator 默认拒绝软件 CPU 模拟, 报
+          # "Software CPU emulation (-accel off) is not supported" 后 boot 超时。
+          # 该环境变量是 emulator 官方提供的 TCG 软件模拟开关。
+          ANDROID_I_WANT_MY_TCG: yes
         with:
           api-level: 33
           target: google_apis
           arch: x86_64
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          emulator-boot-timeout: 900
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics
           script: ./gradlew connectedDebugAndroidTest
 
       - name: Repeat data-plane unit tests for flake detection
