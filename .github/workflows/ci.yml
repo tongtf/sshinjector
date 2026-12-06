@@ -120,7 +120,9 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v5
         with:
-          name: test-reports
+          # 不能与下面 if: always() 的 artifact 同名: 失败时两个步骤都会跑,
+          # 第二个会因 409 artifact already exists 把 job 再次判红 (2026-12-06 现场)。
+          name: test-reports-failure
           path: |
             app/build/reports/tests
             app/build/test-results
