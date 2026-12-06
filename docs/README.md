@@ -11,13 +11,13 @@
 | [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md) | 开发者指南：技术栈、构建、架构、数据面不变量、测试、发布 |
 | [USER_GUIDE.md](USER_GUIDE.md) | 安装、服务器管理（含一键配置向导 4 步）、白名单、连接状态、设置、域名统计、日志、排障、FAQ |
 | [server-setup.md](server-setup.md) | 服务端配置：一键配置内部流程、手动命令、OpenSSH/dropbear 差异、验证与回滚 |
-| [specs/2026-10-18-device-verification-checklist.md](specs/2026-10-18-device-verification-checklist.md) | **数据面改动的唯一回归矩阵**（场景 S0–S17 + 阈值速查）。新增计数器/告警行必须同步更新它 |
+| [specs/2026-10-18-device-verification-checklist.md](specs/2026-10-18-device-verification-checklist.md) | **数据面改动的唯一回归矩阵**（场景 S0–S46 + 阈值速查）。新增计数器/告警行必须同步更新它 |
 
 ## 辅助理解（时点快照，不是事实来源）
 
 | 文档 | 状态 |
 |------|------|
-| [diagrams/index.html](diagrams/index.html) | 仓库内 HTML 图集，**最后同步 2026-10-08**，已过期；**当前图集以 Wiki 的 [Diagrams](https://github.com/tongtf/sshinjector/wiki/Diagrams) 为准**（Mermaid，2026-12 按 v1.3.5 重画） |
+| [diagrams/index.html](diagrams/index.html) | 仓库内 HTML 图集，**最后同步 2026-10-08**，已过期；**当前图集以 Wiki 的 [Diagrams](https://github.com/tongtf/sshinjector/wiki/Diagrams) 为准**（Mermaid，2026-12 按 v1.3.5 重画；v1.3.7 数据通路未变） |
 | [diagrams/*.html](diagrams/) | 14 张图，覆盖系统架构、包流、TCP、DNS、VPN 建连/状态、SOCKS5 状态、SSH 重连、密钥、一键配置、甘特等；同上，仅作辅助 |
 | [evidence/2026-09-30-status-chain.md](evidence/2026-09-30-status-chain.md) | 一次排障取证记录（时点材料） |
 
