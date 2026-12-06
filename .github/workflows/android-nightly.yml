@@ -67,7 +67,8 @@ jobs:
           disable-animations: true
           emulator-boot-timeout: 900
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics
-          script: ./gradlew connectedDebugAndroidTest
+          # x86_64 模拟器 vs arm-only ABI split: 用 universal APK 才能安装 (见 app/build.gradle.kts)
+          script: ./gradlew connectedDebugAndroidTest -PuniversalApk
 
       - name: Repeat data-plane unit tests for flake detection
         if: always()

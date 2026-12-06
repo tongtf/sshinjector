@@ -103,7 +103,11 @@ android {
     // AAB 在 Play 侧本就按 ABI 自动分发, 不需要 APK splits。
     splits {
         abi {
-            isEnable = !project.hasProperty("forBundle")
+            // -PuniversalApk: 模拟器回归专用 (Android Nightly)。托管 runner 是 x86_64,
+            // arm-only split 会被 connectedDebugAndroidTest 判为 "0 compatible devices";
+            // 关闭 splits 后 debug APK 是 universal (含 x86_64 依赖 native lib), 可安装到模拟器。
+            // 不影响正常 Debug/Release 产物 (默认仍只有 arm64-v8a / armeabi-v7a)。
+            isEnable = !project.hasProperty("forBundle") && !project.hasProperty("universalApk")
             reset()
             include("arm64-v8a", "armeabi-v7a")
             isUniversalApk = false
