@@ -48,6 +48,15 @@ subprojects {
             force("org.jdom:jdom2:2.0.6.1")
             force("org.apache.httpcomponents:httpclient:4.5.14")
             force("org.apache.httpcomponents:httpcore:4.4.16")
+            // Room 2.8.4 的 room-migration 用 1.8.1 生成 serializers，而 app 的
+            // lifecycle/savedstate 传递依赖把 core 降到 1.7.3；androidTest 里
+            // room-migration 的 GeneratedSerializer 会 AbstractMethodError。
+            // 统一抬到 Room 声明的 1.8.1（core/json/bom 必须同版本）。
+            force("org.jetbrains.kotlinx:kotlinx-serialization-core:1.8.1")
+            force("org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.8.1")
+            force("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
+            force("org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.8.1")
+            force("org.jetbrains.kotlinx:kotlinx-serialization-bom:1.8.1")
             force("org.apache.httpcomponents:httpmime:4.5.14")
             force("com.google.protobuf:protobuf-java-util:4.35.1")
             // CVE-2026-102554: Guava 反序列化内存放大, 33.7.2 起修复
