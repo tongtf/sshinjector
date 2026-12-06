@@ -1935,7 +1935,12 @@ class JschSshClient
                     } else {
                         exec.setInputStream(java.io.ByteArrayInputStream(ByteArray(0)))
                     }
-                    exec.setErrStream(ByteArrayOutputStream())
+                    // JSch 的 getErrStream() 返回的是**远端 stderr 的输入流**（读端），
+                    // 不是 setErrStream 写入的 sink；必须自己保留 sink 引用再读它。
+                    // 旧代码把 exec.errStream 强转 ByteArrayOutputStream，永远为 null →
+                    // execSingleShot 的 stderr 恒为空（服务端错误详情全部丢失）。
+                    val stderrSink = ByteArrayOutputStream()
+                    exec.setErrStream(stderrSink)
                     exec.connect(timeoutMs)
 
                     val stdout = ByteArrayOutputStream()
@@ -1954,10 +1959,10 @@ class JschSshClient
                             val n = outStream.read(buf)
                             if (n > 0) stdout.write(buf, 0, n)
                         }
-                        val errData = (exec.errStream as? ByteArrayOutputStream)?.toByteArray()
-                        if (errData != null && errData.isNotEmpty()) {
+                        val errData = stderrSink.toByteArray()
+                        if (errData.isNotEmpty()) {
                             stderr.write(errData)
-                            (exec.errStream as ByteArrayOutputStream).reset()
+                            stderrSink.reset()
                         }
                         try {
                             Thread.sleep(50)
@@ -1973,6 +1978,8 @@ class JschSshClient
                             if (n <= 0) break
                             stdout.write(buf, 0, n)
                         }
+                        // 通道关闭瞬间可能还有 stderr 没被轮询取走
+                        stderr.write(stderrSink.toByteArray())
                     }
                     if (timedOut) {
                         exec.disconnect()
