@@ -12,7 +12,7 @@
 
 <div align="center">
   <img src="https://img.shields.io/badge/Android-13%2B-green.svg?style=flat-square&logo=android" alt="Android 13+">
-  <img src="https://img.shields.io/badge/version-1.3.6-blue.svg?style=flat-square" alt="v1.3.6">
+  <img src="https://img.shields.io/badge/version-1.3.7-blue.svg?style=flat-square" alt="v1.3.7">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="MIT License">
 </div>
 
@@ -28,7 +28,7 @@
 > 完整 5 分钟图文步骤见 **[docs/QUICKSTART.md](docs/QUICKSTART.md)**。
 
 1. **下载安装**：到 [Releases](https://github.com/tongtf/sshinjector/releases) 下载
-   `sshinjector-1.3.6-arm64-v8a-release.apk`（绝大多数手机；32 位设备选 `armeabi-v7a`）。
+   `sshinjector-1.3.7-arm64-v8a-release.apk`（绝大多数手机；32 位设备选 `armeabi-v7a`）。
 2. **添加服务器**：设置 → 服务器管理 → 右上角「+」→「一键服务器配置」。
    填服务器 IP、SSH 端口、root/sudo 账号；应用会自动生成密钥并完成服务端加固。
 3. **选应用（可选）**：设置 → 白名单，勾选需要走隧道的应用。
