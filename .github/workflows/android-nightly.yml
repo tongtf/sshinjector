@@ -52,24 +52,51 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
+      # 不用 reactivecircus/android-emulator-runner: 它在 boot 后无条件执行
+      # `adb shell input keyevent 82`, 一旦 adb 瞬时 Broken pipe(32) 就终止 emulator
+      # 并让整个 job 失败 (2026-12-07 Nightly #10 现场)。这里自己启动/等 boot/跑测试,
+      # adb 命令允许重试或忽略。
+      - name: Install emulator and system image
+        timeout-minutes: 15
+        run: |
+          sdkmanager --install "emulator" "system-images;android-33;google_apis;x86_64"
+          echo no | avdmanager create avd --force -n test \
+            -k "system-images;android-33;google_apis;x86_64" --device pixel_6
+
+      - name: Boot emulator
+        timeout-minutes: 35
+        env:
+          # 托管 runner 无 /dev/kvm: 必须显式 -accel off + TCG 开关
+          ANDROID_I_WANT_MY_TCG: yes
+        run: |
+          set -euo pipefail
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -accel off \
+            -port 5554 -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim \
+            -no-snapshot -no-metrics > /tmp/emulator.log 2>&1 &
+          adb wait-for-device
+          for i in $(seq 1 240); do
+            booted=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [ "$booted" = "1" ]; then echo "emulator booted after ${i} checks"; break; fi
+            sleep 5
+          done
+          booted=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+          if [ "$booted" != "1" ]; then
+            echo "::error::emulator did not boot in time"
+            tail -100 /tmp/emulator.log || true
+            exit 1
+          fi
+          # 动画关闭只是优化, adb 抖动不应让 job 失败
+          adb shell settings put global window_animation_scale 0.0 || true
+          adb shell settings put global transition_animation_scale 0.0 || true
+          adb shell settings put global animator_duration_scale 0.0 || true
+
       - name: Instrumented tests on emulator (Keystore / Room migration / DAO)
         timeout-minutes: 30
-        uses: reactivecircus/android-emulator-runner@v2
-        env:
-          # GitHub 托管 runner 没有 /dev/kvm 时, emulator-runner 会传 `-accel off`;
-          # 新版 emulator 默认拒绝软件 CPU 模拟, 报
-          # "Software CPU emulation (-accel off) is not supported" 后 boot 超时。
-          # 该环境变量是 emulator 官方提供的 TCG 软件模拟开关。
-          ANDROID_I_WANT_MY_TCG: yes
-        with:
-          api-level: 33
-          target: google_apis
-          arch: x86_64
-          disable-animations: true
-          emulator-boot-timeout: 900
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics
-          # x86_64 模拟器 vs arm-only ABI split: 用 universal APK 才能安装 (见 app/build.gradle.kts)
-          script: ./gradlew connectedDebugAndroidTest -PuniversalApk
+        run: ./gradlew connectedDebugAndroidTest -PuniversalApk --console=plain
+
+      - name: Stop emulator
+        if: always()
+        run: adb emu kill || true
 
       # 先上传报告: instrumented 失败后 mutation smoke 若卡住, 报告仍然可下载。
       - name: Upload reports
