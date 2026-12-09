@@ -386,12 +386,17 @@ jobs:
       - name: Assert release notes match the tagged commit
         run: |
           SUBJECT=$(git log -1 --pretty=%s)
-          if ! grep -qF -- "$SUBJECT" RELEASE_NOTES.md; then
+          # git-cliff 的 postprocessors 会剥掉括号内容、并把描述首字母大写,
+          # 所以不能拿原始 subject 直接 grep: 先归一化 (去 type(scope) 前缀 + 去括号 + 小写)
+          NORM=$(printf '%s' "$SUBJECT" | sed -E 's/^[a-z]+(\([^)]*\))?: //' | tr -d '()' | tr 'A-Z' 'a-z')
+          NOTES_NORM=$(tr -d '()' < RELEASE_NOTES.md | tr 'A-Z' 'a-z')
+          if [ -z "$NORM" ] || ! printf '%s' "$NOTES_NORM" | grep -qF -- "$NORM"; then
             echo "::error::release notes do not mention the tagged commit: $SUBJECT"
             echo "----- RELEASE_NOTES.md -----"
             cat RELEASE_NOTES.md
             exit 1
           fi
+          echo "release notes mention the tagged commit: $SUBJECT"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
