@@ -363,6 +363,19 @@ jobs:
           } > RELEASE_NOTES.md
           echo "fallback release notes generated (git-cliff outcome: ${{ steps.cliff.outcome }})"
 
+      # 重新发版 (tag 挪到新提交) 时, 曾经出现过「资产是新的、release notes 还是上一次的」
+      # 静默错位: 生成脚本/action 任一环读到旧 tag 就会这样, 而且完全无声。
+      # 这里用 tag 自身 HEAD 的 commit subject 做一次自检: 最新一条提交必须出现在 notes 里。
+      - name: Assert release notes match the tagged commit
+        run: |
+          SUBJECT=$(git log -1 --pretty=%s)
+          if ! grep -qF -- "$SUBJECT" RELEASE_NOTES.md; then
+            echo "::error::release notes do not mention the tagged commit: $SUBJECT"
+            echo "----- RELEASE_NOTES.md -----"
+            cat RELEASE_NOTES.md
+            exit 1
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
