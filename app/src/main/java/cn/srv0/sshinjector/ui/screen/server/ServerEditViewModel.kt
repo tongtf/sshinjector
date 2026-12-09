@@ -162,7 +162,9 @@ class ServerEditViewModel
                 try {
                     val newAlias = newServerKeyAlias()
                     val useBiometric = settingsDataStore.biometricUnlock.first()
-                    withContext(Dispatchers.IO) { keyManager.generateKeyPair(newAlias, 0, useBiometric) }
+                    withContext(Dispatchers.IO) {
+                        keyManager.generateKeyPair(newAlias, SshKeyManager.DEFAULT_ALGORITHM, useBiometric)
+                    }
                     refreshKeysNow()
                     onGenerated(newAlias)
                 } catch (e: CancellationException) {

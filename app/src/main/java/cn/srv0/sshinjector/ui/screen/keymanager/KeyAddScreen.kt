@@ -40,6 +40,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
+import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
+import cn.srv0.sshinjector.data.remote.ssh.newGeneratedKeyAlias
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 
@@ -52,7 +54,7 @@ fun KeyAddScreen(
 ) {
     var showGenerateDialog by rememberSaveable { mutableStateOf(false) }
     var showImportDialog by rememberSaveable { mutableStateOf(false) }
-    var generateAlgorithm by rememberSaveable { mutableIntStateOf(0) }
+    var generateAlgorithm by rememberSaveable { mutableIntStateOf(SshKeyManager.DEFAULT_ALGORITHM) }
     // 明文私钥刻意用 remember (不进 SavedState): 旋转会丢, 但绝不会被序列化落盘。
     var importedKey by remember { mutableStateOf("") }
     var importIsPublic by rememberSaveable { mutableStateOf(false) }
@@ -169,7 +171,7 @@ fun KeyAddScreen(
             onConfirm = { algo ->
                 showGenerateDialog = false
                 viewModel.generateKeyPair(
-                    "key_${System.currentTimeMillis()}",
+                    newGeneratedKeyAlias("key_"),
                     algo,
                     false,
                 )

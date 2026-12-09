@@ -18,7 +18,7 @@ sealed class TunnelConfig {
         val sshUsername: String,
         val sshKeyAlias: String,
         val sshPassword: String? = null,
-        val sshKeyAlgorithm: String = "ECDSA_P256",
+        val sshKeyAlgorithm: String = "ECDSA_P384",
         val socksPort: Int = 1080,
         /**
          * 服务器行 id (C-1): 运行时隧道曾丢这个字段, 导致 `persistFingerprint` 的 `id <= 0` 早退,

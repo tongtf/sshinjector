@@ -192,6 +192,12 @@ dependencies {
 
     // SSH Client - mwiede/jsch (维护活跃的 JSch 分支，支持 Ed25519)
     implementation("com.github.mwiede:jsch:2.28.7")
+    // JSch 的 bc.* 算法实现 (curve25519 / ssh-ed25519 / ML-KEM / chacha20-poly1305) 依赖 BC。
+    // Android 的 D8 不处理 jsch 的 MR-JAR, 运行时 JavaVersion 恒为 8 → JSch 把 xdh/ssh-ed25519/
+    // keypairgen.eddsa 全部映射到 com.jcraft.jsch.bc.* ; 没有 BC 这些算法会被静默过滤
+    // (退回 ECDH/ECDSA/RSA, 且 Ed25519 客户端密钥完全不可用)。版本已在根 build.gradle.kts
+    // 的 resolutionStrategy 里 force 到 1.85.2, 这里必须显式声明依赖。
+    implementation("org.bouncycastle:bcprov-jdk18on:1.85.2")
 
     // DNS 解析
     implementation("dnsjava:dnsjava:3.6.5")

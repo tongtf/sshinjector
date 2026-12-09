@@ -5,7 +5,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
+import cn.srv0.sshinjector.data.remote.ssh.GENERATED_KEY_ALIAS_MAX_LENGTH
 import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
+import cn.srv0.sshinjector.data.remote.ssh.newGeneratedKeyAlias
 import cn.srv0.sshinjector.domain.model.LoginCredential
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.ServerProvisionerContract
@@ -22,7 +24,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import java.util.UUID
 import javax.inject.Inject
 
 /** 向导步骤 */
@@ -250,7 +251,7 @@ class ServerWizardViewModel
                     // 也必须 setUserAuthenticationRequired — 否则向导(密钥主入口)建的密钥
                     // 永远不带生物识别保护, 设置里的开关对这批服务器静默无效
                     val useBiometric = settingsDataStore.biometricUnlock.first()
-                    keyManager.generateKeyPair(alias, 0, requireBiometric = useBiometric)
+                    keyManager.generateKeyPair(alias, SshKeyManager.DEFAULT_ALGORITHM, requireBiometric = useBiometric)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -335,7 +336,7 @@ class ServerWizardViewModel
                             port = _port.value.toIntOrNull() ?: 22,
                             username = account,
                             keyAlias = alias,
-                            keyAlgorithm = ServerConfig.KeyAlgorithm.ECDSA_P256,
+                            keyAlgorithm = ServerConfig.KeyAlgorithm.ECDSA_P384,
                             isActive = false,
                         ),
                         setAsDefault = false,
@@ -368,17 +369,9 @@ class ServerWizardViewModel
         }
     }
 
-/** 生成的密钥别名的最大长度 (Keystore 接受任意长度, 但日志/UID 备注不宜太长)。 */
-private const val MAX_KEY_ALIAS_LENGTH = 64
-
 /**
- * 新建服务器密钥的别名 (`server_key_` + 32 位十六进制)。
- *
- * 用 UUID 而不是时间戳: 同一毫秒内完成两次生成会得到**相同**别名, 后一次
- * `generateKeyPair` 会覆盖前一条 Keystore 记录, 让先绑定该别名的服务器
- * 静默失去私钥。UUID 无需额外同步即可保证唯一。
+ * 新建服务器密钥的别名: 统一走 [newGeneratedKeyAlias] 的短名 + 唯一后缀口径
+ * (`server_key_` + 12 hex, 总长 ≤ [GENERATED_KEY_ALIAS_MAX_LENGTH])。
+ * 旧实现用 32 hex + take(64), 名字过长且没有统一上限。
  */
-internal fun newServerKeyAlias(): String {
-    val compact = UUID.randomUUID().toString().replace("-", "")
-    return ("server_key_$compact").take(MAX_KEY_ALIAS_LENGTH)
-}
+internal fun newServerKeyAlias(): String = newGeneratedKeyAlias("server_key_")

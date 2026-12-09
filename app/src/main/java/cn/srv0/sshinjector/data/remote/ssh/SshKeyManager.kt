@@ -17,8 +17,11 @@ import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.PublicKey
+import java.security.interfaces.ECKey
+import java.security.interfaces.RSAPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.util.Date
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -56,9 +59,10 @@ class SshKeyManager
 
         fun generateKeyPair(
             alias: String,
-            algorithm: Int = 0,
+            algorithm: Int = DEFAULT_ALGORITHM,
             requireBiometric: Boolean = false,
         ): String {
+            requireGeneratableKeyAlgorithm(algorithm)
             val fullAlias = "$aliasPrefix$alias"
             val safeName = fullAlias.replace("/", "_")
             // 查全三处 (与 importPrivateKey/importPublicKey 同口径): 只查 Keystore 会让同名的
@@ -73,13 +77,13 @@ class SshKeyManager
             }
 
             val keyPair =
-                if (algorithm == 3) {
+                if (algorithm == ALG_ED25519) {
                     // Ed25519: 强制使用 AndroidKeyStore (API 31+)，禁用软件密钥降级以保护私钥
                     val kg =
                         try {
                             KeyPairGenerator.getInstance("Ed25519", "AndroidKeyStore")
                         } catch (e: Exception) {
-                            error("设备不支持 Ed25519 硬件密钥, 请改用 ECDSA P-256")
+                            error("设备不支持 Ed25519 硬件密钥, 请改用 ECDSA P-384")
                         }
                     kg.initialize(
                         KeyGenParameterSpec
@@ -104,10 +108,11 @@ class SshKeyManager
                 } else {
                     val (algoName, curveSpec) =
                         when (algorithm) {
-                            0 -> "EC" to ECGenParameterSpec("secp256r1")
-                            1 -> "RSA" to null
-                            2 -> "EC" to ECGenParameterSpec("secp384r1")
-                            else -> "EC" to ECGenParameterSpec("secp256r1")
+                            ALG_RSA4096 -> "RSA" to null
+                            ALG_ECDSA_P384 -> "EC" to ECGenParameterSpec("secp384r1")
+                            // Ed25519 由外层分支处理, P-256/未知算法已被入口闸门拒绝;
+                            // 这里只留防御性 else, 不重复一套错误文案 (OCR 2026-12-09)
+                            else -> error("不支持生成未知密钥算法: $algorithm")
                         }
 
                     val kg = KeyPairGenerator.getInstance(algoName, "AndroidKeyStore")
@@ -118,7 +123,7 @@ class SshKeyManager
                                 KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY,
                             ).apply {
                                 curveSpec?.let { setAlgorithmParameterSpec(it) }
-                                if (algorithm == 1) setKeySize(2048)
+                                if (algorithm == ALG_RSA4096) setKeySize(RSA_KEY_BITS)
                                 setDigests(
                                     KeyProperties.DIGEST_SHA256,
                                     KeyProperties.DIGEST_SHA384,
@@ -136,7 +141,7 @@ class SshKeyManager
                 }
 
             // Ed25519: 可能在 AndroidKeyStore 或文件中
-            if (algorithm == 3) {
+            if (algorithm == ALG_ED25519) {
                 if (!keyStore.containsAlias(fullAlias)) {
                     // 不在 AndroidKeyStore，使用 AES-GCM 加密后持久化到文件
                     val wrappingKey = getOrCreateImportWrapperKey()
@@ -158,11 +163,10 @@ class SshKeyManager
             publicKeyCache[fullAlias] = pubKeyStr
             algorithmCache[fullAlias] =
                 when (algorithm) {
-                    0 -> "ECDSA P-256"
-                    1 -> "RSA 2048"
-                    2 -> "ECDSA P-384"
-                    3 -> "Ed25519"
-                    else -> "ECDSA P-256"
+                    ALG_ECDSA_P384 -> "ECDSA P-384"
+                    ALG_RSA4096 -> "RSA $RSA_KEY_BITS"
+                    ALG_ED25519 -> "Ed25519"
+                    else -> error("不支持生成未知密钥算法: $algorithm")
                 }
             creationDateCache[fullAlias] = Date().toString().take(10)
             Log.d("SshKeyManager", "Key generated successfully: $fullAlias")
@@ -550,9 +554,13 @@ class SshKeyManager
             }
 
             val entry = keyStore.getEntry(fullAlias, null) as? KeyStore.PrivateKeyEntry
-            val keystoreAlgorithm = entry?.certificate?.publicKey?.algorithm ?: entry?.privateKey?.algorithm
-            if (keystoreAlgorithm != null) algorithmCache[fullAlias] = keystoreAlgorithm
-            return keystoreAlgorithm ?: "未知"
+            // Android Keystore 对 ECDSA P-256/P-384 的 getAlgorithm() 都只返回 "EC" —— 旧版直接
+            // 把它缓存下来, 于是重启后 P-384 密钥在列表里显示成和旧 P-256 一样的 "EC"。
+            // 实际曲线要看 ECKey.params.order.bitLength(), 不是 getAlgorithm()。
+            val description =
+                describeKeystoreKeyAlgorithm(entry?.certificate?.publicKey, entry?.privateKey)
+            if (description != null) algorithmCache[fullAlias] = description
+            return description ?: "未知"
         }
 
         fun getKeyCreationDate(alias: String): String {
@@ -655,8 +663,10 @@ class SshKeyManager
             val (algorithm, keyBytes) =
                 when (publicKey) {
                     is java.security.interfaces.ECPublicKey -> {
-                        val keyBits = publicKey.w.affineX.bitLength()
-                        val coordSize = if (keyBits > 320) 48 else 32
+                        // 用曲线阶位数判断, 不用仿射 X 的 bitLength(): P-384 的 X 坐标理论上
+                        // 可能高位为 0 而 <320, 那样会把真正的 P-384 误编码成 nistp256。
+                        val keyBits = (publicKey as ECKey).params.order.bitLength()
+                        val coordSize = if (keyBits > ECDSA_P384_MIN_BITS) 48 else 32
                         val algName = if (coordSize == 48) "ecdsa-sha2-nistp384" else "ecdsa-sha2-nistp256"
                         val curveName = if (coordSize == 48) "nistp384" else "nistp256"
 
@@ -730,7 +740,7 @@ class SshKeyManager
                 }
 
             val encoded = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
-            return "$algorithm $encoded ${generatedKeyComment(System.currentTimeMillis())}"
+            return "$algorithm $encoded ${generatedKeyComment(publicKey)}"
         }
 
         private fun writeString(
@@ -856,6 +866,24 @@ class SshKeyManager
         }
 
         companion object {
+            // 生成密钥的算法选择。**数值保持历史兼容** (0=P-256 已停用, 1=RSA, 2=P-384, 3=Ed25519):
+            // 这些 Int 会经 ViewModel/旧 SavedState 传递, 重排会让“上次的选择”指向别的算法。
+            // UI 不再列出 P-256, 生成入口也由 requireGeneratableKeyAlgorithm 显式拒绝它。
+            const val ALG_ECDSA_P256 = 0
+            const val ALG_RSA4096 = 1
+            const val ALG_ECDSA_P384 = 2
+            const val ALG_ED25519 = 3
+
+            /**
+             * 新建密钥的默认算法 = OpenSSH master `ssh-keygen` 的新默认 (ecdsa / nistp384)。
+             * P-256 (128-bit 安全级) 不再提供生成; Ed25519 虽也好, 但 AndroidKeyStore 的
+             * Ed25519 支持依赖设备/版本, 而 P-384 全平台可用。
+             */
+            const val DEFAULT_ALGORITHM = ALG_ECDSA_P384
+
+            /** RSA 位数 (OpenSSH master 默认已是 3072; 这里取 4096, 兼顾寿命与生成耗时)。 */
+            const val RSA_KEY_BITS = 4096
+
             // PEM 缓存最大条目数，防止内存泄漏
             private const val MAX_PEM_CACHE_SIZE = 10
 
@@ -864,6 +892,50 @@ class SshKeyManager
             private const val GCM_TAG_BYTES = 16
         }
     }
+
+/**
+ * 生成密钥的算法闸门: **P-256 不再提供生成** (128-bit 安全级), 也不允许未知算法静默回落到 P-256。
+ *
+ * 存量 P-256 密钥/导入的 P-256 私钥仍然可用 —— 这里只挡“新建”, 不动读取/签名路径。
+ * 数值常量保持历史兼容 (0 仍是旧 P-256), 但 UI 不会列出它, 这里再挡一层, 防止绕过 UI 调用。
+ */
+internal fun requireGeneratableKeyAlgorithm(algorithm: Int) {
+    when (algorithm) {
+        SshKeyManager.ALG_ECDSA_P384,
+        SshKeyManager.ALG_RSA4096,
+        SshKeyManager.ALG_ED25519,
+        -> Unit
+        SshKeyManager.ALG_ECDSA_P256 ->
+            error("ECDSA P-256 已停止提供生成, 请选择 ECDSA P-384 / RSA 4096 / Ed25519")
+        else -> error("不支持生成未知密钥算法: $algorithm")
+    }
+}
+
+/**
+ * Keystore 条目的**人话算法标签**。Keystore 的 `getAlgorithm()` 对 P-256/P-384 都是 "EC",
+ * 直接展示会让新生成的 P-384 看起来和旧 P-256 一样。曲线信息只能从 [ECKey.params] 取。
+ * 只用于 UI 展示/缓存, 不参与签名或协议协商。
+ */
+internal fun describeKeystoreKeyAlgorithm(
+    publicKey: PublicKey?,
+    privateKey: PrivateKey?,
+): String? {
+    val ecKey = publicKey as? ECKey ?: privateKey as? ECKey
+    if (ecKey != null) {
+        return when {
+            ecKey.params.order.bitLength() > 512 -> "ECDSA P-521"
+            ecKey.params.order.bitLength() > ECDSA_P384_MIN_BITS -> "ECDSA P-384"
+            else -> "ECDSA P-256"
+        }
+    }
+    val rsaKey = publicKey as? RSAPublicKey
+    if (rsaKey != null) return "RSA ${rsaKey.modulus.bitLength()}"
+    val algorithm = publicKey?.algorithm ?: privateKey?.algorithm ?: return null
+    return when {
+        algorithm.equals("Ed25519", ignoreCase = true) -> "Ed25519"
+        else -> algorithm
+    }
+}
 
 /**
  * 导入私钥落盘载荷上限 (4B 口令长度 + 口令 + PEM 字节), 读取端 [SshKeyManager] 的 loadImportedPem
@@ -907,11 +979,45 @@ private fun requirePayloadSize(payloadSize: Int) {
     }
 }
 
+/** 生成密钥别名的总长度上限 (含前缀)。Keystore 不限制, 但 UI/日志/二维码都按短名更好读。 */
+const val GENERATED_KEY_ALIAS_MAX_LENGTH = 24
+
+/**
+ * 生成短且唯一的密钥别名: `key_<19 hex>` / `server_key_<12 hex>`。
+ *
+ * 用 UUID 而不是毫秒时间戳: 同一毫秒连续生成会撞别名, 后一次覆盖前一条 Keystore 记录。
+ * 截断只影响可读性, 12 hex = 48 bit 随机后缀, 足以避免本项目量级下的碰撞。
+ */
+internal fun newGeneratedKeyAlias(prefix: String): String {
+    require(prefix.length <= GENERATED_KEY_ALIAS_MAX_LENGTH - 8) {
+        "密钥别名前缀过长: $prefix"
+    }
+    val suffix = UUID.randomUUID().toString().replace("-", "")
+    return (prefix + suffix).take(GENERATED_KEY_ALIAS_MAX_LENGTH)
+}
+
 /**
  * 生成公钥 comment (顶层, 便于纯 JVM 单测)。
  *
- * 必须是**单 token**: `Date().toString()` 含空格, 会把 `authorized_keys` 行切成多段;
- * 旧校验按 `\s+` 严格 2..3 段 → 一键配置向导恒报"公钥格式非法" (2026-11-25 复核)。
- * 毫秒时间戳同时保证每次生成的 comment 不重复。
+ * 格式: `sshinjector-<算法>`，例如 `sshinjector-p384`。必须是**单 token**:
+ * 旧格式 `android-generated@<13 位毫秒>` 又长又不说明算法, `Date().toString()` 含空格
+ * 还会把 `authorized_keys` 行切成多段 (2026-11-25 复核)。
+ * comment 不参与身份识别 —— 公钥 blob 本身唯一, 重复 comment 不影响 authorized_keys。
  */
-internal fun generatedKeyComment(nowMs: Long): String = "android-generated@$nowMs"
+internal fun generatedKeyComment(publicKey: PublicKey): String {
+    val ec = publicKey as? ECKey
+    if (ec != null) {
+        return if (ec.params.order.bitLength() > ECDSA_P384_MIN_BITS) {
+            "sshinjector-p384"
+        } else {
+            "sshinjector-p256"
+        }
+    }
+    val rsa = publicKey as? RSAPublicKey
+    if (rsa != null) return "sshinjector-rsa${rsa.modulus.bitLength()}"
+    return if (publicKey.algorithm.equals("Ed25519", ignoreCase = true)) {
+        "sshinjector-ed25519"
+    } else {
+        "sshinjector-key"
+    }
+}

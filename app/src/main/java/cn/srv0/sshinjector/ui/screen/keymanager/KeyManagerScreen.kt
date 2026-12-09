@@ -64,6 +64,8 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.remote.ssh.KeyKind
+import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
+import cn.srv0.sshinjector.data.remote.ssh.newGeneratedKeyAlias
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.component.rememberClickGuard
 import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
@@ -83,7 +85,7 @@ fun KeyManagerScreen(
     val activeKey by viewModel.activeKey.collectAsState()
 
     var showGenerateDialog by remember { mutableStateOf(false) }
-    var generateAlgorithm by remember { mutableIntStateOf(0) }
+    var generateAlgorithm by remember { mutableIntStateOf(SshKeyManager.DEFAULT_ALGORITHM) }
     var importedKey by remember { mutableStateOf("") }
     var importIsPublic by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
@@ -401,7 +403,7 @@ fun KeyManagerScreen(
                 onConfirm = { algo ->
                     showGenerateDialog = false
                     viewModel.generateKeyPair(
-                        "key_${System.currentTimeMillis()}",
+                        newGeneratedKeyAlias("key_"),
                         algo,
                         false,
                     )
@@ -637,14 +639,24 @@ fun GenerateKeyDialog(
     selectedAlgorithm: Int,
     onAlgorithmChange: (Int) -> Unit,
 ) {
-    val algorithms = listOf("ECDSA P-256", "RSA 2048", "ECDSA P-384", "Ed25519")
+    // 直接列算法常量而不是列表下标: 旧下标 0 (P-256) 已停用, 重排下标会让历史状态指向错算法。
+    val algorithms =
+        listOf(
+            SshKeyManager.ALG_ECDSA_P384 to "ECDSA P-384 (推荐)",
+            SshKeyManager.ALG_RSA4096 to "RSA 4096",
+            SshKeyManager.ALG_ED25519 to "Ed25519",
+        )
+    // 旧版本 SavedState 里可能留着 0 (停用后的 P-256): 直接带进 Dialog 既不选中也会在
+    // 确认时被生成闸门拒绝。这里静默归位到默认算法, 用户看到的是正常预选项。
+    val effectiveAlgorithm =
+        algorithms.firstOrNull { it.first == selectedAlgorithm }?.first ?: SshKeyManager.DEFAULT_ALGORITHM
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.key_generate)) },
         text = {
             Column {
-                algorithms.forEachIndexed { index, name ->
+                algorithms.forEach { (algorithm, name) ->
                     Surface(
                         modifier =
                             Modifier
@@ -652,12 +664,12 @@ fun GenerateKeyDialog(
                                 .padding(vertical = 4.dp),
                         shape = RoundedCornerShape(8.dp),
                         color =
-                            if (selectedAlgorithm == index) {
+                            if (effectiveAlgorithm == algorithm) {
                                 MaterialTheme.colorScheme.primaryContainer
                             } else {
                                 MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
                             },
-                        onClick = { onAlgorithmChange(index) },
+                        onClick = { onAlgorithmChange(algorithm) },
                     ) {
                         Row(
                             modifier =
@@ -668,7 +680,7 @@ fun GenerateKeyDialog(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(name, fontSize = 14.sp)
-                            if (selectedAlgorithm == index) {
+                            if (effectiveAlgorithm == algorithm) {
                                 Text("✓", color = MaterialTheme.colorScheme.primary)
                             }
                         }
@@ -678,7 +690,7 @@ fun GenerateKeyDialog(
         },
         confirmButton = {
             val guard = rememberClickGuard()
-            Button(onClick = { guard { onConfirm(selectedAlgorithm) } }) {
+            Button(onClick = { guard { onConfirm(effectiveAlgorithm) } }) {
                 Text(stringResource(R.string.generate))
             }
         },

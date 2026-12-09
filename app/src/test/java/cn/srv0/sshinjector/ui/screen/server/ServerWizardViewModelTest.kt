@@ -178,7 +178,7 @@ class ServerWizardViewModelTest {
             // 保存的 keyAlias 必须就是 generateKeyPair 实际创建的别名 —— 硬编码成别的值
             // 会让服务器指向一个不存在的密钥, 连接时才炸 (且错误信息完全无关)
             val aliasCaptor = argumentCaptor<String>()
-            verify(keyManager).generateKeyPair(aliasCaptor.capture(), eq(0), eq(false))
+            verify(keyManager).generateKeyPair(aliasCaptor.capture(), eq(SshKeyManager.DEFAULT_ALGORITHM), eq(false))
             assertEquals(
                 "saved keyAlias must match the generated key",
                 aliasCaptor.firstValue,

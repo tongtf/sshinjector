@@ -11,7 +11,7 @@ data class ServerConfig(
     val port: Int = 22,
     val username: String,
     val keyAlias: String,
-    val keyAlgorithm: KeyAlgorithm = KeyAlgorithm.ECDSA_P256,
+    val keyAlgorithm: KeyAlgorithm = KeyAlgorithm.ECDSA_P384,
     var isActive: Boolean = false,
     val createdAt: Date = Date(),
     var updatedAt: Date = Date(),
@@ -25,7 +25,13 @@ data class ServerConfig(
     val socksPort: Int = 1080, // 本地 SOCKS5 监听端口
     val hostKeyFingerprint: String? = null, // SSH Host Key 指纹 (SHA256)
 ) {
-    enum class KeyAlgorithm { Ed25519, RSA4096, ECDSA_P256 }
+    /**
+     * 服务器绑定的密钥算法 (仅展示/兼容旧库用 —— 实际签名能力由 [keyAlias] 指向的密钥决定)。
+     * **新建密钥默认 ECDSA_P384**: OpenSSH master 的 `ssh-keygen` 已把默认密钥类型从 Ed25519
+     * 改成 `ecdsa`/nistp384, 且 P-256 (128-bit 安全级) 不再推荐、不再提供生成。
+     * `ECDSA_P256` 仅为读取旧库 / 兼容存量密钥保留。
+     */
+    enum class KeyAlgorithm { Ed25519, RSA4096, ECDSA_P256, ECDSA_P384 }
 }
 
 data class WhitelistApp(

@@ -15,7 +15,7 @@ data class ServerEntity(
     @ColumnInfo(name = "port") val port: Int = 22,
     @ColumnInfo(name = "username") val username: String,
     @ColumnInfo(name = "keyAlias") val keyAlias: String, // Android Keystore 别名
-    @ColumnInfo(name = "keyAlgorithm") val keyAlgorithm: String = "Ed25519",
+    @ColumnInfo(name = "keyAlgorithm") val keyAlgorithm: String = "ECDSA_P384",
     @ColumnInfo(name = "keyPassphrase") val keyPassphrase: String? = null, // 遗留字段, 私钥 passphrase 由 SshKeyManager 独立管理
     @ColumnInfo(name = "password") val password: String? = null,
     @ColumnInfo(name = "isActive") val isActive: Boolean = false,

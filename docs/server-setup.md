@@ -179,6 +179,17 @@ Match User sshproxy
 | `PasswordAuthentication no` | 仅公钥认证，杜绝密码爆破 |
 | `PubkeyAuthentication yes` | 启用公钥认证 |
 
+### 5.1 推荐的算法与重协商 (手动加固, 脚本不改)
+
+一键脚本只写 `Match User sshproxy` 块, **不动全局 KEX/Cipher/MAC/RekeyLimit** —— 这些会影响同一台服务器上的其它用户, 请在备份后手工决定。实测本机 OpenSSH 10.0p2 的默认 `KexAlgorithms` 已是 `mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,diffie-hellman-group-exchange-sha256` (PQ 混合在首位); 而 `sshd -T | grep rekeylimit` 常为 `0 0`, 表示**一次 KEX 罩住整条会话**。对隧道这种长会话, 建议加一行限制单次密钥的年龄, 让被动录音的可用窗口变小:
+
+```ini
+# 放在 Match 块之前 (全局指令); 改前 cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.bak
+RekeyLimit 1G 1h
+```
+
+客户端侧已按 `/etc/ssh/ssh_host_*_key` 的类型固定指纹 (TOFU): **不要随手重新生成主机密钥**, 否则客户端会按设计报 CHANGED 并中止连接。如需升级, 先在 App 里「重置主机指纹」并带外核对新指纹。
+
 ---
 
 ## 6. 安全门控：校验配置 + 重载 sshd（仅 OpenSSH 后端）

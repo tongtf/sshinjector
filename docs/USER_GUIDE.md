@@ -69,7 +69,7 @@ cd sshinjector
 | 1. 服务器 | 名称、主机、SSH 端口（默认 22） | 主机名/IPv4/IPv6、端口、名称在保存前统一校验 |
 | 2. 登录 | 服务器上有 **root 或 sudo 权限**的用户名与密码 | 仅用于本次远程配置，**不入库**；免密 sudo 也可 |
 | 3. 配置 | 等待 6 个子步骤 | 检测权限 → 上传脚本并校验 SHA-256 → 上传公钥 → 执行脚本 → 验证 → 完成 |
-| 4. 完成 | 点「保存」 | 服务器登录用户名固定为 `sshproxy`，密钥别名指向向导自动生成的 ECDSA P-256 密钥 |
+| 4. 完成 | 点「保存」 | 服务器登录用户名固定为 `sshproxy`，密钥别名指向向导自动生成的 ECDSA P-384 密钥 |
 
 向导自动生成密钥（设置里开启生物识别解锁时，该密钥也受生物识别保护），无需先去密钥管理页生成。脚本哈希在本机和远端双重校验，不一致立即中止并报「脚本完整性校验失败」；无 root/sudo 时落「仅本机配置」（仍生成密钥并允许保存，需自行部署公钥）。
 
@@ -85,7 +85,7 @@ OpenSSH 上脚本自动完成：创建 `sshproxy` 账户（`nologin` + 锁定密
 | 主机 | 服务器 IP 或域名 |
 | 端口 | SSH 端口（默认 22） |
 | 用户名 | SSH 登录用户（手动模式填你自己的用户名） |
-| 密钥算法 | ECDSA P-256 / P-384 / RSA 4096 / Ed25519（可生成或导入） |
+| 密钥算法 | ECDSA P-384（默认）/ RSA 4096 / Ed25519（可生成或导入；存量 P-256 仍可用但不再提供新建） |
 
 手动模式需自行把公钥部署到 `~/.ssh/authorized_keys`，详见 [server-setup.md](server-setup.md)。
 
@@ -101,7 +101,7 @@ grep -E '^(AllowTcpForwarding|GatewayPorts)' /etc/ssh/sshd_config
 
 ## 4. 密钥管理
 
-- **生成**：应用内生成 ECDSA P-256 密钥对，私钥保存在 Android Keystore（硬件级隔离）；也可选 P-384
+- **生成**：默认生成 ECDSA P-384 密钥对（对齐 OpenSSH 新默认），私钥保存在 Android Keystore（硬件级隔离）；也可选 RSA 4096 / Ed25519。P-256 只有 128-bit 安全级，已不再提供生成；已有 P-256 密钥和导入的 P-256 私钥不受影响。生成的别名统一为短格式（`key_<随机>` / `server_key_<随机>`，≤24 字符），公钥末尾备注为 `sshinjector-p384` / `sshinjector-ed25519` / `sshinjector-rsa4096`
 - **导入**：从文件导入已有私钥（OpenSSH 格式，含 Ed25519 / RSA）；导入私钥时可填写「私钥口令」（带口令的密钥必须填）；导入密钥同样以 AES-256-GCM 加密存储，口令随密钥一并加密
 - **导出**：导出公钥（OpenSSH 格式）部署到服务器
 - **二维码**：通过二维码分享公钥
@@ -245,7 +245,7 @@ grep -E '^(AllowTcpForwarding|GatewayPorts)' /etc/ssh/sshd_config
 ## 10. FAQ
 
 **Q: 支持哪些 SSH 密钥类型？**
-A: ECDSA P-256（默认/推荐）、P-384、RSA 4096、Ed25519（导入）。
+A: 新建只提供 ECDSA P-384（默认/推荐）、Ed25519、RSA 4096；ECDSA P-256 不再生成，但存量密钥/导入密钥仍可用。
 
 **Q: 支持 HTTP/3 (QUIC) 吗？**
 A: 不支持。本应用只有 TCP SOCKS5 代理，不实现 UDP ASSOCIATE；DNS（UDP:53）被拦截处理，其余 UDP（QUIC/游戏）进 TUN 后被丢弃并计数。QUIC 不因 ICMP 错误回退 TCP，相关应用会自行重试退避。

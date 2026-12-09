@@ -14,6 +14,15 @@
 # JSch
 -keep class com.jcraft.jsch.** { *; }
 
+# jsch 的 bc.* 算法实现会间接引用 BouncyCastle 的 crypto/pqc 类 (X25519, Ed25519, ML-KEM,
+# SNTRUP761, ChaCha20-Poly1305)。这些引用是**静态**的, 所以 R8 会顺着可达性保留它们;
+# 这里只保名字 (不阻止裁剪), 让缺失时的堆栈/日志可读。
+# 注意: jsch 是用字符串配置 + Class.forName 装载自己的实现类的, JSch 只在**运行时**探测
+# 可用性 —— 若 BC 当真被裁掉, 算法会被静默过滤 (线上悄悄退回 gex256/ecdsa), 不会崩。
+# 所以真正的门禁是单测 JschAlgorithmWhitelistTest 的“可加载”用例。
+-keepnames class org.bouncycastle.crypto.** { *; }
+-keepnames class org.bouncycastle.pqc.** { *; }
+
 # DNSJava
 -keep class org.xbill.DNS.** { *; }
 

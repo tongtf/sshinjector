@@ -154,6 +154,14 @@ class KnownHostsManager
         @ApplicationContext private val context: Context,
     ) {
         private val knownHostsFile = File(context.filesDir, "known_hosts")
+
+        /**
+         * 主机密钥**类型**的旁路记录。known_hosts 被删/损坏时仍要给 `hostKeyAlgorithms()` 提供
+         * 已固定类型, 否则「DB 有指纹但类型未知」会按旧版 p256 优先 → 升级后新 TOFU 的
+         * ed25519 服务器会协商出 p256 而 CHANGED (OCR 2026-12-09 复核发现)。
+         * 只存类型, 不存密钥/指纹, 不参与任何认证判断。
+         */
+        private val knownHostsTypesFile = File(context.filesDir, "known_hosts_types")
         private val lock = Any()
 
         init {
@@ -188,6 +196,7 @@ class KnownHostsManager
                     lines.forEach { writer.write("$it\n") }
                     writer.write(line)
                 }
+                writeHostTypeLocked(host, port, keyType)
             }
             Log.d("KnownHosts", "Saved host key for $host:$port ($fingerprint)")
         }
@@ -208,6 +217,7 @@ class KnownHostsManager
                 FileWriter(knownHostsFile).use { writer ->
                     kept.forEach { writer.write("$it\n") }
                 }
+                removeHostTypeLocked(host, port)
             }
             Log.d("KnownHosts", "Removed host key for $host:$port")
             return true
@@ -240,6 +250,61 @@ class KnownHostsManager
                 HostKey(host, blob)
             } catch (_: Exception) {
                 null
+            }
+        }
+
+        /**
+         * 已固定主机密钥的类型: 优先从 known_hosts 行解析; 文件被删/损坏时回退到类型旁路表。
+         * 只供 `server_host_key` 提案排序使用, 不参与指纹比对 (比对仍以 blob/指纹为准)。
+         */
+        fun getStoredHostKeyType(
+            host: String,
+            port: Int,
+        ): String? {
+            getStoredHostKey(host, port)?.getType()?.let { return it }
+            return synchronized(lock) {
+                if (!knownHostsTypesFile.exists()) return null
+                knownHostsTypesFile
+                    .readText()
+                    .lines()
+                    .firstOrNull { it.startsWith("$host,$port ") }
+                    ?.substringAfter(' ')
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+            }
+        }
+
+        /** best-effort: 旁路表写失败不能让 TOFU 落盘失败; 缺失时退回旧版保守顺序。 */
+        private fun writeHostTypeLocked(
+            host: String,
+            port: Int,
+            keyType: String,
+        ) {
+            try {
+                val prefix = "$host,$port "
+                val kept =
+                    if (knownHostsTypesFile.exists()) {
+                        knownHostsTypesFile.readLines().filterNot { it.startsWith(prefix) }
+                    } else {
+                        emptyList()
+                    }
+                knownHostsTypesFile.writeText((kept + "$prefix$keyType").joinToString("\n", postfix = "\n"))
+            } catch (e: Exception) {
+                Log.w("KnownHosts", "save host key type failed for $host:$port: ${e.message}")
+            }
+        }
+
+        private fun removeHostTypeLocked(
+            host: String,
+            port: Int,
+        ) {
+            try {
+                if (!knownHostsTypesFile.exists()) return
+                val prefix = "$host,$port "
+                val kept = knownHostsTypesFile.readLines().filterNot { it.startsWith(prefix) }
+                knownHostsTypesFile.writeText(kept.joinToString("\n", postfix = if (kept.isEmpty()) "" else "\n"))
+            } catch (e: Exception) {
+                Log.w("KnownHosts", "remove host key type failed for $host:$port: ${e.message}")
             }
         }
 
@@ -707,32 +772,133 @@ class JschSshClient
 
             // S7 算法白名单。注意 JSch 0.2.x 的 session 配置键是 kex/server_host_key/cipher.c2s/mac.c2s,
             // 写 KexAlgorithms/HostKeyAlgorithms/Cipher/MAC 不会被 Session 读取 (静默 no-op)。
-            // ECDH 必须在前: jsch 2.x 是 multi-release JAR, `jce.XDH` 的真实现在
-            // `META-INF/versions/11|15/`, Android 的 D8 不处理 MR-JAR —— APK 里是抛
-            // "XDH requires Java11+" 的 stub, curve25519 在运行时被 JSch 静默过滤。
-            // OpenSSH 10 默认 KEX 已移除有限域 DH, 两边交集只剩 ECDH → 白名单缺它必现
-            // `Algorithm negotiation fail: algorithmName="kex"`。
-            // curve25519 保留给 JVM 测试/未来 D8; group16 补只开 4k DH 的服务器。
+            //
+            // 2026-12 对齐 OpenSSH master 的默认算法 (myproposal.h: 首选 kex = mlkem768x25519-sha256,
+            // 主机密钥顺序 = mldsa44-ed25519/ecdsa-nistp384/ed25519/..., ssh-keygen 默认 = ecdsa/nistp384,
+            // RSA 默认位数 3072)。JSch 2.28.7 没有 ML-DSA 签名, 所以「PQ 签名」这一步只能等库升级 ——
+            // **PQ 混合 KEX 已经可用** (mlkem768x25519-sha256) 。
+            //
+            // Android 运行时前提: D8 不处理 jsch 的 MR-JAR (`META-INF/versions/*`), 所以
+            // `JavaVersion.getVersion()` 恒为 8 → JSch 把 xdh/ssh-ed25519/keypairgen.eddsa
+            // 映射到 `com.jcraft.jsch.bc.*`, 这些实现依赖 BouncyCastle (bcprov, 见 app/build.gradle.kts)。
+            // **bcprov 是这些算法的运行前提**: 去掉它, CheckKexes/CheckSignatures 会把
+            // mlkem/curve25519/ssh-ed25519 静默过滤 (退回 ECDH/ECDSA/RSA, 与旧版行为一致),
+            // 名单里的名字不能因此删 —— 删了就只能吃默认提案。
+            //
+            // 顺序 = 强度/意愿: PQ 混合 → X25519 → ECDH(P-384/P-521/P-256) → PQ 备选 → 有限域 DH 兜底。
             internal const val KEX_ALGORITHMS =
-                "ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521," +
-                    "curve25519-sha256,curve25519-sha256@libssh.org," +
-                    "diffie-hellman-group16-sha512," +
-                    "diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha256"
-            internal const val HOST_KEY_ALGORITHMS =
-                "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521," +
-                    "rsa-sha2-512,rsa-sha2-256"
+                "mlkem768x25519-sha256," + // X25519 + ML-KEM-768, OpenSSH 9.9+ 的默认首选 (抗 harvest-now)
+                    "curve25519-sha256,curve25519-sha256@libssh.org," + // 经典 256-bit ECDH, OpenSSH 9.x 默认
+                    "ecdh-sha2-nistp384,ecdh-sha2-nistp521,ecdh-sha2-nistp256," + // P-256 降到最后: 128-bit 安全级
+                    "sntrup761x25519-sha512@openssh.com,sntrup761x25519-sha512," + // OpenSSH 9.0~9.8 的 PQ 混合
+                    "diffie-hellman-group-exchange-sha256," +
+                    "diffie-hellman-group18-sha512," + // 8192-bit, 强但慢, 只作兜底
+                    "diffie-hellman-group16-sha512," + // 4096-bit
+                    "diffie-hellman-group14-sha256" // 2048-bit: 仅老服务器 (group14 是旧默认)
+
+            /**
+             * 主机密钥算法偏好 (无已固定指纹的新主机): 顺序对齐 OpenSSH master 的 KEX_DEFAULT_PK_ALG
+             * (它首位的 ssh-mldsa44-ed25519 本栈暂不支持 —— JSch 2.28.7 没有 ML-DSA 签名;
+             * 证书类型也不进白名单)。
+             */
+            internal val MODERN_HOST_KEY_ALGORITHMS =
+                listOf(
+                    "ssh-ed25519", // 256-bit 安全级, OpenSSH 默认主机密钥
+                    "ecdsa-sha2-nistp384", // OpenSSH 新默认 (ecdsa/nistp384)
+                    "ecdsa-sha2-nistp521",
+                    "ecdsa-sha2-nistp256", // 兼容: 仍有只在 P-256 上生成 ecdsa 主机密钥的服务器
+                    "rsa-sha2-512",
+                    "rsa-sha2-256",
+                )
+
+            /**
+             * 「已固定指纹但拿不到类型」时的保守顺序 —— **必须复现旧版实际协商结果**
+             * (旧版 ssh-ed25519 被滤镜过滤掉 → 首选是 ecdsa-sha2-nistp256)。
+             * 主机密钥类型一变, 同一台服务器的指纹必然失配 → StrictHostKeyChecking=yes 直接中止。
+             */
+            internal val PINNED_FALLBACK_HOST_KEY_ALGORITHMS =
+                listOf(
+                    "ecdsa-sha2-nistp256",
+                    "ecdsa-sha2-nistp384",
+                    "ecdsa-sha2-nistp521",
+                    "rsa-sha2-512",
+                    "rsa-sha2-256",
+                    "ssh-ed25519",
+                )
+
+            /**
+             * 公钥认证算法 (our client key)。这里的顺序不影响主机指纹 —— 只是告诉服务器
+             * 「我这把钥匙能用哪些签名算法」, 所以可以放心把 Ed25519 放第一位。
+             */
             internal const val PUBKEY_ACCEPTED_ALGORITHMS =
-                "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521," +
+                "ssh-ed25519,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,ecdsa-sha2-nistp256," +
                     "rsa-sha2-512,rsa-sha2-256"
+
+            /**
+             * AEAD 优先: `aes256-gcm` 走 ARMv8 硬件指令 (Conscrypt), 是手机上唯一“快且常数时间”的 AEAD。
+             * **不放 chacha20-poly1305**: 本栈服务器都提供 aes256-gcm (实测), 而 chacha 在 Android 上是
+             * 纯 Java/BC 实现 —— 更慢、且多开一条无硬件保障的密码学代码路径 = 负收益。
+             * CTR 仅在没有 AEAD 时才会被选中 (配 ETM MAC); 不含 CBC (无认证加密) 与 3des/arcfour/blowfish。
+             */
             internal const val CIPHER_ALGORITHMS =
-                "aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes256-ctr"
+                "aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr"
+
+            /** ETM (encrypt-then-MAC) 优先; 只作用于 CTR 类 cipher (AEAD 自带完整性)。 */
             internal const val MAC_ALGORITHMS =
                 "hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256"
 
-            /** KEX/主机密钥/公钥/Cipher/MAC 白名单 (createSession 与 execSingleShot 共用)。 */
-            internal fun applyAlgorithmWhitelist(s: Session) {
+            /**
+             * 按已固定的主机密钥类型排 `server_host_key` 提案。
+             *
+             * 主机密钥是**按类型固定指纹**的 (known_hosts 一行一种类型), 协商类型一变, 同一台服务器
+             * 的指纹必然失配 → `StrictHostKeyChecking=yes` 直接中止。所以:
+             * ① 已知历史类型 (known_hosts 里那行) 必须排第一, 保证存量服务器继续协商出同一个类型;
+             * ② 只有「没有历史记录」的新主机才用 [MODERN_HOST_KEY_ALGORITHMS] (Ed25519/P-384 优先);
+             * ③ 指纹已入库但类型未知 (known_hosts 与类型旁路表都不可用) 时保守回退到旧版实际顺序。
+             */
+            internal fun hostKeyAlgorithms(
+                pinnedType: String?,
+                hasPinnedFingerprint: Boolean,
+            ): String {
+                val normalized = normalizeHostKeyType(pinnedType)
+                if (normalized != null) {
+                    val order = listOf(normalized) + MODERN_HOST_KEY_ALGORITHMS.filter { it != normalized }
+                    return order.joinToString(",")
+                }
+                val order =
+                    if (hasPinnedFingerprint) {
+                        PINNED_FALLBACK_HOST_KEY_ALGORITHMS
+                    } else {
+                        MODERN_HOST_KEY_ALGORITHMS
+                    }
+                return order.joinToString(",")
+            }
+
+            /**
+             * known_hosts 里的类型是**密钥**类型: RSA 主机密钥恒记成 `ssh-rsa` (rsa-sha2-* 只是签名算法),
+             * 所以固定过 RSA 主机的服务器要映射回 `rsa-sha2-512` 提案, 不能把 SHA-1 的 `ssh-rsa` 放回名单。
+             * 证书/未知类型返回 null (交给默认顺序)。
+             */
+            private fun normalizeHostKeyType(type: String?): String? =
+                when (type) {
+                    "ssh-rsa", "rsa-sha2-256", "rsa-sha2-512" -> "rsa-sha2-512"
+                    "ssh-ed25519", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ecdsa-sha2-nistp256" -> type
+                    else -> null
+                }
+
+            /**
+             * KEX/主机密钥/公钥/Cipher/MAC 白名单 (createSession 与 execSingleShot 共用)。
+             *
+             * @param pinnedHostKeyType known_hosts 里已存的密钥类型 (`HostKey.getType()`); null = 新主机
+             * @param hasPinnedFingerprint 是否已有固定指纹 (DB / known_hosts), 决定未知类型时是否保守排序
+             */
+            internal fun applyAlgorithmWhitelist(
+                s: Session,
+                pinnedHostKeyType: String? = null,
+                hasPinnedFingerprint: Boolean = false,
+            ) {
                 s.setConfig("kex", KEX_ALGORITHMS)
-                s.setConfig("server_host_key", HOST_KEY_ALGORITHMS)
+                s.setConfig("server_host_key", hostKeyAlgorithms(pinnedHostKeyType, hasPinnedFingerprint))
                 s.setConfig("PubkeyAcceptedAlgorithms", PUBKEY_ACCEPTED_ALGORITHMS)
                 // GCM(AEAD)优先, 兼容旧服务器用 CTR; 不含 CBC (无认证加密, BEAST 类攻击面)
                 s.setConfig("cipher.c2s", CIPHER_ALGORITHMS)
@@ -740,6 +906,23 @@ class JschSshClient
                 s.setConfig("mac.c2s", MAC_ALGORITHMS)
                 s.setConfig("mac.s2c", MAC_ALGORITHMS)
             }
+
+            /**
+             * 读取已存主机密钥类型 (供 [applyAlgorithmWhitelist] 保持协商类型不变)。
+             * 读失败 (I/O) 返回 null = 未知, 由调用方按保守顺序处理; 真正的读取错误仍会在
+             * `KnownHostsHostKeyRepository.check` 里原样抛出并中止 KEX。
+             */
+            internal fun storedHostKeyType(
+                manager: KnownHostsManager,
+                host: String,
+                port: Int,
+            ): String? =
+                try {
+                    manager.getStoredHostKeyType(host, port)
+                } catch (e: Exception) {
+                    Log.d(TAG, "read stored host key type failed: ${e.message}")
+                    null
+                }
 
             /**
              * JSch Channel 的窗口/包大小 setter 为包内可见, 只能反射调用。
@@ -944,7 +1127,12 @@ class JschSshClient
                 s.setConfig("PubkeyAuthentication", "yes")
                 s.setConfig("PasswordAuthentication", "yes")
                 // KEX/主机密钥/Cipher/MAC 白名单 (移除 group1-sha1/ssh-dss/CBC/hmac-sha1)
-                applyAlgorithmWhitelist(s)
+                // 主机密钥按已存类型排序: 换了类型就会让已固定指纹失配 (CHANGED → 中止连接)
+                applyAlgorithmWhitelist(
+                    s,
+                    pinnedHostKeyType = storedHostKeyType(knownHostsManager, config.host, config.port),
+                    hasPinnedFingerprint = !config.hostKeyFingerprint.isNullOrEmpty(),
+                )
                 s.setTimeout(config.connectTimeout)
                 // 大 socket 缓冲 + 建连超时: JSch 走自定义 factory 时不再用内置
                 // Util.createSocket(host, port, connect_timeout), 超时只能由这里给。
@@ -956,6 +1144,15 @@ class JschSshClient
 
                 connectionState.value = ConnectionState.Authenticating
                 s.connect()
+                // 算法升级 (2026-12) 的唯一运行时证据: 无 bcprov 时 JSch 会**静默过滤**
+                // PQ/curve25519/ssh-ed25519, 协商结果悄悄退回 gex256/ecdsa-p256 且不报错。
+                // 每条会话一次 INFO (不是节流失败行), 现场导出日志即可判读白名单是否真的生效。
+                VpnController.appLog(
+                    "SSH 协商 · ${config.host}:${config.port} — " +
+                        "KEX=${s.getKexAlgorithm()} · 主机密钥=${s.getHostKey()?.getType()} · " +
+                        "Cipher=${s.getCipherAlgorithmC2S()}",
+                    LogLevel.INFO,
+                )
 
                 val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
                 val pooled = PooledSession(session = s, scope = sessionScope)
@@ -1922,7 +2119,11 @@ class JschSshClient
                     s.setConfig("PubkeyAuthentication", "yes")
                     s.setConfig("PasswordAuthentication", "yes")
                     s.setConfig("max_input_buffer_size", pipedBufferSize())
-                    applyAlgorithmWhitelist(s)
+                    applyAlgorithmWhitelist(
+                        s,
+                        pinnedHostKeyType = storedHostKeyType(knownHostsManager, config.host, config.port),
+                        hasPinnedFingerprint = !config.hostKeyFingerprint.isNullOrEmpty(),
+                    )
                     s.setTimeout(config.connectTimeout)
 
                     s.connect()

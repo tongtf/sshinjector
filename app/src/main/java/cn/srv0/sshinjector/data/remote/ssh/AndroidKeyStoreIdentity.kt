@@ -110,7 +110,9 @@ class AndroidKeyStoreIdentity(
         }
 
         fun buildEcdsaPublicKeyBlob(publicKey: ECPublicKey): ByteArray {
-            val keyBits = publicKey.w.affineX.bitLength()
+            // 用曲线阶位数 (而非仿射 X 的 bitLength) 判定曲线: X 的最高位可能为 0,
+            // 旧判据会把真 P-384 编码成 nistp256, 导致公钥与签名声明不一致。
+            val keyBits = publicKey.params.order.bitLength()
             val coordSize = if (keyBits > ECDSA_P384_MIN_BITS) 48 else 32
             val algName = if (coordSize == 48) "ecdsa-sha2-nistp384" else "ecdsa-sha2-nistp256"
             val curveName = if (coordSize == 48) "nistp384" else "nistp256"

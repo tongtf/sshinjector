@@ -432,6 +432,29 @@ export JAVA_HOME=/opt/homebrew/opt/openjdk@17
   - 日志/统计页点出口后弹出"已保存"但规则文本没有变化;
   - 多出口未启用时提示"已生效" (只能提示已保存/下次连接生效)。
 
+### S47 · SSH 算法升级 (PQ KEX / 主机密钥固定 / 无 chacha) (2026-12)
+
+> 无 adb 现场, `SSH 协商` 这条 INFO 是唯一判据: 每条新会话打一次, 包含实际协商的 KEX/主机密钥类型/Cipher。
+
+- **做**:
+  1. 用一个**已连接过、known_hosts 里已有记录**的服务器重连 (存量指纹场景);
+  2. 再手动添加一台**从未连过**的服务器 (新主机场景), 完成 TOFU;
+  3. 在密钥管理页生成一把 ECDSA P-384 (默认) 和一把 Ed25519, 分别绑定到服务器并连一次;
+  4. 日志页点开 INFO chip, 导出日志;
+  5. (可选, 仅测试机) 删除 `filesDir/known_hosts` 后重连同一台新 TOFU 的服务器, 验证类型旁路表仍生效。
+- **必看**:
+  - 两条场景都出现 `SSH 协商 · <host>:<port> — KEX=mlkem768x25519-sha256 · 主机密钥=… · Cipher=aes256-gcm@openssh.com`;
+  - **存量服务器**的主机密钥类型与升级前一致 (实测自有服务器是 `ecdsa-sha2-nistp256`), 不出现 `主机密钥 CHANGED`;
+  - 删掉 known_hosts 后, 新 TOFU 的 ed25519 主机仍协商 `ssh-ed25519`, 不出现 CHANGED;
+  - **新主机**才允许协商 `ssh-ed25519`;
+  - Ed25519 密钥能认证成功 (旧版是 `Auth fail for methods 'publickey'`);
+  - Cipher 恒为 `aes256-gcm@openssh.com` 或 `aes128-gcm@openssh.com`, **不得**为 `chacha20-poly1305@openssh.com`。
+- **不得出现**:
+  - `KEX=diffie-hellman-group-exchange-sha256` (说明 bcprov 没进 APK / 被 R8 裁掉, 静默降级了);
+  - 存量服务器第一次升级就 `CHANGED` (说明 `hostKeyAlgorithms()` 没按已固定类型排序);
+  - `KEX=curve25519-sha256` 反复出现而 mlkem 从不被协商 (服务器支持 mlkem 时应在首位);
+  - `故障归因` 里新增 `Algorithm negotiation fail`。
+
 ## 4. 判据总表 (阈值速查)
 
 | 指标 | 通过 | 失败信号 |
@@ -440,6 +463,7 @@ export JAVA_HOME=/opt/homebrew/opt/openjdk@17
 | `TUN 写队列` | 0~2 抖动 | 长期 = 上限 (写线程卡在 TUN 写) |
 | `闸门等待` | 0 | 长期 > 0 且 `回程闸门阻塞` 猛涨 (客户端 ACK 停摆) |
 | `在途通道` | 空闲时 0, 重度使用后回落 | 只增不减 (通道关闭路径漏减) |
+| `SSH 协商` (S47) | KEX=mlkem768x25519-sha256 · Cipher=aes*-gcm · 存量主机密钥类型不变 | KEX=gex256 (BC 未进 APK), 或存量 CHANGED |
 | `SSH 会话` | 3/3 健康 | 分母 ≠ 3 / 健康 < 3 且无重建 |
 | `SSH IO 线程` | 远小于 128 | 长期顶 128 |
 | `假 IP 映射` | 远小于 16384, 页面关掉后回落 | 单调爬到 16384 |
