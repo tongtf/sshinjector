@@ -109,12 +109,12 @@
 | 触发 | 内容 |
 |---|---|
 | PR / push | ktlint + detekt + lint + `testDebugUnitTest` + XML 断言 + `assembleDebugAndroidTest`（现状） |
-| 每晚 / 手动 | instrumented 冒烟（`connectedDebugAndroidTest`，模拟器或真机）—— 覆盖 Keystore/Room 迁移 |
+| 手动 | instrumented 冒烟（`connectedDebugAndroidTest`，模拟器或真机）—— 覆盖 Keystore/Room 迁移；夜间 workflow 已删除 (2026-12) |
 | 发版前 | 真机矩阵（`docs/specs/2026-10-18-device-verification-checklist.md` S0–S55） |
 
-androidTest 的 nightly 任务建议用 `workflow_dispatch` + `reactivecircus/android-emulator-runner`，
-只跑 `DatabaseIntegrationTest` / `CredentialCryptoRoundTripTest` / `DatabaseMigrationTest` 三类
-（不跑网络相关，避免外部依赖）。
+原 nightly androidTest 任务与 workflow 已删除 (2026-12)。如需 instrumented 回归，本地/手工跑
+`connectedDebugAndroidTest -PuniversalApk`，只选 `DatabaseIntegrationTest` /
+`CredentialCryptoRoundTripTest` / `DatabaseMigrationTest` 三类（不跑网络相关，避免外部依赖）。
 
 ### 4.4 覆盖度量（下一波）
 1. 先做 1 天 spike：Kover 0.9.x（AGP 9 兼容性需验证）或 JaCoCo + `testDebugUnitTest`。
@@ -136,7 +136,7 @@ androidTest 的 nightly 任务建议用 `workflow_dispatch` + `reactivecircus/an
 |---|---|---|
 | W1（本轮） | 修完审计 P1/P2/P3；加测试卫生门禁；`@Test(timeout)`；全量门禁绿 | 全量单测 + ktlint/detekt/lint/assemble* 绿 |
 | W2（下一轮，2–3 天） | P1 缺口：RoutingRuleEditor / Socks5TunnelPlugin / JschTunnelChannel / RoutingTableStore / Icmpv6Responder / Converters / StageCounters + 3 个 ViewModel | 每项至少 1 条"改坏必红"用例；新增 ≥ 40 用例 |
-| W3（工具化） | Kover/JaCoCo 报告 + 分包含阈值；nightly androidTest；卫生门禁扩展 | 覆盖报告进 CI artifact；阈值稳定 |
+| W3（工具化） | Kover/JaCoCo 报告 + 分包含阈值；~~nightly androidTest~~（已删除）；卫生门禁扩展 | 覆盖报告进 CI artifact；阈值稳定 |
 
 ## 6. 验收口径
 
@@ -223,7 +223,7 @@ RoutingTableStore、Socks5TunnelPlugin 各一组）。当前 786 用例全绿，
 
 - **覆盖度量**：Kover 0.9.x 与 AGP 9 的兼容性需先验证；JaCoCo 需确认只统计 JVM 单测。
   计划先"只报告不阻断"两周，再把 `domain/vpn` 设为阈值。
-- **nightly androidTest**：`workflow_dispatch` + 模拟器跑 Keystore/Room 迁移（三类用例）。
+- **instrumented 回归**：nightly workflow 已删除；Keystore/Room 迁移（三类用例）改为发版前手工跑。
 - **卫生门禁扩展**：条件断言 / 测试方法内 `Thread.sleep` 的 allowlist（当前规则只覆盖
   无争议的三类）。
 - 其余 ViewModel（Log / MultiExit）的纯逻辑已间接由 `RoutingApplyDecision`、
@@ -240,9 +240,9 @@ RoutingTableStore、Socks5TunnelPlugin 各一组）。当前 786 用例全绿，
 | 测试卫生 | `TestHygieneTest` | 每次 PR | 恒真/自比较/裸 assert/@Ignore/Assume/runCatching.isSuccess |
 | 黄金快照 | `DataPlaneSnapshotTest` | 每次 PR | 快照文案逐字节变化 (必须显式更新) |
 | 属性测试 | `PacketChecksumPropertyTest` | 每次 PR | 随机 IPv4/IPv6/TCP 校验和失配、查询 ID 越界 |
-| 真机夜间 | `.github/workflows/android-nightly.yml` | 每日 02:00 / 手动 | `connectedDebugAndroidTest` 失败 |
-| flaky 重复 | 同上 (数据面用例 ×3) | 夜间 | 任一轮失败 |
-| 变异冒烟 | `scripts/mutation_smoke.py` | 夜间 / 手动 | 3 处定点变异存活或锚点漂移 |
+| 真机 instrumented | 手工 `connectedDebugAndroidTest -PuniversalApk` | 发版前 / 手动 | 用例失败 |
+| flaky 重复 | 手工数据面用例 ×3 | 发版前 / 手动 | 任一轮失败 |
+| 变异冒烟 | `scripts/mutation_smoke.py` | 手动 | 3 处定点变异存活或锚点漂移 |
 
 覆盖率当前基线: overall 29.09%, 35 个包; 关键包 `domain/vpn` 75.8%、`routing` 95.9%、
 `exit` 97.4%、`tunnel` 88.4%、`model` 95.4%。UI 仍接近 0 (见 §2 P1), 由后续 Compose/ViewModel

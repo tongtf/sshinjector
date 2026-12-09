@@ -103,7 +103,7 @@ JschSshClient (3 会话池) → SSH direct-tcpip
 
 - 806 个 JVM 单测；`TestHygieneTest` 禁止假断言/静默跳过；
 - 覆盖率 ratchet：`scripts/coverage-baseline.json`（按包只升不降 + 关键包下限）；
-- 夜间模拟器：`.github/workflows/android-nightly.yml`（Keystore/Room/DAO）；
+- instrumented 回归：夜间模拟器 workflow 已删除，Keystore/Room/DAO 与真机矩阵改为发版前手工执行；
 - 变异冒烟：`python3 scripts/mutation_smoke.py`；
 - 黄金/属性测试：`DataPlaneSnapshotTest`、`PacketChecksumPropertyTest`。
 
