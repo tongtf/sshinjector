@@ -50,11 +50,17 @@ sealed interface AdBlockRemoteState {
  */
 @Singleton
 class AdBlockManager
-    @Inject
-    constructor(
+    internal constructor(
         @ApplicationContext private val context: Context,
         private val settings: SettingsDataStore,
+        private val fetcher: (String) -> String,
     ) {
+        @Inject
+        constructor(
+            @ApplicationContext context: Context,
+            settings: SettingsDataStore,
+        ) : this(context, settings, ::fetchListText)
+
         private val _state = MutableStateFlow<AdBlockRemoteState>(AdBlockRemoteState.Idle)
         val state: StateFlow<AdBlockRemoteState> = _state.asStateFlow()
 
@@ -200,7 +206,7 @@ class AdBlockManager
             return AdBlockRemoteState.Ready(text, null)
         }
 
-        private fun fetch(url: String): String = fetchListText(url)
+        private fun fetch(url: String): String = fetcher(url)
 
         /** gfwlist 原始内容是 base64, 若文本全部由 base64 字符组成则解码, 否则按纯文本处理。 */
         private fun decodeBase64OrPlain(text: String): String {
