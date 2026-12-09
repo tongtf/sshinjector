@@ -1422,17 +1422,23 @@ class SshVpnService : VpnService() {
 
     private val networkCallback =
         object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = handleNetworkBecameUsable(network)
+            override fun onAvailable(network: Network) = handleNetworkBecameUsable(network, null)
 
             override fun onCapabilitiesChanged(
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
-            ) = handleNetworkBecameUsable(network)
+            ) = handleNetworkBecameUsable(network, networkCapabilities)
 
             override fun onLost(network: Network) {
                 val id = networkIdOf(network)
+                val known = validatedNetworks.remove(id)
+                VpnController.appLogThrottled(
+                    "网络回调 · 物理网络断开 id=$id — validatedBefore=$known",
+                    level = LogLevel.INFO,
+                    throttleKey = "网络回调诊断",
+                )
                 // 从未 VALIDATED 过的网络掉了不算切换 (打开又关掉的 Wi-Fi 不该触发重连)
-                if (validatedNetworks.remove(id)) handleNetworkEvent(network, isLost = true)
+                if (known) handleNetworkEvent(network, isLost = true)
             }
         }
 
@@ -1443,17 +1449,32 @@ class SshVpnService : VpnService() {
             -1L
         }
 
-    /** 网络可用/能力变化: 只有拿到 VALIDATED 且首次出现才视为"切换"。 */
-    private fun handleNetworkBecameUsable(network: Network) {
+    /**
+     * 网络可用/能力变化: 只有拿到 VALIDATED 且首次出现才视为"切换"。
+     *
+     * `onCapabilitiesChanged` 自带当前 [NetworkCapabilities], 必须优先用它 —— 再查一次
+     * `getNetworkCapabilities()` 在部分 ROM 上会拿到**未更新**的对象, 导致 5G→Wi-Fi 时
+     * Wi-Fi 已 VALIDATED 却被判成未校验, 整条事件被丢掉 (现场: 不自动重连)。
+     */
+    private fun handleNetworkBecameUsable(
+        network: Network,
+        suppliedCaps: NetworkCapabilities?,
+    ) {
         val id = networkIdOf(network)
         if (id <= 0) return
         val caps =
-            try {
+            suppliedCaps ?: try {
                 connectivityManager?.getNetworkCapabilities(network)
             } catch (_: Exception) {
                 null
             }
-        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) return
+        val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        VpnController.appLogThrottled(
+            "网络回调 · 物理网络可用 id=$id — validated=$validated 已记录=${validatedNetworks.contains(id)}",
+            level = LogLevel.INFO,
+            throttleKey = "网络回调诊断",
+        )
+        if (!validated) return
         if (validatedNetworks.add(id)) handleNetworkEvent(network, isLost = false)
     }
 
@@ -1486,6 +1507,13 @@ class SshVpnService : VpnService() {
                 hasOtherValidated = validatedNetworks.isNotEmpty(),
                 id = id,
             )
+        VpnController.appLogThrottled(
+            "网络事件判定 · id=$id ${if (isLost) "断开" else "可用"} — $decision " +
+                "(running=${vpnController.isVpnRunning()} reconnecting=$isReconnecting " +
+                "status=${serviceVpnState.value.status})",
+            level = LogLevel.INFO,
+            throttleKey = "网络事件判定",
+        )
         if (decision !is NetworkReconnectPolicy.Decision.Schedule) return
 
         Log.d(
@@ -1494,7 +1522,7 @@ class SshVpnService : VpnService() {
                 "reconnecting=$isReconnecting",
         )
         VpnController.appLogThrottled(
-            "网络切换 · 物理网络${if (isLost) "断开" else "可用"} — 2s 后自动重连",
+            "网络切换 · 物理网络${if (isLost) "断开" else "可用"} — ${decision.delayMs}ms 后自动重连",
             level = LogLevel.INFO,
             throttleKey = "网络切换重连",
         )
