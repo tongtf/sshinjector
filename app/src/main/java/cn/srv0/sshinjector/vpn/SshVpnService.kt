@@ -1273,6 +1273,11 @@ class SshVpnService : VpnService() {
                     ) {
                         PoolFailReconnectDecision.NotApplicable -> Unit
                         is PoolFailReconnectDecision.RetryIn -> {
+                            VpnController.appLogThrottled(
+                                "SSH 池失败 · 退避窗口内 — ${decision.delayMs}ms 后补跑重连",
+                                level = LogLevel.INFO,
+                                throttleKey = "SSH 池失败退避",
+                            )
                             // connectionState 是 StateFlow: 池持续 Failed 时不会重发该值, 退避窗口内
                             // 被挡下的失败若不补跑就永久丢失 → 会话停在 "UI 已连接、隧道已死"。
                             // 排一次延迟补跑 (以窗口结束时刻为准), 执行前重查条件。
@@ -1281,6 +1286,12 @@ class SshVpnService : VpnService() {
                         PoolFailReconnectDecision.ReconnectNow -> {
                             lastPoolFailReconnectAt = now
                             Log.w("SshVpnService", "SSH session pool failed, auto reconnecting")
+                            // 无 adb 现场: 池失败重连是网络切换之外的第二条自愈路径, 必须有可见日志
+                            VpnController.appLogThrottled(
+                                "SSH 池失败 · 立即自动重连",
+                                level = LogLevel.INFO,
+                                throttleKey = "SSH 池失败重连",
+                            )
                             // 标记本次失败的收尾由重连负责 + 捕获配置: vpnState=Failed 的观察者
                             // (与本观察者触发顺序不确定) 据此跳过 disconnect, 不拆刚重建的会话
                             poolFailReconnectPending = true
