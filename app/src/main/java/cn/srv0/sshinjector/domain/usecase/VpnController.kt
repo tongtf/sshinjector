@@ -548,9 +548,17 @@ class VpnController
 
             private const val NETWORK_SWITCH_WINDOW_MS = 20_000L
 
-            fun isNetworkSwitchWindow(windowMs: Long = NETWORK_SWITCH_WINDOW_MS): Boolean {
+            fun isNetworkSwitchWindow(): Boolean = networkSwitchWindowRemainingMs() > 0
+
+            /**
+             * 切换窗口剩余毫秒数 (0 = 不在窗口内)。供"窗口内先别探测, 等窗口结束立刻补一次"
+             * 使用: 直接 return 会让下一次探测再等满一个 15s 周期, 首次真实探测被推到
+             * 切网后 30s, UI 一直停在"网络验证中"(OCR 2026-12-09)。
+             */
+            fun networkSwitchWindowRemainingMs(windowMs: Long = NETWORK_SWITCH_WINDOW_MS): Long {
                 val at = networkSwitchAtMs
-                return at > 0 && System.currentTimeMillis() - at < windowMs
+                if (at <= 0) return 0
+                return (at + windowMs - System.currentTimeMillis()).coerceAtLeast(0)
             }
 
             /** 假 IP 的字符串形式 (是假 IP 才返回, 否则 null); 供引用计数表做 key。 */
@@ -1219,51 +1227,58 @@ class VpnController
                         Log.d("VpnController", "packetLoop interrupted by teardown (gen=$generation)")
                         return
                     }
-                    if (isRunning) {
-                        consecutiveReadFailures++
-                        Log.e("VpnController", "packetLoop error ($consecutiveReadFailures): ${e.message}")
-                        appLogThrottled(
-                            "TUN 读取失败 · ${e::class.simpleName}: ${e.message}",
-                            level = LogLevel.WARNING,
-                            throttleKey = "TUN 读取失败",
-                        )
-                    }
+                    // 非收尾的中断仍按普通失败处理 (计数/上报/退避口径必须与下面完全一致)
+                    if (handlePacketLoopFailure(e)) return
                 } catch (e: Exception) {
-                    if (isRunning) {
-                        consecutiveReadFailures++
-                        Log.e("VpnController", "packetLoop error ($consecutiveReadFailures): ${e.message}")
-                        // 计数不进文案: appLogThrottled 以整条 message 为节流 key,
-                        // "#$N" 每次唯一会让节流彻底失效 (>=20 那条 ERROR 才带计数)
-                        appLogThrottled(
-                            "TUN 读取失败 · ${e::class.simpleName}: ${e.message}",
-                            level = LogLevel.WARNING,
-                            throttleKey = "TUN 读取失败",
-                        )
-                        if (consecutiveReadFailures >= 20) {
-                            // F12-i 兜底: 连续失败说明 TUN 已死 (如断开竞态), 停止忙循环并上报 Failed,
-                            // 由 SshVpnService 观察到后执行完整清理 (保留 lastServerId 供重连)。
-                            // 不在此置 isRunning=false — 否则 disconnect 的资源清理链在
-                            // isVpnRunning() 检查处短路, SSH tunnel 会泄漏
-                            Log.e("VpnController", "packetLoop failing continuously, stopping")
-                            appLog(
-                                "TUN 连续读取失败 $consecutiveReadFailures 次 · 数据循环已停止 (接口已死)",
-                                LogLevel.ERROR,
-                            )
-                            updateState {
-                                it.copy(
-                                    status = VpnState.VpnStatus.Failed,
-                                    error = e.message,
-                                    failedStep = HealthStep.TUN,
-                                )
-                            }
-                            break
-                        }
-                        updateState { it.copy(error = e.message) }
-                        Thread.sleep(100)
-                    }
+                    // 连续失败已达阈值 → 直接退出循环 (用 return 而不是 break:
+                    // detekt LoopWithTooManyJumpStatements 只允许一个跳出点)
+                    if (handlePacketLoopFailure(e)) return
                 }
             }
             Log.d("VpnController", "packetLoop ended")
+        }
+
+        /**
+         * packetLoop 单次读取失败的**唯一**收尾口径 (两个 catch 共用, 避免复制后漂移)。
+         *
+         * 旧实现把这段内联在 catch (Exception) 里, 新增 InterruptedIOException 分支时只复制了
+         * 前半段 → 那条分支永远不会因连续失败升级成 Failed, 也没有 100ms 退避 (OCR 2026-12-09)。
+         *
+         * @return true = 连续失败已达阈值, 调用方必须 `break` 退出循环
+         */
+        private fun handlePacketLoopFailure(e: Exception): Boolean {
+            if (!isRunning) return false
+            consecutiveReadFailures++
+            Log.e("VpnController", "packetLoop error ($consecutiveReadFailures): ${e.message}")
+            // 计数不进文案: appLogThrottled 以整条 message 为节流 key,
+            // "#$N" 每次唯一会让节流彻底失效 (>=20 那条 ERROR 才带计数)
+            appLogThrottled(
+                "TUN 读取失败 · ${e::class.simpleName}: ${e.message}",
+                level = LogLevel.WARNING,
+                throttleKey = "TUN 读取失败",
+            )
+            if (consecutiveReadFailures >= 20) {
+                // F12-i 兜底: 连续失败说明 TUN 已死 (如断开竞态), 停止忙循环并上报 Failed,
+                // 由 SshVpnService 观察到后执行完整清理 (保留 lastServerId 供重连)。
+                // 不在此置 isRunning=false — 否则 disconnect 的资源清理链在
+                // isVpnRunning() 检查处短路, SSH tunnel 会泄漏
+                Log.e("VpnController", "packetLoop failing continuously, stopping")
+                appLog(
+                    "TUN 连续读取失败 $consecutiveReadFailures 次 · 数据循环已停止 (接口已死)",
+                    LogLevel.ERROR,
+                )
+                updateState {
+                    it.copy(
+                        status = VpnState.VpnStatus.Failed,
+                        error = e.message,
+                        failedStep = HealthStep.TUN,
+                    )
+                }
+                return true
+            }
+            updateState { it.copy(error = e.message) }
+            Thread.sleep(100)
+            return false
         }
 
         /**

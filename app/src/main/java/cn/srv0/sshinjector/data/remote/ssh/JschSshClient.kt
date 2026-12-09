@@ -2019,7 +2019,9 @@ class JschSshClient
             VpnController.appLogThrottled(
                 "SSH 通道打开失败 · $host:$port — $detail",
                 level = if (switching) LogLevel.INFO else LogLevel.ERROR,
-                throttleKey = "SSH 通道打开失败",
+                // 切换窗口的 INFO 必须与真 ERROR 分键: appLogThrottled 只按 key 节流 10s,
+                // 同键会让窗口内那条 INFO 把紧接着的真 ERROR 吞掉 (且 AppMetrics 不计入)
+                throttleKey = if (switching) "SSH 通道打开失败(切换窗口)" else "SSH 通道打开失败",
             )
             return null
         }

@@ -288,9 +288,13 @@ class SshVpnService : VpnService() {
             // 切换窗口内不探测: 此刻本地代理/隧道正在拆除重建, 探测必然失败且**不是故障**。
             // 旧实现把这条失败记成 WARNING + failedStep, 于是每次网络切换后 UI 都闪一次
             // "连接异常 · 服务器连接", 故障归因里也多一类 (2026-12-09 真机日志 18:03:41)。
-            if (VpnController.isNetworkSwitchWindow()) {
-                Log.d("SshVpnService", "health probe skipped: network switch in progress")
-                return
+            // 切换窗口内不探测 (此刻本地代理/隧道正在拆除重建, 探测必然失败且**不是故障**),
+            // 但只等到窗口结束就补探一次: 直接 return 会让下一次探测再等满一个 15s 周期,
+            // 首次真实探测被推到切网后 ~30s, UI 一直停在"网络验证中"(OCR 2026-12-09)。
+            val switchRemainingMs = VpnController.networkSwitchWindowRemainingMs()
+            if (switchRemainingMs > 0) {
+                Log.d("SshVpnService", "health probe deferred ${switchRemainingMs}ms: network switch")
+                delay(switchRemainingMs.coerceAtMost(HEALTH_PROBE_INTERVAL_MS))
             }
             val result = prober.probe()
             // 探测期间刚好发生切换 (in-flight): 结果不可信, 丢弃而不是记成故障
@@ -1285,10 +1289,9 @@ class SshVpnService : VpnService() {
                     ) {
                         PoolFailReconnectDecision.NotApplicable -> Unit
                         is PoolFailReconnectDecision.RetryIn -> {
-                            VpnController.appLogThrottled(
+                            VpnController.appLog(
                                 "SSH 池失败 · 退避窗口内 — ${decision.delayMs}ms 后补跑重连",
-                                level = LogLevel.INFO,
-                                throttleKey = "SSH 池失败退避",
+                                LogLevel.INFO,
                             )
                             // connectionState 是 StateFlow: 池持续 Failed 时不会重发该值, 退避窗口内
                             // 被挡下的失败若不补跑就永久丢失 → 会话停在 "UI 已连接、隧道已死"。
@@ -1299,11 +1302,7 @@ class SshVpnService : VpnService() {
                             lastPoolFailReconnectAt = now
                             Log.w("SshVpnService", "SSH session pool failed, auto reconnecting")
                             // 无 adb 现场: 池失败重连是网络切换之外的第二条自愈路径, 必须有可见日志
-                            VpnController.appLogThrottled(
-                                "SSH 池失败 · 立即自动重连",
-                                level = LogLevel.INFO,
-                                throttleKey = "SSH 池失败重连",
-                            )
+                            VpnController.appLog("SSH 池失败 · 立即自动重连", LogLevel.INFO)
                             // 标记本次失败的收尾由重连负责 + 捕获配置: vpnState=Failed 的观察者
                             // (与本观察者触发顺序不确定) 据此跳过 disconnect, 不拆刚重建的会话
                             poolFailReconnectPending = true
@@ -1455,10 +1454,11 @@ class SshVpnService : VpnService() {
             override fun onLost(network: Network) {
                 val id = networkIdOf(network)
                 val known = validatedNetworks.remove(id)
-                VpnController.appLogThrottled(
+                // 生命周期 INFO 用默认 key (= 整条 message): 静态 key 会让 onLost 与
+                // onAvailable 在 10s 节流窗口内互相吞掉, 正好盖住要诊断的那次切换 (OCR 2026-12-09)
+                VpnController.appLog(
                     "网络回调 · 物理网络断开 id=$id — validatedBefore=$known",
-                    level = LogLevel.INFO,
-                    throttleKey = "网络回调诊断",
+                    LogLevel.INFO,
                 )
                 // 从未 VALIDATED 过的网络掉了不算切换 (打开又关掉的 Wi-Fi 不该触发重连)
                 if (known) handleNetworkEvent(network, isLost = true)
@@ -1492,10 +1492,9 @@ class SshVpnService : VpnService() {
                 null
             }
         val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-        VpnController.appLogThrottled(
+        VpnController.appLog(
             "网络回调 · 物理网络可用 id=$id — validated=$validated 已记录=${validatedNetworks.contains(id)}",
-            level = LogLevel.INFO,
-            throttleKey = "网络回调诊断",
+            LogLevel.INFO,
         )
         if (!validated) return
         if (validatedNetworks.add(id)) handleNetworkEvent(network, isLost = false)
@@ -1530,12 +1529,11 @@ class SshVpnService : VpnService() {
                 hasOtherValidated = validatedNetworks.isNotEmpty(),
                 id = id,
             )
-        VpnController.appLogThrottled(
+        VpnController.appLog(
             "网络事件判定 · id=$id ${if (isLost) "断开" else "可用"} — $decision " +
                 "(running=${vpnController.isVpnRunning()} reconnecting=$isReconnecting " +
                 "status=${serviceVpnState.value.status})",
-            level = LogLevel.INFO,
-            throttleKey = "网络事件判定",
+            LogLevel.INFO,
         )
         if (decision !is NetworkReconnectPolicy.Decision.Schedule) return
 
@@ -1544,10 +1542,9 @@ class SshVpnService : VpnService() {
             "Network event: id=$id lost=$isLost running=${vpnController.isVpnRunning()}, " +
                 "reconnecting=$isReconnecting",
         )
-        VpnController.appLogThrottled(
+        VpnController.appLog(
             "网络切换 · 物理网络${if (isLost) "断开" else "可用"} — ${decision.delayMs}ms 后自动重连",
-            level = LogLevel.INFO,
-            throttleKey = "网络切换重连",
+            LogLevel.INFO,
         )
 
         // 切换窗口内降噪: 旧会话必然死, "SSH 会话未连接" 不应当成故障计入归因
