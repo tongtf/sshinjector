@@ -329,6 +329,21 @@ jobs:
             app/build/outputs/apk/release/*.apk
             app/build/outputs/bundle/release/*.aab
       
+      # 显式算范围, **不用 `--latest`**: `--latest` 依赖 git-cliff 自己推断"最新 tag",
+      # 而重新发版 (tag 被挪到新提交) 时它可能仍按旧 tag 位置生成 → 资产是新的、notes 是旧的,
+      # 而且静默 (2026-12-09 两次复现)。这里把上一版 tag 直接算出来传给 git-cliff。
+      - name: Compute release range
+        id: range
+        run: |
+          PREV=$(git tag --sort=-v:refname | grep -vx "${GITHUB_REF_NAME}" | head -n1 || true)
+          if [ -n "$PREV" ]; then
+            echo "range=${PREV}..HEAD" >> "$GITHUB_OUTPUT"
+            echo "release notes range: ${PREV}..HEAD"
+          else
+            echo "range=" >> "$GITHUB_OUTPUT"
+            echo "release notes range: <all commits>"
+          fi
+
       - name: Generate release notes
         id: cliff
         # git-cliff 偶发因 GitHub API/网络返回非零 (runner 上 exit 22) — 不能因此卡住发版,
@@ -337,7 +352,9 @@ jobs:
         uses: orhun/git-cliff-action@v4
         with:
           config: cliff.toml
-          args: --latest --strip header
+          # 范围为空 (首个 tag) 时退回全量; 不能用 &&/|| 表达式: GitHub 表达式里空串为 falsy,
+          # 非空字符串恒 truthy, 但 format() 的写法在 range 为空时会生成尾部空格参数。
+          args: --strip header ${{ steps.range.outputs.range }}
         env:
           OUTPUT: RELEASE_NOTES.md
           GITHUB_REPO: ${{ github.repository }}
