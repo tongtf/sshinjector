@@ -2012,9 +2012,13 @@ class JschSshClient
                 )
                 return null
             }
+            // 网络切换窗口内池正在重建: 此刻开通道必然失败 (pool 为空), 属于预期收尾,
+            // 记 INFO 而不是 ERROR —— 否则每次切网都会在「故障归因」里多一类假故障
+            // (真机 2026-12-09 18:03:44 `session is down · 试了 3/3 个候选 (pool: [])`)。
+            val switching = VpnController.isNetworkSwitchWindow()
             VpnController.appLogThrottled(
                 "SSH 通道打开失败 · $host:$port — $detail",
-                level = LogLevel.ERROR,
+                level = if (switching) LogLevel.INFO else LogLevel.ERROR,
                 throttleKey = "SSH 通道打开失败",
             )
             return null

@@ -285,7 +285,19 @@ class SshVpnService : VpnService() {
                     socksAuth = plugin.socksAuth,
                     endpointUrl = endpoint,
                 )
+            // 切换窗口内不探测: 此刻本地代理/隧道正在拆除重建, 探测必然失败且**不是故障**。
+            // 旧实现把这条失败记成 WARNING + failedStep, 于是每次网络切换后 UI 都闪一次
+            // "连接异常 · 服务器连接", 故障归因里也多一类 (2026-12-09 真机日志 18:03:41)。
+            if (VpnController.isNetworkSwitchWindow()) {
+                Log.d("SshVpnService", "health probe skipped: network switch in progress")
+                return
+            }
             val result = prober.probe()
+            // 探测期间刚好发生切换 (in-flight): 结果不可信, 丢弃而不是记成故障
+            if (VpnController.isNetworkSwitchWindow()) {
+                Log.d("SshVpnService", "health probe discarded: network switch started mid-probe")
+                return
+            }
             // 分阶段健康在探测**之后**取样: 先取会让结论恒滞后一个周期 (探测耗时数秒,
             // 期间的 TUN/DNS/转发故障要等下个 15s 才反映; 降级又要求连续 2 窗口 = 体感 30s+)
             stageStep = vpnController.evaluateStageHealth()

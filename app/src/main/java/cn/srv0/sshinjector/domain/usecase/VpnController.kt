@@ -1210,6 +1210,24 @@ class VpnController
 
                         readBuffer.clear()
                     }
+                } catch (e: java.io.InterruptedIOException) {
+                    // 接口重建/断开时我们会主动关 fd 并 cancel 循环, 阻塞 read 抛
+                    // InterruptedIOException("read interrupted") —— 这是预期收尾, 不是 TUN 故障。
+                    // 旧实现计一次 WARNING, 于是**每次网络切换**都会在日志里留下一条假的
+                    // "TUN 读取失败 · InterruptedIOException", 把真正的 TUN 故障淹掉。
+                    if (generation != tunGeneration || !isRunning) {
+                        Log.d("VpnController", "packetLoop interrupted by teardown (gen=$generation)")
+                        return
+                    }
+                    if (isRunning) {
+                        consecutiveReadFailures++
+                        Log.e("VpnController", "packetLoop error ($consecutiveReadFailures): ${e.message}")
+                        appLogThrottled(
+                            "TUN 读取失败 · ${e::class.simpleName}: ${e.message}",
+                            level = LogLevel.WARNING,
+                            throttleKey = "TUN 读取失败",
+                        )
+                    }
                 } catch (e: Exception) {
                     if (isRunning) {
                         consecutiveReadFailures++
