@@ -11,8 +11,8 @@ plugins {
 
 // 版本号单源: 产出文件名 (archivesName → sshinjector-<ver>-<abi>-<variant>.apk / -<ver>-release.aab)
 // 与 defaultConfig 共用, 升版本只改这两行
-val appVersionCode = 28
-val appVersionName = "1.3.7"
+val appVersionCode = 29
+val appVersionName = "1.3.8"
 
 base {
     archivesName.set("sshinjector-$appVersionName")
