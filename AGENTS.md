@@ -81,7 +81,7 @@ Unit tests in `app/src/test/java/cn/srv0/sshinjector/`. Concurrency-critical one
 - `TcpEstablishedGuardTest` — `markEstablished` 是唯一建立入口的两条不变量, 两例都是**确定性**断言 (两侧持同一把 `conn` 监视器判同一个 `state`, 所以"close 先"就是第 1 例而不是竞态压力测试): ① 已 Closed 的连接 → 返回 false、state 不变、**刚建的通道被就地关掉**、不 acquire 假 IP (这条锁的是"握手期客户端 RST 后 close 先跑完"那个曾经泄漏假 IP 计数的交错); ② 新鲜连接 → true + Established + `fakeIpAcquired` (仅假 IP 目标, 真实 IP 目标不得记账)。
 - `AppMetricsTest` — 失败归因: 只有 WARNING/ERROR 计; `normalize` 把 `·<域名>` / ` — <细节>` 切成静态前缀 (否则每条一个键, 汇总废掉); 汇总按次数降序 + 总数 + 超 `topN` 提示"另 N 类"; **键满 64 后忽略新键但已存在的键照常累加** (绝不清表 —— 清表等于把已归因的故障抹掉)。
 - `MainViewModelFormatTest` — status 文案映射 + i18n 防线: **DOM 解析 `src/main/res/values/strings.xml`** 构造 `R.string → 文案` resolver (反射对齐 `R.string` 字段名), 逐枚举断言 `HealthStep`/`ConnectStage` 的 `labelRes` 精确映射; 解析失败/键缺失显式 `AssertionError`, 不回退手抄表。
-- `TestHygieneTest` — 测试卫生门禁: 扫描 `app/src/test/**/*.kt`, 禁止 `assertTrue(true)`、`assertEquals(x, x)` 自比较、Kotlin 裸 `assert(...)`; 新增用例必须通过 (条件断言/测试方法内 sleep 暂未纳入, 见覆盖方案 §4.1)。
+- `TestHygieneTest` — 测试卫生门禁: 扫描 `app/src/test/**/*.kt`, 禁止 `assertTrue(true)`、`assertEquals(x, x)` 自比较、Kotlin 裸 `assert(...)`; 新增用例必须通过 (条件断言/测试方法内 sleep 暂未纳入, 见覆盖方案 §4.1)。**断言面棘轮** (2026-12-10): 全量测试源码的 `assert*(` / `fail(` / `verify(` token 总量只升不降 (基线 2653, 常量 `minAssertionSurface`) —— 用例数基线防"删用例"、覆盖率棘轮防"删代码路径", 但两者都拦不住"**用例还在、断言被掏空**"的假绿 (无断言用例照样执行代码行、照样计数)。钉基线前做过全量审计: 947 用例逐个提取方法体 (含表达式体 `fun x() = runBlocking {}`、Mockito `verify()`、"不抛异常即通过"三种合法形态) 确认 0 空用例; 补断言只需上调常量。
 - **覆盖优化方案** `docs/specs/2026-11-30-test-coverage-plan.md`: 分层覆盖目标、10 条关键不变量、零测试类缺口 (RoutingRuleEditor/Socks5TunnelPlugin/JschTunnelChannel 等)、三波路线与验收口径。新增数据面用例优先参考 §1 清单。
 
 - `DomainStatsStoreTest` — 域名统计聚合器 12 条不变量: 首次/累加/`failedConnCount` 只认 `INTERNAL_FAILURE`/`attachRealIp` **不新建条目**且两槽去重/`snapshot()` 是副本/`clear()` 归零/**超限后 `recordClose` 自己不淘汰** (锁死"trim 不在热路径")/7 天窗口清理/`diagnostics()` 文案/**8 线程 × 200 次并发累加必须精确 1600** (无丢更新)/`TRIM_INTERVAL_MS` 门控二次调用返回 0。
@@ -99,12 +99,18 @@ Unit tests in `app/src/test/java/cn/srv0/sshinjector/`. Concurrency-critical one
   按包"只升不降"(默认允许 0.5pp 抖动) + 关键包绝对下限 (domain.vpn ≥70%、routing/exit ≥90%、
   tunnel ≥80%、model ≥90% 等)。改代码后跑 `--update` 并提交基线; 覆盖率下降会在 CI 红。
 - **测试卫生门禁** `TestHygieneTest`: 除恒真断言/自比较/裸 `assert` 外, 新增禁止
-  `@Ignore`/`Assume.` 与 `runCatching{...}.isSuccess` (静默跳过/吞异常 = 用例不存在)。
+  `@Ignore`/`Assume.` 与 `runCatching{...}.isSuccess` (静默跳过/吞异常 = 用例不存在);
+  另有**断言面棘轮** (断言 token 总量只升不降, 防"用例还在、断言被掏空", 见 Tests 节)。
 - **instrumented 回归 (手动)** 夜间 emulator workflow 已删除; `connectedDebugAndroidTest`
   (真实 Keystore / Room 迁移 / DAO CAS) 与数据面真机矩阵改为发版前手工执行, CI 只保证 androidTest 能编译。
-- **变异冒烟** `scripts/mutation_smoke.py`: 在 HEAD 的临时 worktree 里定点改坏 3 处关键逻辑
-  (Icmpv6 NS 偏移 / RemoteLookup 查询 ID 零保护 / RoutingApplyDecision 默认关闭组合),
-  断言对应用例必须红。锚点找不到也算失败 (强制随重构更新)。
+- **变异冒烟 (测试可靠性的经验性门禁)** `scripts/mutation_smoke.py`: 在 HEAD 的临时 worktree
+  里定点改坏 **23 处**关键生产逻辑 (AGENTS.md 里"违反必回归"的数据面纪律: Icmpv6 NS 偏移 /
+  假 IP 无符号 clamp / 假 IP 宽限撤销 / wscale shift / FIN ack 覆盖 / markEstablished 守卫 /
+  上行队列优先闸门 / 探测 0 字节归因 / 通道预算份额层 / 统计失败归类 / 名单例外摘除 / CIDR
+  地址族检查 …), 断言对应用例必须红。**已接入 CI**: 独立并行 job `mutation-smoke`
+  (不拖 lint-and-test/build-debug 关键路径, timeout 60min)。变异存活 = 用例失去判定力;
+  锚点找不到 = 脚本没跟上重构, 同样失败 (强制随重构更新)。2026-12-10 审计后从 11 扩到 23,
+  当轮 23/23 全捕获。
 - **黄金/属性测试**: `DataPlaneSnapshotTest.render()` 逐字节 golden (改文案必须显式更新);
   `PacketChecksumPropertyTest` 用固定种子 500+400 组随机 IPv4/IPv6/TCP 包验证校验和自洽,
   并 10k 次验证查询 ID 恒在 1..65535; `TestHygieneTest` 之外的假绿模式靠这些兜。

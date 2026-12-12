@@ -16,12 +16,21 @@ import java.io.File
  * - Kotlin 裸 `assert(...)` (不是 JUnit, 依赖 `-ea`, 且失败信息不可读)
  * - `@Ignore` / `Assume.` (静默跳过 = 用例不存在)
  * - `runCatching { ... }.isSuccess` (吞掉异常, 失败路径不报错; 支持跨行)
+ * - **断言面棘轮**: 全量测试源码的断言类 token (`assert*(` / `fail(` / `verify(`)
+ *   总量只许上调不许下调。用例数基线 (`scripts/test-baseline.json`) 防"删用例",
+ *   覆盖率棘轮防"删代码路径", 但都拦不住"**用例还在、断言被掏空**"这种假绿 ——
+ *   没有断言的用例照样执行代码行 (覆盖率不掉)、照样计入用例数。
+ *   2026-12-10 全量审计 (947 用例逐个提取方法体, 含表达式体/Mockito verify/异常即断言
+ *   三种合法形态) 确认 0 个空用例后钉住基线; 补断言只需上调常量。
  *
  * 规则扩展前先观察误报: 条件断言 (`if (x != null) { assert… }`) 与测试方法内
  * `Thread.sleep` 需要 allowlist, 暂不纳入。
  */
 class TestHygieneTest {
     private val testRoot = File("src/test/java")
+
+    /** 断言面基线 (只升不降): 见类 KDoc; 审计口径 = 2653 (2026-12-10)。 */
+    private val minAssertionSurface = 2653
 
     @Test
     fun `test sources contain no vacuous assertions`() {
@@ -74,6 +83,28 @@ class TestHygieneTest {
         assertTrue(
             "测试源码里存在无意义断言 (不会因生产代码改坏而失败):\n" + offenders.joinToString("\n"),
             offenders.isEmpty(),
+        )
+    }
+
+    @Test
+    fun `assertion surface must not shrink (tests hollowed out without failing)`() {
+        val token = Regex("""\b(?:assert\w*|fail|verify)\s*\(""")
+        var surface = 0
+        testRoot
+            .walkTopDown()
+            .filter { it.isFile && it.extension == "kt" && it.name != "TestHygieneTest.kt" }
+            .sortedBy { it.path }
+            .forEach { file ->
+                file.readLines().forEach { line ->
+                    val trimmed = line.trim()
+                    if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEach
+                    surface += token.findAll(line).count()
+                }
+            }
+        assertTrue(
+            "断言面缩水 ($surface < $minAssertionSurface): 用例可能被掏空成假绿 " +
+                "(删断言但保留用例数/覆盖率都拦不住)。补断言或显式上调 minAssertionSurface。",
+            surface >= minAssertionSurface,
         )
     }
 
