@@ -618,14 +618,15 @@ class DnsInterceptorTest {
             val resp = withTimeout(2_000) { dns.pollResponse() }
             assertNotNull(resp)
             val answer = Message(resp!!.data).getSection(Section.ANSWER).filterIsInstance<AAAARecord>().single()
+            val host = requireNotNull(answer.address.hostAddress)
             assertTrue(
-                "IPv6 假 IP 必须落在 fd00::/8, 实际 ${answer.address.hostAddress}",
-                answer.address.hostAddress.startsWith("fd00:"),
+                "IPv6 假 IP 必须落在 fd00::/8, 实际 $host",
+                host.startsWith("fd00:"),
             )
             assertEquals(
                 "假 IPv6 必须能按地址反查到域名 (CONNECT 依赖)",
                 "v6.example.com",
-                dns.lookupDomain(answer.address.hostAddress),
+                dns.lookupDomain(host),
             )
         }
     }
@@ -670,7 +671,7 @@ class DnsInterceptorTest {
         assertNotNull("每次查询都必须产出应答", resp)
         val answer = Message(resp!!.data).getSection(Section.ANSWER).filterIsInstance<ARecord>().firstOrNull()
         assertNotNull("假 IP 应答必须带 A 记录", answer)
-        return answer!!.address.hostAddress
+        return requireNotNull(answer!!.address.hostAddress)
     }
 
     /** 用测试固定五元组跑一条查询 (避免每个用例重复 ByteBuffer/端口样板)。 */

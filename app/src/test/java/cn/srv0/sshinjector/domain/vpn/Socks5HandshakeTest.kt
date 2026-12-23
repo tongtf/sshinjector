@@ -385,7 +385,7 @@ class Socks5HandshakeTest {
         conn.sendReply(byteArrayOf(0x05, 0x02))
 
         assertEquals(1, conn.pendingWrites.size)
-        val queued = conn.pendingWrites.peek()
+        val queued = requireNotNull(conn.pendingWrites.peek())
         val bytes = ByteArray(queued.remaining()).also { queued.get(it) }
         assertBytes(bytes, 0x05, 0x02)
         verify(key).interestOps(SelectionKey.OP_READ or SelectionKey.OP_WRITE)

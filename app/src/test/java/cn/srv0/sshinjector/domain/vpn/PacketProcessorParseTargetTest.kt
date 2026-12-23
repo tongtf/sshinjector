@@ -77,7 +77,7 @@ class PacketProcessorParseTargetTest {
                         start.await()
                         // 真正走一遍处理器: 解析写的就是本线程的复用目标 (GRE 既不建连也不出网)。
                         processor.processIpv4Packet(ByteBuffer.wrap(greIpv4Packet()).order(ByteOrder.BIG_ENDIAN))
-                        val after = local.get()
+                        val after = requireNotNull(local.get())
                         sameAfterParse[index] = after === first
                         protocolAfterParse[index] = after.protocol
                     } catch (t: Throwable) {

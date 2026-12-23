@@ -212,7 +212,7 @@ class AppUsageStoreTest {
 
         override suspend fun limits(): List<AppLimitOverride> = emptyList()
 
-        override suspend fun upsertLimits(overrides: List<AppLimitOverride>) = Unit
+        override suspend fun upsertLimits(rows: List<AppLimitOverride>) = Unit
 
         override suspend fun deleteLimits(uids: List<Int>) = Unit
     }

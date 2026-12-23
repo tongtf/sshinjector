@@ -1,0 +1,51 @@
+name: CodeQL
+
+# 手动构建模式: autobuild 会跑 `./gradlew assemble`, 其中包含 assembleRelease,
+# 而 release 签名是 fail-closed (app/build.gradle.kts 的 taskGraph 门禁: 无 keystore
+# 直接失败)。这里只构建 debug 变体, 让 CodeQL 拿到编译产物即可。
+#
+# 注意: 若仓库设置里仍是 CodeQL "Default setup", 本 workflow 不会生效 ——
+# 需要在 Settings -> Code security -> Code scanning 里切到 Advanced。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "30 2 * * 1"
+
+permissions:
+  security-events: write
+  packages: read
+  actions: read
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze Java/Kotlin
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: java-kotlin
+          build-mode: manual
+
+      # 只构建 debug: assemble 会带上 assembleRelease, 撞 release 签名的 fail-closed 门禁。
+      # 单元测试源码也参与编译, 覆盖得比 autobuild 更全。
+      - name: Build debug variant
+        run: ./gradlew --no-daemon assembleDebug
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v3

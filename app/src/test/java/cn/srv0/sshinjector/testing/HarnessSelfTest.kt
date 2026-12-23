@@ -2,6 +2,7 @@ package cn.srv0.sshinjector.testing
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -14,6 +15,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -24,6 +26,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /** harness 骨架自测: 每个替身至少一条行为断言, 等待工具的成功/失败路径都走到。 */
+@OptIn(ExperimentalCoroutinesApi::class)
 class HarnessSelfTest {
     @get:Rule
     val mainRule = MainDispatcherRule()
@@ -373,7 +376,9 @@ class HarnessSelfTest {
         runTest(timeout = 30.seconds) {
             val thrown =
                 throwableOf {
-                    awaitValue(description = "谓词抛异常", supplier = { "v" }, predicate = { error("predicate boom") })
+                    val value =
+                        awaitValue(description = "谓词抛异常", supplier = { "v" }, predicate = { error("predicate boom") })
+                    fail("谓词异常时必须抛出, 不能正常返回: $value")
                 }
             assertTrue("谓词异常必须原样上抛, 不能被误判成超时: $thrown", thrown is IllegalStateException)
             assertEquals("predicate boom", thrown?.message)

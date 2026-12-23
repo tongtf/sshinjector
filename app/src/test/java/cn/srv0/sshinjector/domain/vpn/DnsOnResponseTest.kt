@@ -242,7 +242,7 @@ class DnsOnResponseTest {
         )
 
         assertEquals(setOf("d|v6.example.${Type.AAAA}"), dns.dnsCache.keys)
-        assertEquals("IPv6 路径同样建立真实 IP 映射", "v6.example", dns.lookupDomain(address.hostAddress))
+        assertEquals("IPv6 路径同样建立真实 IP 映射", "v6.example", dns.lookupDomain(requireNotNull(address.hostAddress)))
     }
 
     @Test

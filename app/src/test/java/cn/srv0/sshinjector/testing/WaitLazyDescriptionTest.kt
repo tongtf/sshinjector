@@ -1,6 +1,7 @@
 package cn.srv0.sshinjector.testing
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
@@ -23,6 +24,7 @@ import kotlin.time.Duration.Companion.seconds
  * 3. 条件/谓词抛出的异常原样上抛, 不被误判成超时, 也不触发描述;
  * 4. 超时预算与 eager 版一致 (挂起版用虚拟时间精确对比), eager 版行为逐字不变。
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class WaitLazyDescriptionTest {
     @Test
     fun `awaitUntilLazy never evaluates the description on the success path`() {
