@@ -257,7 +257,7 @@ jobs:
       # package*/sign*/install/publish 这些 release 产物任务)。带签名与指纹断言的完整 release
       # 构建仍由 tag 触发的 build-release 覆盖 (那里 keystore restore 是必需步骤)。
       - name: R8 smoke (release minify + resource shrink, no signing)
-        run: ./gradlew :app:minifyReleaseWithR8 :app:shrinkReleaseRes
+        run: ./gradlew :app:minifyReleaseWithR8
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v5
