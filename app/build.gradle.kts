@@ -151,6 +151,11 @@ android {
                     "META-INF/NOTICE.txt",
                     "META-INF/notice.txt",
                     "META-INF/services/java.net.spi.InetAddressResolverProvider",
+                    // BouncyCastle 的纯资源文件: Picnic 签名参数 (从未使用的 PQ 签名) 与
+                    // PKIX CertPath 复核文案 (本应用不做证书链校验, JSch 只用 BC 的原始加密)。
+                    // 1.32MB ≈ release 产物的 16%, 不参与任何代码路径。
+                    "org/bouncycastle/pqc/legacy/picnic/**",
+                    "org/bouncycastle/x509/CertPathReviewerMessages*.properties",
                 )
         }
         jniLibs {
