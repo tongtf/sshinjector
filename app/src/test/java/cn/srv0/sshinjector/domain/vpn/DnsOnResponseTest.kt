@@ -4,6 +4,7 @@ import cn.srv0.sshinjector.domain.obs.AppLogHub
 import cn.srv0.sshinjector.domain.obs.AppMetrics
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -279,7 +280,346 @@ class DnsOnResponseTest {
         assertNull("同一条应答不得重复入队", nextQueuedResponse())
     }
 
+    // ---- 5. offer 侧跨会话闸门 (take 之后才 reset 的窗口) ----
+
+    /**
+     * takePendingQueryOrNull 通过之后 resetSessionState 才跑: 旧 pending 组出的错误应答
+     * 不得进入新会话的队列 (reset 的排空发生在它入队之前)。
+     */
+    @Test
+    fun `error response for a pending query taken before a session reset is rejected`() {
+        dns.seedPendingQueryForTest(queryId = 7270, qname = "error-race.example")
+        val pending = dns.takePendingQueryOrNull(7270)
+        assertNotNull("前置: 在途查询必须取得到", pending)
+        val staleBefore = dns.staleDnsResponsesForTest()
+        val droppedBefore = dns.droppedDnsResponsesForTest()
+
+        dns.resetSessionState() // 取走之后才切换会话
+        dns.sendErrorResponse(pending!!, Rcode.SERVFAIL)
+
+        assertEquals("旧应答必须被拒绝", staleBefore + 1, dns.staleDnsResponsesForTest())
+        assertEquals("不得混入队列满丢弃", droppedBefore, dns.droppedDnsResponsesForTest())
+        assertNull("新会话队列里不得出现旧应答", nextQueuedResponse())
+    }
+
+    /** 同一窗口的成功应答: DnsResponse 带的是 pending 的代际, offer 必须拒绝。 */
+    @Test
+    fun `response stamped with a pre-reset generation is rejected at offer`() {
+        dns.seedPendingQueryForTest(queryId = 7271, qname = "ok-race.example")
+        val pending = dns.takePendingQueryOrNull(7271)!!
+        val staleBefore = dns.staleDnsResponsesForTest()
+
+        dns.resetSessionState()
+
+        val accepted =
+            dns.offerDnsResponseForTest(
+                DnsInterceptor.DnsResponse(
+                    srcIp = pending.dstIp ?: InetAddress.getByName("8.8.8.8"),
+                    dstIp = pending.srcIp,
+                    dstPort = pending.srcPort,
+                    data = ByteArray(0),
+                    generation = pending.generation,
+                ),
+            )
+
+        assertFalse("旧代际的成功应答不得入队", accepted)
+        assertEquals(staleBefore + 1, dns.staleDnsResponsesForTest())
+        assertNull(nextQueuedResponse())
+    }
+
+    /**
+     * 应答在 reset **之后**才构造, 代际只能来自旧 pending (不是构造时的当前值):
+     * 入队与投递闸门两处都必须拒绝。
+     *
+     * 这是"删除默认参数"要防的形态: `DnsResponse(generation = dnsSessionGeneration.get())`
+     * 会让这条旧查询的应答带上新会话代际, 于是 offer/acceptForDelivery 都认为它新鲜,
+     * 最终写到新 TUN (旧客户端的 5-tuple, 端口复用时甚至答错查询)。
+     */
+    @Test
+    fun `a response built after a reset from an old pending query is rejected at offer and delivery`() {
+        dns.seedPendingQueryForTest(queryId = 7290, qname = "late-old.example")
+        val pending = dns.takePendingQueryOrNull(7290)!!
+        val staleBefore = dns.staleDnsResponsesForTest()
+
+        dns.resetSessionState() // 旧查询已在手里, 会话已切换
+
+        val late =
+            DnsInterceptor.DnsResponse(
+                srcIp = pending.dstIp ?: InetAddress.getByName("8.8.8.8"),
+                dstIp = pending.srcIp,
+                dstPort = pending.srcPort,
+                data = ByteArray(0),
+                generation = pending.generation,
+            )
+        assertEquals("构造必须原样保留传入的代际 (不得改写成当前值)", pending.generation, late.generation)
+
+        assertFalse("旧查询的应答不得入队", dns.offerDnsResponseForTest(late))
+        assertEquals(staleBefore + 1, dns.staleDnsResponsesForTest())
+        assertFalse("已取到手上的旧应答也不得写 TUN", dns.acceptForDelivery(late))
+        assertEquals("投递闸门拒绝沿用同一个 stale 计数", staleBefore + 2, dns.staleDnsResponsesForTest())
+        assertNull(nextQueuedResponse())
+    }
+
+    /**
+     * 结构守卫: `DnsResponse` 不得有带默认值的构造参数。
+     *
+     * 语义上"默认 = 构造时读当前代际", 只要有人把默认参数加回来, 上面的行为用例就会被
+     * 悄悄绕过 (旧查询的应答自动变新鲜)。Kotlin 给带默认值的构造器生成一个合成的
+     * mask 构造器 (`<init>(..., int, DefaultConstructorMarker)`), 用 Java 反射即可确定性地
+     * 断言它不存在; 不需要 kotlin-reflect。
+     */
+    @Test
+    fun `DnsResponse exposes no constructor that can silently capture the current generation`() {
+        val constructors = DnsInterceptor.DnsResponse::class.java.declaredConstructors
+
+        assertTrue(
+            "出现合成构造器 = 某个参数有默认值 (代际可被静默捕获): " +
+                constructors.joinToString { "params=${it.parameterCount} synthetic=${it.isSynthetic}" },
+            constructors.none { it.isSynthetic },
+        )
+        val primary = constructors.single()
+        assertEquals(
+            "全部字段都必须显式传入 (srcIp/dstIp/dstPort/data/generation)",
+            5,
+            primary.parameterCount,
+        )
+    }
+
+    /** 正常应答照常投递, 且绝不累加陈旧计数 (两个计数器互不串)。 */
+    @Test
+    fun `normal resolver path never touches the stale counter`() {
+        val staleBefore = dns.staleDnsResponsesForTest()
+        dns.seedPendingQueryForTest(queryId = 7272, qname = "normal.example")
+
+        dns.onDnsResponse(7272, response("normal.example", id = 7272, answers = listOf(aRecord("normal.example"))))
+
+        assertNotNull("前置: 正常应答必须投递", nextQueuedResponse())
+        assertEquals("正常路径不得累计陈旧计数", staleBefore, dns.staleDnsResponsesForTest())
+    }
+
+    // ---- 6. 提交换阶段: take 之后 reset 依然不得写缓存/映射/入队 ----
+
+    /**
+     * take 已通过代际校验, 但提交前会话切换: [commitDnsResponse] 在 sessionLock 内复查,
+     * 既不能写 dnsCache / realIpToDomain, 也不能入队 (旧实现会先写再被 offer 拒绝)。
+     */
+    @Test
+    fun `reset between take and commit leaves cache mapping and queue untouched`() {
+        val ip = "203.0.113.40"
+        val droppedBefore = dns.droppedDnsResponsesForTest()
+        dns.seedPendingQueryForTest(queryId = 7280, qname = "commit-race.example")
+        val pending = dns.takePendingQueryOrNull(7280)
+        assertNotNull("前置: 在途查询必须取得到", pending)
+        val staleBefore = dns.staleDnsResponsesForTest()
+
+        dns.resetSessionState() // take 之后才切换会话
+
+        val message =
+            Message(
+                response("commit-race.example", id = 7280, answers = listOf(aRecord("commit-race.example", ip))),
+            )
+        val committed = dns.commitDnsResponse(pending!!, message, message.getSection(Section.ANSWER))
+
+        assertFalse("旧会话的应答不得提交", committed)
+        assertTrue("不得写 DNS 缓存", dns.dnsCache.isEmpty())
+        assertNull("不得建立真实 IP 映射", dns.lookupDomain(ip))
+        assertNull("不得入队", nextQueuedResponse())
+        assertEquals("跨会话拒绝沿用同一个 stale 计数", staleBefore + 1, dns.staleDnsResponsesForTest())
+        assertEquals("不得混入队列满丢弃", droppedBefore, dns.droppedDnsResponsesForTest())
+    }
+
+    /** 当前代际的提交照常写缓存/真实 IP 映射并入队, 且不累计陈旧计数。 */
+    @Test
+    fun `commit on the current generation writes cache mapping and queue`() {
+        val ip = "203.0.113.41"
+        dns.seedPendingQueryForTest(queryId = 7281, qname = "commit-ok.example")
+        val pending = dns.takePendingQueryOrNull(7281)!!
+        val staleBefore = dns.staleDnsResponsesForTest()
+
+        val message =
+            Message(
+                response("commit-ok.example", id = 7281, answers = listOf(aRecord("commit-ok.example", ip))),
+            )
+        assertTrue(dns.commitDnsResponse(pending, message, message.getSection(Section.ANSWER)))
+
+        assertEquals(setOf("d|commit-ok.example.${Type.A}"), dns.dnsCache.keys)
+        assertEquals("commit-ok.example", dns.lookupDomain(ip))
+        assertNotNull("正常提交必须入队", nextQueuedResponse())
+        assertEquals("正常路径不得累计陈旧计数", staleBefore, dns.staleDnsResponsesForTest())
+    }
+
+    // ---- 7. 代际原子的提交: 计算之后、提交之前 reset 不得留下缓存/映射 ----
+
+    /**
+     * 假 IP 路径 ([DnsInterceptor.handleRemoteDnsFakery]):
+     * 入口捕获代际, 提交前会话切换 → 整段拒绝。
+     *
+     * 旧实现先写 domainToIp/ipToDomain 与 dnsCache, 再 offer: 应答会被 offer 拒绝, 但那次
+     * 写入已经落进新会话 (reset 清过缓存, 这份写入却是 reset 之后的)。
+     */
+    @Test
+    fun `fake ip commit after a session reset writes no cache no mapping and no queue`() {
+        dns.resetAllFakeIpsForTest()
+        val staleBefore = dns.staleDnsResponsesForTest()
+        val resolvedBefore = dns.getStats().queriesResolved
+        val question = Record.newRecord(DnsInterceptor.absoluteName("fake-race.example"), Type.A, DClass.IN, 0)
+        val generation = dns.sessionGenerationForTest()
+
+        dns.resetSessionState() // 计算之后、提交之前切换会话
+
+        val handled =
+            dns.handleRemoteDnsFakery(
+                question = question,
+                originalQueryId = 0x4242,
+                srcIp = clientIp,
+                dstIp = serverIp,
+                srcPort = 40000,
+                generation = generation,
+            )
+
+        assertTrue("会话切换是常态: 按已拦截处理, 不记包错误", handled)
+        assertTrue("不得写 DNS 缓存", dns.dnsCache.isEmpty())
+        assertEquals("不得写域名→假 IP 映射", 0, dns.domainToIp.size)
+        assertEquals("不得写假 IP→域名映射", 0, dns.ipToDomain.size)
+        assertNull("不得入队", nextQueuedResponse())
+        assertEquals("跨会话拒绝只记一次陈旧", staleBefore + 1, dns.staleDnsResponsesForTest())
+        assertEquals("什么都没解析, 不得累计已解析", resolvedBefore, dns.getStats().queriesResolved)
+    }
+
+    /** 假 IP 路径的正常提交: 缓存/映射各写一次, 应答恰好入队一次。 */
+    @Test
+    fun `fake ip commit on the current generation writes cache mapping and queue once`() {
+        dns.resetAllFakeIpsForTest()
+        val staleBefore = dns.staleDnsResponsesForTest()
+        val question = Record.newRecord(DnsInterceptor.absoluteName("fake-ok.example"), Type.A, DClass.IN, 0)
+
+        val handled =
+            dns.handleRemoteDnsFakery(
+                question = question,
+                originalQueryId = 0x4243,
+                srcIp = clientIp,
+                dstIp = serverIp,
+                srcPort = 40001,
+                generation = dns.sessionGenerationForTest(),
+            )
+
+        assertTrue(handled)
+        val resp = nextQueuedResponse()
+        assertNotNull("正常路径必须入队", resp)
+        val answer = Message(resp!!.data).getSection(Section.ANSWER).filterIsInstance<ARecord>().single()
+        assertEquals("198.18.0.1", answer.address.hostAddress)
+        assertEquals("fake-ok.example", dns.lookupDomain("198.18.0.1"))
+        assertEquals(setOf("t|fake-ok.example.${Type.A}"), dns.dnsCache.keys)
+        assertNull("只能入队一次", nextQueuedResponse())
+        assertEquals("正常路径不得累计陈旧计数", staleBefore, dns.staleDnsResponsesForTest())
+    }
+
+    /**
+     * 缓存命中路径 ([DnsInterceptor.commitCachedDnsResponse]): 重建映射与入队同处一个临界区。
+     * 代际是**读取缓存条目时**捕获的, 中途 reset 则映射不得重建、应答不得入队。
+     */
+    @Test
+    fun `cached response commit after a session reset writes no mapping and no queue`() {
+        dns.resetAllFakeIpsForTest()
+        val staleBefore = dns.staleDnsResponsesForTest()
+        val question = Record.newRecord(DnsInterceptor.absoluteName("cached-race.example"), Type.A, DClass.IN, 0)
+        val fakeIp = "198.18.0.77"
+        val cached =
+            DnsInterceptor.CacheEntry(
+                records = listOf(ARecord(question.name, DClass.IN, 300, InetAddress.getByName(fakeIp))),
+                expireAt = System.currentTimeMillis() + 30_000,
+            )
+        val generation = dns.sessionGenerationForTest()
+        val response =
+            DnsInterceptor.DnsResponse(
+                srcIp = serverIp,
+                dstIp = clientIp,
+                dstPort = 40002,
+                data = ByteArray(0),
+                generation = generation,
+            )
+
+        dns.resetSessionState()
+
+        val committed = dns.commitCachedDnsResponse(question, cached, dns.dnsCacheKey(question.name, Type.A), response)
+
+        assertFalse(committed)
+        assertTrue("不得写 DNS 缓存", dns.dnsCache.isEmpty())
+        assertNull("不得重建假 IP 映射", dns.lookupDomain(fakeIp))
+        assertEquals("不得写域名→假 IP 映射", 0, dns.domainToIp.size)
+        assertNull("不得入队", nextQueuedResponse())
+        assertEquals(staleBefore + 1, dns.staleDnsResponsesForTest())
+    }
+
+    /** 缓存命中路径的正常提交: 重建映射并入队一次, 不累计陈旧计数。 */
+    @Test
+    fun `cached response commit on the current generation rebuilds mapping and enqueues once`() {
+        dns.resetAllFakeIpsForTest()
+        val staleBefore = dns.staleDnsResponsesForTest()
+        val question = Record.newRecord(DnsInterceptor.absoluteName("cached-ok.example"), Type.A, DClass.IN, 0)
+        val fakeIp = "198.18.0.78"
+        val dnsKey = dns.dnsCacheKey(question.name, Type.A)
+        val cached =
+            DnsInterceptor.CacheEntry(
+                records = listOf(ARecord(question.name, DClass.IN, 300, InetAddress.getByName(fakeIp))),
+                expireAt = System.currentTimeMillis() + 30_000,
+            )
+        val response =
+            DnsInterceptor.DnsResponse(
+                srcIp = serverIp,
+                dstIp = clientIp,
+                dstPort = 40003,
+                data = ByteArray(0),
+                generation = dns.sessionGenerationForTest(),
+            )
+
+        assertTrue(dns.commitCachedDnsResponse(question, cached, dnsKey, response))
+
+        assertEquals("cached-ok.example", dns.lookupDomain(fakeIp))
+        assertEquals(fakeIp, dns.domainToIp.get(dnsKey))
+        assertNotNull("正常提交必须入队", nextQueuedResponse())
+        assertNull("只能入队一次", nextQueuedResponse())
+        assertEquals("正常路径不得累计陈旧计数", staleBefore, dns.staleDnsResponsesForTest())
+    }
+
+    /** 队列满时原子提交的语义不变: 缓存/映射照写, 只计一次 dropped, 不混入 stale。 */
+    @Test
+    fun `queue full during an atomic fake ip commit still writes and counts one drop`() {
+        dns.resetAllFakeIpsForTest()
+        val filler =
+            DnsInterceptor.DnsResponse(
+                srcIp = serverIp,
+                dstIp = clientIp,
+                dstPort = 1,
+                data = ByteArray(0),
+                generation = dns.sessionGenerationForTest(),
+            )
+        while (dns.offerDnsResponseForTest(filler)) {
+            // 填满有界队列 (容量固定, 循环必然结束); 最后一次失败本身也会计一次 dropped,
+            // 所以基线必须在填满之后取。
+        }
+        val droppedBefore = dns.droppedDnsResponsesForTest()
+        val staleBefore = dns.staleDnsResponsesForTest()
+        val resolvedBefore = dns.getStats().queriesResolved
+        val question = Record.newRecord(DnsInterceptor.absoluteName("full.example"), Type.A, DClass.IN, 0)
+
+        val handled =
+            dns.handleRemoteDnsFakery(question, 0x4244, clientIp, serverIp, 40004, dns.sessionGenerationForTest())
+
+        assertTrue("队列满不改变调用方成功语义 (与旧实现一致)", handled)
+        assertEquals("队列满仍必须写缓存", setOf("t|full.example.${Type.A}"), dns.dnsCache.keys)
+        assertEquals("队列满仍必须写映射", "full.example", dns.lookupDomain("198.18.0.1"))
+        assertEquals("满队列丢弃必须恰好 +1", droppedBefore + 1, dns.droppedDnsResponsesForTest())
+        assertEquals("队列满绝不算跨会话", staleBefore, dns.staleDnsResponsesForTest())
+        assertEquals("已解析计数照旧", resolvedBefore + 1, dns.getStats().queriesResolved)
+        dns.clearPendingResponses()
+    }
+
     // ---- helpers ----
+
+    private val clientIp: InetAddress = InetAddress.getByName("10.0.0.2")
+
+    private val serverIp: InetAddress = InetAddress.getByName("8.8.8.8")
 
     /** 非阻塞取一条待投递应答 (onDnsResponse 不是挂起函数, 无需 runTest)。 */
     private fun nextQueuedResponse(): DnsInterceptor.DnsResponse? = dns.pendingResponses.tryReceive().getOrNull()

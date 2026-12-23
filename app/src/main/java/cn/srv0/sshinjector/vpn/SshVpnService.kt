@@ -97,7 +97,7 @@ class SshVpnService : VpnService() {
         )
     }
 
-    internal val networkMonitor by lazy {
+    private val networkMonitor by lazy {
         VpnNetworkMonitor(
             service = this,
             vpnController = vpnController,
@@ -108,7 +108,7 @@ class SshVpnService : VpnService() {
         )
     }
 
-    internal val observers by lazy { VpnObservers(this) }
+    private val observers by lazy { VpnObservers(this) }
 
     override fun onCreate() {
         super.onCreate()
@@ -151,12 +151,17 @@ class SshVpnService : VpnService() {
                 scope.launch { connect(serverId) }
             }
             ACTION_DISCONNECT -> {
+                // 先取消等待中的主机密钥确认: 等确认的 connect 正持有 connectMutex,
+                // 先排队等锁再取消就是互相等待 (最长 120s 超时才解开)。
+                vpnController.cancelPendingHostKeyTrust()
                 scope.launch { disconnect() }
             }
             ACTION_FORCE_DISCONNECT -> {
                 // UI 兜底 (断开卡 Disconnecting 超时): 与 connect/autoReconnect 同持
                 // connectMutex 串行执行 — 旧实现从 UI 直调 forceReset 绕过本锁,
-                // 会与持锁的重连半途交错 (刚建好的新会话被拆掉一半)
+                // 会与持锁的重连半途交错 (刚建好的新会话被拆掉一半)。
+                // 取消确认必须在抢锁之前 (connect 可能正阻塞在签名确认上)。
+                vpnController.cancelPendingHostKeyTrust()
                 scope.launch { forceDisconnect() }
             }
             ACTION_REBUILD -> {
@@ -169,17 +174,22 @@ class SshVpnService : VpnService() {
     override fun onRevoke() {
         Log.d("SshVpnService", "onRevoke called")
         // 系统回收 VPN (非用户意图): 保留 lastServerId, 重启后仍可续连
+        vpnController.cancelPendingHostKeyTrust()
         scope.launch { disconnect(userInitiated = false) }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.d("SshVpnService", "onTaskRemoved called")
+        vpnController.cancelPendingHostKeyTrust()
         scope.launch { disconnect() }
     }
 
     override fun onDestroy() {
         // 每个 unregister 单独 try: 任一抛异常 (如注册阶段失败后 unregister) 不得
         // 跳过后面的取消/清理 (scope.cancel 与 cleanupScope 里的会话拆除)
+        // 等待中的主机密钥确认先取消: 下面的清理会调 vpnController.disconnect(),
+        // 它不能先被卡在 120s 的确认等待上。
+        vpnController.cancelPendingHostKeyTrust()
         networkMonitor.unregister()
         observers.unregisterUnlockReconnectReceiver()
         observers.stopWhitelistObserver()
@@ -294,7 +304,7 @@ class SshVpnService : VpnService() {
                 disconnectInternal(userInitiated = false)
                 // 早期失败 (server 不存在 / establish 失败) 时 controller 仍停在 Connecting,
                 // 必须补一帧终态, 否则 UI 永久转圈; 汇总也在这里补一次 (幂等)。
-                vpnController.reportConnectFailure(healthProbe.mapConnectFailureToStep(e.message))
+                vpnController.reportConnectFailure(healthProbe.mapConnectFailureToStep(e))
             }
         }
         switchAfterUnlock?.let { switchServer(it) }
@@ -488,23 +498,6 @@ class SshVpnService : VpnService() {
     }
 
     /**
-     * 网络切换能否触发重连。
-     *
-     * @param allowFailed true = Failed 也允许 (新网络出现是"失败后唯一的自动恢复机会";
-     *   否则快速重连失败一次就永久停在 Failed, 审计 P1)
-     */
-    internal fun canReconnectOnNetworkChange(allowFailed: Boolean = false): Boolean {
-        if (reconnectScheduler.isReconnecting) return false
-        if (currentServer == null) return false
-        val status = serviceVpnState.value.status
-        return when {
-            vpnController.isVpnRunning() && status == DomainVpnState.VpnStatus.Connected -> true
-            allowFailed && status == DomainVpnState.VpnStatus.Failed -> true
-            else -> false
-        }
-    }
-
-    /**
      * 自动重连 (网络切换去抖 / SSH 池失败 / 解锁): 断旧 + 重建是一个原子临界区,
      * 与 connect/disconnect 共用 connectMutex 串行。调用发生在锁外、函数内部自己拿锁,
      * 所以 catch 里只能调 disconnectInternal (锁内再拿锁自死锁)。
@@ -570,7 +563,7 @@ class SshVpnService : VpnService() {
                 } catch (e: Exception) {
                     // 同 connect catch: 先清理、后置终态, 避免观察者看见中间 Failed 帧二次 disconnect
                     disconnectInternal(userInitiated = false)
-                    vpnController.reportConnectFailure(healthProbe.mapConnectFailureToStep(e.message))
+                    vpnController.reportConnectFailure(healthProbe.mapConnectFailureToStep(e))
                 }
             }
         } finally {

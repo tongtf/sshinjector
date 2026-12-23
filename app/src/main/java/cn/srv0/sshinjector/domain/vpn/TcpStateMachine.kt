@@ -7,8 +7,6 @@ import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshotSource
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
@@ -85,9 +83,11 @@ class TcpStateMachine(
         return (sessionMtu - overhead).coerceAtLeast(if (isIPv6) 516 else 536)
     }
 
-    internal val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    /** 会话代际 (并发评审 3.1): 协议与不变量见 [TcpSessionScope]。 */
+    internal val session = TcpSessionScope()
+    internal val scope: CoroutineScope get() = session.scope
     internal val tcpConnections = ConcurrentHashMap<Long, TcpConnection>()
-    private val connectionIdCounter = AtomicLong(0)
+    internal val connectionIdCounter = AtomicLong(0)
 
     // 背压丢段累计字节 (SSH 上行队列满 → 丢段靠客户端重传)。非 0 且持续增长 =
     // 下行卡住导致服务器不读上行, 隧道正在走向死锁; 计入周期快照以便发现。
@@ -121,6 +121,9 @@ class TcpStateMachine(
      * 即隧道死锁现场。仅计数, 不改变等待语义。
      */
     internal val flowWaiters = AtomicInteger(0)
+
+    /** 锁等待 / TUN 队列的会话计数 (见 [LockWaits]): 只计数, 不改变任何等待语义。 */
+    internal val lockWaits = LockWaits()
 
     // 建连耗时统计 (慢握手占比 = SYN-ACK 延迟发送的总代价, 见 reportSlowHandshakeRate)
     internal val handshakeCount = AtomicLong(0)
@@ -241,26 +244,29 @@ class TcpStateMachine(
 
         if (syn && !ack) {
             if (conn == null) {
+                // 句柄先于入表捕获 (并发评审 3.1): reset 看不到并发插入的连接, 启动时再核对代际。
+                val sessionGeneration = session.capture()
                 conn = createTcpConnection(connKey, parsed, srcPort, dstPort)
-                // 必须先于 forwardSynToTunnel 赋值: 协程可能立刻读取这些字段构建 SYN-ACK
+                // markSynSent 与 close 同锁 (Closed 是终态): 竞态 SYN 不写回 SynSent、不启动握手; 字段先赋值供协程读取。
                 conn.clientWindowRaw = windowSize
                 conn.clientWscaleOffered = wscaleOffered
                 conn.browserSeq = (seqNum.toLong()) and UINT32_MASK
-                conn.state = TcpConnection.TcpState.SynSent
+                if (!markSynSent(conn)) return true
 
                 // 通过隧道插件建立连接 (内部取 active/fallback 插件; 失败由 forwardSynToTunnel 自身 try/catch 处理)
-                forwardSynToTunnel(conn)
+                forwardSynToTunnel(conn, sessionGeneration)
             } else if (conn.browserSeq != ((seqNum.toLong()) and UINT32_MASK)) {
                 // 同五元组但**不是 SYN 重传**(客户端用相同源端口新建连接, 旧连接尚未从 map 清理):
                 // 旧状态必须整体作废 —— 沿用旧 forwardedBytes/serverSeq 会让 ACK 号变成
                 // "新 browserSeq + 旧 forwardedBytes", 客户端不认我们的 ACK, 只能无限重传
                 // (实测上行 3.5MB 重传而服务器侧只收到 0.2MB)。
                 closeTcpConnection(connKey, conn, notifyBrowser = false)
+                val sessionGeneration = session.capture()
                 val fresh = createTcpConnection(connKey, parsed, srcPort, dstPort)
                 fresh.clientWindowRaw = windowSize
                 fresh.clientWscaleOffered = wscaleOffered
                 fresh.browserSeq = (seqNum.toLong()) and UINT32_MASK
-                forwardSynToTunnel(fresh)
+                if (markSynSent(fresh)) forwardSynToTunnel(fresh, sessionGeneration)
             } else {
                 conn.lastActivity = System.currentTimeMillis()
                 conn.clientWindowRaw = windowSize
@@ -314,8 +320,10 @@ class TcpStateMachine(
                         buffer.position(payloadStart + dataOffset)
                         // 写 + 记账必须在同一把 uplinkWriteLock 内: 否则并发排空可能在
                         // "检查 seq → 直写 → 记账" 之间插队, 同一段被写两次。
+                        val uplinkLockStartNs = System.nanoTime()
                         val written =
                             synchronized(conn.uplinkWriteLock) {
+                                lockWaits.recordUplink(uplinkLockStartNs)
                                 val w = forwardToSocks(conn, buffer, payloadStart + dataOffset, payloadLen, receivedSeq)
                                 if (w > 0) conn.forwardedBytes += w.toLong()
                                 w
@@ -383,23 +391,6 @@ class TcpStateMachine(
         }
 
         return true
-    }
-
-    private fun createTcpConnection(
-        key: Long,
-        parsed: IpPacketParser.ParsedPacket,
-        srcPort: Int,
-        dstPort: Int,
-    ): TcpConnection {
-        val id = connectionIdCounter.incrementAndGet()
-        // T-A05: 地址在这里**唯一一次**物化 (每连接 2 个 InetAddress, 而不是每包), 因为它要跨帧
-        // 长期持有 (bypass 判定 / 假 IP 查表 / 日志)。TcpConnection 内部把字节拷成自有副本。
-        val conn = TcpConnection(id, parsed.srcIp, parsed.dstIp, srcPort, dstPort)
-        tcpConnections[key] = conn
-        // ④ 归属反查的**唯一发起处**: 客户端 socket 此刻必然存在 (SYN 就是它发的) —— 关闭时才查会
-        // 因为应用已销毁 socket 而大面积落空 (见 TcpConnection.appUid)。入队即返回, 不阻塞本线程。
-        enqueueAppUidLookup(conn)
-        return conn
     }
 
     internal fun closeTcpConnection(
@@ -485,7 +476,9 @@ class TcpStateMachine(
             try {
                 val flags = if (graceful) TCP_FLAGS_FIN_ACK else TCP_FLAGS_RST_ACK
                 // 与回程数据段共用 downlinkLock: 等正在写的数据段完成后, 再用当时的 serverSeq 组关闭包
+                val downlinkLockStartNs = System.nanoTime()
                 synchronized(conn.downlinkLock) {
+                    lockWaits.recordDownlink(downlinkLockStartNs)
                     val closePacket = buildClosePacket(conn, flags)
                     // 关闭包用**阻塞**写入: 这是"让客户端立刻 abort/收尾"的唯一信号 (F6),
                     // 每个连接只发一次且很小, 丢掉就会让对端挂到自己的超时。
@@ -588,6 +581,12 @@ class TcpStateMachine(
      * `flowLock.wait(1000)` 上, state 永不置 Closed 就永不 notifyAll, 线程被永久搁浅
      * (SshIoDispatcher 上限 128, 反复断连会耗尽导致新连接全被拒)。逐个走 closeTcpConnection
      * (关通道 + Closed + notifyAll); TUN 正在拆卸, 不再向浏览器发包。
+     *
+     * 关完连接再 [TcpSessionScope.rotate] (推进代际 + 换新会话 Job + 取消旧 Job, 同一临界区):
+     * 旧会话的子协程 (SYN 转发 / 回程中继 / 异步排空) 随之取消, 不会带着连接对象跨会话滞留。
+     * 根 Job **不取消** (见 [TcpSessionScope]) —— reset 之后仍必须能 `launch`。只 cancel 不 join:
+     * 子协程可能卡在阻塞 IO 上, join 会拖住断开路径, 更不等 packetLoop; 取消标记足以让它退出。
+     * **不要从会话自己的子协程里调用本函数** (调用者会被一并取消) —— 生产是 VpnController 的会话清理。
      */
     fun reset() {
         tcpConnections.entries.toList().forEach { (key, conn) ->
@@ -595,6 +594,7 @@ class TcpStateMachine(
         }
         tcpConnections.clear()
         fakeIpActiveConns.clear()
+        session.rotate()
         resetSessionCounters()
     }
 }

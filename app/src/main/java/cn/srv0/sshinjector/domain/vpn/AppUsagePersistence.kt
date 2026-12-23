@@ -19,10 +19,21 @@ interface AppUsagePersistence {
     /** 删除 day < [beforeDay] 的行 (90 天保留), 返回删除行数。 */
     suspend fun deleteBefore(beforeDay: Int): Int
 
-    /** 当前日用量表行数 ([AppUsageStore] 的有界清理判据)。 */
+    /**
+     * 把日用量表淘汰到 [maxRows] 行以内: 从最旧的一天整天删除, 最多 [maxDays] 天。
+     *
+     * 实现必须把整段淘汰跑在**一个事务**里 (要么全部生效, 要么一行不动), 并返回事务结束时的
+     * 真实行数。调用方 ([AppUsageStore]) 只据此决定是否留欠账, 不再自己 count/delete 交替。
+     */
+    suspend fun trimToMaxRows(
+        maxRows: Int,
+        maxDays: Int,
+    ): TrimOutcome
+
+    /** 当前日用量表行数 (诊断/测试用; 有界清理请用 [trimToMaxRows], 单次读取无事务语义)。 */
     suspend fun countAll(): Int
 
-    /** 删除最旧的一整天, 返回删除行数 (0 = 表已空)。 */
+    /** 删除最旧的一整天, 返回删除行数 (0 = 表已空; 有界清理请用 [trimToMaxRows])。 */
     suspend fun deleteOldestDay(): Int
 
     /** 全部单应用覆盖行。 */
@@ -59,6 +70,18 @@ data class AppUsageDailyRow(
     val activeMs: Long,
     val pkg: String?,
     val lastSeen: Long,
+)
+
+/**
+ * [AppUsagePersistence.trimToMaxRows] 的结果。
+ *
+ * [remainingRows] 是事务结束时的行数, 调用方据此判断是否清完:
+ * [deletedDays] 达到单轮上限时仍可能超限, 必须留欠账下一轮继续 (不能等下一个自然日)。
+ * 事务失败时不会有结果对象 (抛出)。
+ */
+data class TrimOutcome(
+    val deletedDays: Int,
+    val remainingRows: Int,
 )
 
 /**

@@ -1,42 +1,45 @@
 package cn.srv0.sshinjector.ui.screen.settings
 
-import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.data.local.DomainListManager
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
+import cn.srv0.sshinjector.domain.usecase.DomainIpResolver
+import cn.srv0.sshinjector.domain.usecase.DomainResolveResult
 import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
+import cn.srv0.sshinjector.domain.usecase.ResolvePath
 import cn.srv0.sshinjector.domain.vpn.CloseKind
 import cn.srv0.sshinjector.domain.vpn.DomainStatSnapshot
 import cn.srv0.sshinjector.domain.vpn.DomainStatsStore
 import cn.srv0.sshinjector.domain.vpn.StatsSuggestionStore
 import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
+import cn.srv0.sshinjector.domain.vpn.routing.RoutingRuleEditor
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshot
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
-import kotlinx.coroutines.Dispatchers
+import cn.srv0.sshinjector.domain.vpn.routing.RoutingTextStore
+import cn.srv0.sshinjector.testing.MainDispatcherRule
+import cn.srv0.sshinjector.testing.awaitState
+import cn.srv0.sshinjector.testing.cancelAndDrain
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.doSuspendableAnswer
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
+import org.mockito.kotlin.wheneverBlocking
+import java.io.IOException
 
 /**
  * DomainStatsViewModel 的搜索 debounce 与发布代际 (测试计划 N2-02, 2026-12-23),
@@ -48,24 +51,16 @@ import org.mockito.kotlin.whenever
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class DomainStatsViewModelTest {
-    @Before
-    fun setUp() {
-        Dispatchers.setMain(StandardTestDispatcher())
-    }
-
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
+    @get:Rule
+    val mainRule = MainDispatcherRule()
 
     @Test
     fun `search is debounced and only the last query publishes`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = createVm(seededStore())
             try {
                 runCurrent()
-                awaitState(vm) { !it.loading && it.total == 3 }
+                awaitState(vm.state) { !it.loading && it.total == 3 }
                 val base = vm.publishGeneration.get()
 
                 vm.setQuery("alpha")
@@ -89,7 +84,7 @@ class DomainStatsViewModelTest {
                 runCurrent()
                 assertEquals("取消的任务不得再发布", base + 1, vm.publishGeneration.get())
 
-                awaitState(vm) { it.rows.map { row -> row.domain } == listOf("gamma.com") }
+                awaitState(vm.state) { it.rows.map { row -> row.domain } == listOf("gamma.com") }
             } finally {
                 vm.cancelAndDrain()
             }
@@ -97,12 +92,11 @@ class DomainStatsViewModelTest {
 
     @Test
     fun `stale publish generation cannot overwrite newer rows`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = createVm(seededStore())
             try {
                 runCurrent()
-                awaitState(vm) { !it.loading && it.total == 3 }
+                awaitState(vm.state) { !it.loading && it.total == 3 }
                 val published = vm.state.value.rows
 
                 vm.allRows = listOf(row("delta.net"))
@@ -128,12 +122,11 @@ class DomainStatsViewModelTest {
 
     @Test
     fun `replaceAllRowsIfCurrent only accepts the latest data generation`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = createVm(seededStore())
             try {
                 runCurrent()
-                awaitState(vm) { !it.loading && it.total == 3 }
+                awaitState(vm.state) { !it.loading && it.total == 3 }
 
                 val generation = vm.dataGeneration.incrementAndGet()
                 assertTrue("最新代际必须写入", vm.replaceAllRowsIfCurrent(generation, listOf(row("delta.net"))))
@@ -152,12 +145,11 @@ class DomainStatsViewModelTest {
 
     @Test
     fun `sort and filter publish immediately and use the latest query`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = createVm(seededStore())
             try {
                 runCurrent()
-                awaitState(vm) { !it.loading && it.total == 3 }
+                awaitState(vm.state) { !it.loading && it.total == 3 }
                 val base = vm.publishGeneration.get()
 
                 // query 已进 state 但 debounce 未到期: 排序/筛选必须立刻发布。
@@ -172,7 +164,7 @@ class DomainStatsViewModelTest {
                 assertEquals("筛选同样立刻发布", base + 2, vm.publishGeneration.get())
 
                 // 两次立即发布都按最新 query "beta" 渲染: beta 无失败连接 → 空列表
-                awaitState(vm) { it.rows.isEmpty() }
+                awaitState(vm.state) { it.rows.isEmpty() }
                 assertEquals("beta", vm.state.value.query)
                 assertEquals(DomainStatsFilter.FAILED, vm.state.value.filter)
 
@@ -187,24 +179,23 @@ class DomainStatsViewModelTest {
 
     @Test
     fun `a query with no matches empties rows but keeps the store total`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = createVm(seededStore())
             try {
                 runCurrent()
-                awaitState(vm) { !it.loading && it.total == 3 }
+                awaitState(vm.state) { !it.loading && it.total == 3 }
 
                 vm.setQuery("zzz")
                 advanceTimeBy(DomainStatsViewModel.QUERY_DEBOUNCE_MS)
                 runCurrent()
-                awaitState(vm) { it.rows.isEmpty() }
+                awaitState(vm.state) { it.rows.isEmpty() }
                 assertEquals("total 是 store 口径, 不是筛选后的行数", 3, vm.state.value.total)
                 assertEquals(DomainStatsStore.MAX_DOMAINS, vm.state.value.cap)
 
                 vm.setQuery("")
                 advanceTimeBy(DomainStatsViewModel.QUERY_DEBOUNCE_MS)
                 runCurrent()
-                awaitState(vm) { it.rows.size == 3 }
+                awaitState(vm.state) { it.rows.size == 3 }
                 assertEquals("", vm.state.value.query)
             } finally {
                 vm.cancelAndDrain()
@@ -213,13 +204,12 @@ class DomainStatsViewModelTest {
 
     @Test
     fun `empty store keeps state consistent`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store = DomainStatsStore()
             val vm = createVm(store)
             try {
                 runCurrent()
-                awaitState(vm) { !it.loading }
+                awaitState(vm.state) { !it.loading }
                 assertEquals(emptyList<DomainStatSnapshot>(), vm.state.value.rows)
                 assertEquals(0, vm.state.value.total)
                 assertEquals(0L, vm.state.value.trimmed)
@@ -232,7 +222,7 @@ class DomainStatsViewModelTest {
                 advanceTimeBy(DomainStatsViewModel.QUERY_DEBOUNCE_MS)
                 runCurrent()
                 assertEquals(base + 1, vm.publishGeneration.get())
-                awaitState(vm) { it.cap == 4096 }
+                awaitState(vm.state) { it.cap == 4096 }
                 assertEquals(emptyList<DomainStatSnapshot>(), vm.state.value.rows)
             } finally {
                 vm.cancelAndDrain()
@@ -245,8 +235,7 @@ class DomainStatsViewModelTest {
      */
     @Test
     fun `app label budget resolves at most 64 distinct uids`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val (uidLabels, calls) = countingAppUidLabels()
             val vm = createVm(DomainStatsStore(), uidLabels)
             try {
@@ -274,8 +263,7 @@ class DomainStatsViewModelTest {
      */
     @Test
     fun `repeating a uid does not consume another budget slot`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val (uidLabels, calls) = countingAppUidLabels()
             val vm = createVm(DomainStatsStore(), uidLabels)
             try {
@@ -307,8 +295,7 @@ class DomainStatsViewModelTest {
      */
     @Test
     fun `blank label still occupies a budget slot`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val (uidLabels, calls) = countingAppUidLabels { "" }
             val vm = createVm(DomainStatsStore(), uidLabels)
             try {
@@ -326,8 +313,7 @@ class DomainStatsViewModelTest {
     /** 没有任何 uid (空行列表 / 三个槽全是 -1) 时: 空 map + 零次应用名查询。 */
     @Test
     fun `empty uid list produces an empty labels map`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val (uidLabels, calls) = countingAppUidLabels()
             val vm = createVm(DomainStatsStore(), uidLabels)
             try {
@@ -344,8 +330,7 @@ class DomainStatsViewModelTest {
      */
     @Test
     fun `labels map is rebuilt per publish and never exceeds the budget`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val (uidLabels, _) = countingAppUidLabels()
             val vm = createVm(DomainStatsStore(), uidLabels)
             try {
@@ -365,19 +350,402 @@ class DomainStatsViewModelTest {
             }
         }
 
+    // ===== P1-4: 解析真实 IP (单飞 / 远端成功 / 回退 / 失败) =====
+
+    /**
+     * 单飞: 解析在途时第二次调用直接忽略 (不改 `resolving`, 不再进 resolver);
+     * 完成后 `resolving` 归 null 且下一次调用重新被接受。
+     */
+    @Test
+    fun `resolveRealIp is single flight and clears resolving on success`() =
+        runTest(mainRule.testDispatcher) {
+            val gate = CompletableDeferred<Unit>()
+            val (resolver, calls) =
+                resolving { _, _ ->
+                    gate.await()
+                    DomainResolveResult(listOf("9.9.9.9"), ResolvePath.REMOTE)
+                }
+            val store = seededStore()
+            val vm = createVm(store, resolver = resolver)
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.resolveRealIp("alpha.com")
+                runCurrent()
+                assertEquals("alpha.com", vm.state.value.resolving)
+                assertEquals(1, calls.size)
+
+                vm.resolveRealIp("beta.com")
+                runCurrent()
+                assertEquals("在途解析期间的第二次点击必须被忽略", 1, calls.size)
+                assertEquals("被忽略的调用不得改写 resolving", "alpha.com", vm.state.value.resolving)
+
+                gate.complete(Unit)
+                awaitState(vm.state) { it.resolving == null }
+                assertEquals(1, calls.size)
+                assertEquals(
+                    "成功结果必须回写 store",
+                    "9.9.9.9",
+                    store.snapshot().first { it.domain == "alpha.com" }.realIp,
+                )
+
+                vm.resolveRealIp("beta.com")
+                runCurrent()
+                assertEquals("完成后再次解析必须被接受", 2, calls.size)
+                awaitState(vm.state) { it.resolving == null }
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `resolveRealIp remote success attaches both ips and publishes the row`() =
+        runTest(mainRule.testDispatcher) {
+            val (resolver, calls) =
+                resolving { _, _ ->
+                    DomainResolveResult(listOf("8.8.4.4", "8.8.8.8"), ResolvePath.REMOTE)
+                }
+            val store = seededStore()
+            val vm = createVm(store, resolver = resolver, remoteResolve = true)
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 && it.useRemoteResolve }
+
+                vm.resolveRealIp("beta.com")
+                runCurrent()
+                awaitState(vm.state) { state ->
+                    state.resolving == null && state.rows.any { it.domain == "beta.com" && it.realIp == "8.8.4.4" }
+                }
+
+                assertEquals("开关打开时远端腿必须被请求", listOf("beta.com" to true), calls)
+                assertNull("成功路径不得留下一次性消息", vm.state.value.message)
+                assertFalse(vm.state.value.remoteUnavailable)
+                val beta = store.snapshot().first { it.domain == "beta.com" }
+                assertEquals("真实 IP 整对覆盖", "8.8.4.4", beta.realIp)
+                assertEquals("8.8.8.8", beta.realIp2)
+                assertEquals(2, beta.realIpTotal)
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `resolveRealIp local fallback flags remote unavailable`() =
+        runTest(mainRule.testDispatcher) {
+            val (resolver, _) =
+                resolving { _, _ ->
+                    DomainResolveResult(listOf("5.5.5.5"), ResolvePath.LOCAL_FALLBACK)
+                }
+            val store = seededStore()
+            val vm = createVm(store, resolver = resolver, remoteResolve = true)
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.resolveRealIp("alpha.com")
+                runCurrent()
+                awaitState(vm.state) { it.resolving == null }
+
+                assertTrue("远端不可用必须标注在页面上", vm.state.value.remoteUnavailable)
+                assertEquals(DomainStatsViewModel.MSG_REMOTE_UNAVAILABLE, vm.state.value.message)
+                assertEquals(
+                    "回退本地仍要拿到 IP",
+                    "5.5.5.5",
+                    store.snapshot().first { it.domain == "alpha.com" }.realIp,
+                )
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `resolveRealIp empty ips reports unavailable and keeps the fallback flag`() =
+        runTest(mainRule.testDispatcher) {
+            val answers =
+                ArrayDeque(
+                    listOf(
+                        DomainResolveResult(emptyList(), ResolvePath.LOCAL),
+                        DomainResolveResult(emptyList(), ResolvePath.LOCAL_FALLBACK),
+                    ),
+                )
+            val (resolver, calls) = resolving { _, _ -> answers.removeFirst() }
+            val store = seededStore()
+            val vm = createVm(store, resolver = resolver, remoteResolve = true)
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.resolveRealIp("alpha.com")
+                runCurrent()
+                awaitState(vm.state) { it.resolving == null }
+                assertEquals(DomainStatsViewModel.MSG_IP_UNAVAILABLE, vm.state.value.message)
+                assertFalse("本地路径没有回退, 不得标注远端不可用", vm.state.value.remoteUnavailable)
+
+                vm.consumeMessage()
+                vm.resolveRealIp("alpha.com")
+                runCurrent()
+                awaitState(vm.state) { it.resolving == null && it.remoteUnavailable }
+                assertEquals(
+                    "空结果仍报不可用 (不是远端不可用)",
+                    DomainStatsViewModel.MSG_IP_UNAVAILABLE,
+                    vm.state.value.message,
+                )
+                assertTrue("回退路径即使无 IP 也必须标注远端不可用", vm.state.value.remoteUnavailable)
+                assertEquals(2, calls.size)
+                assertNull("空结果不得写 IP", store.snapshot().first { it.domain == "alpha.com" }.realIp)
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `resolveRealIp failure clears resolving and reports the failure`() =
+        runTest(mainRule.testDispatcher) {
+            val (resolver, calls) = resolving { _, _ -> throw IllegalStateException("lookup exploded") }
+            val vm = createVm(seededStore(), resolver = resolver)
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.resolveRealIp("alpha.com")
+                runCurrent()
+                awaitState(vm.state) { it.resolving == null }
+
+                assertEquals("异常路径必须清掉 resolving", null, vm.state.value.resolving)
+                assertEquals(DomainStatsViewModel.MSG_RESOLVE_FAILED, vm.state.value.message)
+                assertEquals(1, calls.size)
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    // ===== P1-5: 一键出口与撤销 =====
+
+    @Test
+    fun `applyDomainExit writes once through the editor and enables undo`() =
+        runTest(mainRule.testDispatcher) {
+            val textStore = FakeRoutingTextStore(initialRules = "")
+            val routing = routingStore()
+            val vm = createVm(seededStore(), routing = routing, routingEditor = RoutingRuleEditor(textStore, routing))
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.setDomainExit("alpha.com", "hk")
+                runCurrent()
+
+                assertEquals("规则只写一次 (经 RoutingRuleEditor)", 1, textStore.writes.size)
+                assertTrue("新规则必须落进文本", textStore.rules.value.contains("alpha.com -> hk"))
+                assertEquals("撤销凭据 = 应用前的完整文本", "", vm.routingUndoText)
+                assertTrue(vm.state.value.routingCanUndo)
+                assertEquals(DomainStatsViewModel.MSG_ROUTING_APPLIED, vm.state.value.routingMessage)
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `applyDomainExit reports applied but disabled when multi exit is off`() =
+        runTest(mainRule.testDispatcher) {
+            val textStore = FakeRoutingTextStore(initialRules = "", initialEnabled = false)
+            val routing = routingStore()
+            val vm = createVm(seededStore(), routing = routing, routingEditor = RoutingRuleEditor(textStore, routing))
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.setDomainExit("alpha.com", "hk")
+                runCurrent()
+
+                assertEquals(1, textStore.writes.size)
+                assertTrue("写成功就仍可撤销", vm.state.value.routingCanUndo)
+                assertEquals(DomainStatsViewModel.MSG_ROUTING_APPLIED_DISABLED, vm.state.value.routingMessage)
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `applyDomainExit unchanged target writes nothing and cannot be undone`() =
+        runTest(mainRule.testDispatcher) {
+            val textStore = FakeRoutingTextStore(initialRules = "alpha.com -> hk\n")
+            val routing = routingStore()
+            val vm = createVm(seededStore(), routing = routing, routingEditor = RoutingRuleEditor(textStore, routing))
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.setDomainExit("alpha.com", "hk")
+                runCurrent()
+
+                assertTrue("同一出口不得写库", textStore.writes.isEmpty())
+                assertNull("没写成功就没有撤销凭据", vm.routingUndoText)
+                assertFalse(vm.state.value.routingCanUndo)
+                assertEquals(DomainStatsViewModel.MSG_ROUTING_UNCHANGED, vm.state.value.routingMessage)
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `applyDomainExit rejects non domain targets without touching the editor`() =
+        runTest(mainRule.testDispatcher) {
+            val textStore = FakeRoutingTextStore()
+            val routing = routingStore()
+            val vm = createVm(seededStore(), routing = routing, routingEditor = RoutingRuleEditor(textStore, routing))
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.setDomainExit("1.2.3.4", "hk")
+                runCurrent()
+                assertEquals(DomainStatsViewModel.MSG_ROUTING_FAILED, vm.state.value.routingMessage)
+                assertFalse(vm.state.value.routingCanUndo)
+
+                vm.applySuggestion("1.2.3.4", "hk")
+                runCurrent()
+                assertEquals(
+                    "建议卡片用独立失败文案",
+                    DomainStatsViewModel.MSG_ROUTING_FAILED_APPLY,
+                    vm.state.value.routingMessage,
+                )
+
+                vm.consumeRoutingMessage()
+                vm.setDomainExit("   ", "hk")
+                runCurrent()
+                assertNull("空域名是静默 no-op (与实现一致)", vm.state.value.routingMessage)
+                assertTrue("非法目标不得触达编辑器", textStore.writes.isEmpty())
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `applyDomainExit failure reports the failure and disables undo`() =
+        runTest(mainRule.testDispatcher) {
+            val textStore = FakeRoutingTextStore().apply { failWrites = true }
+            val routing = routingStore()
+            val vm = createVm(seededStore(), routing = routing, routingEditor = RoutingRuleEditor(textStore, routing))
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.setDomainExit("alpha.com", "hk")
+                runCurrent()
+
+                assertEquals(DomainStatsViewModel.MSG_ROUTING_FAILED, vm.state.value.routingMessage)
+                assertFalse("失败不得留下撤销按钮", vm.state.value.routingCanUndo)
+                assertNull(vm.routingUndoText)
+                assertTrue(textStore.writes.isEmpty())
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `undoRouting restores the previous text verbatim and clears the token`() =
+        runTest(mainRule.testDispatcher) {
+            val initial = "example.com -> hk\n"
+            val textStore = FakeRoutingTextStore(initialRules = initial)
+            val routing = routingStore()
+            val vm = createVm(seededStore(), routing = routing, routingEditor = RoutingRuleEditor(textStore, routing))
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.setDomainExit("alpha.com", "hk")
+                runCurrent()
+                val applied = textStore.rules.value
+                assertEquals(initial, vm.routingUndoText)
+                awaitState(vm.state) { !it.loading }
+
+                vm.undoRouting()
+                runCurrent()
+
+                assertEquals("撤销 = 原样回写应用前快照", initial, textStore.rules.value)
+                assertEquals(listOf(applied, initial), textStore.writes)
+                assertNull(vm.routingUndoText)
+                assertFalse(vm.state.value.routingCanUndo)
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `failed undo keeps the token so it can be retried`() =
+        runTest(mainRule.testDispatcher) {
+            val initial = "example.com -> hk\n"
+            val textStore = FakeRoutingTextStore(initialRules = initial)
+            val routing = routingStore()
+            val vm = createVm(seededStore(), routing = routing, routingEditor = RoutingRuleEditor(textStore, routing))
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.setDomainExit("alpha.com", "hk")
+                runCurrent()
+                val applied = textStore.rules.value
+                awaitState(vm.state) { !it.loading }
+
+                textStore.failWrites = true
+                vm.undoRouting()
+                runCurrent()
+
+                assertEquals("失败的撤销不得丢掉凭据", initial, vm.routingUndoText)
+                assertTrue("撤销按钮必须留着供重试", vm.state.value.routingCanUndo)
+                assertEquals(DomainStatsViewModel.MSG_ROUTING_FAILED, vm.state.value.routingMessage)
+                assertEquals("失败的撤销不得改文本", applied, textStore.rules.value)
+
+                textStore.failWrites = false
+                vm.undoRouting()
+                runCurrent()
+                assertEquals(initial, textStore.rules.value)
+                assertNull(vm.routingUndoText)
+                assertFalse(vm.state.value.routingCanUndo)
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
+    @Test
+    fun `undoRouting without a token does nothing`() =
+        runTest(mainRule.testDispatcher) {
+            val textStore = FakeRoutingTextStore()
+            val routing = routingStore()
+            val vm = createVm(seededStore(), routing = routing, routingEditor = RoutingRuleEditor(textStore, routing))
+            try {
+                runCurrent()
+                awaitState(vm.state) { !it.loading && it.total == 3 }
+
+                vm.undoRouting()
+                runCurrent()
+
+                assertTrue("没有撤销凭据时不得写库", textStore.writes.isEmpty())
+                assertNull(vm.state.value.routingMessage)
+            } finally {
+                vm.cancelAndDrain()
+            }
+        }
+
     /**
      * 真实 store + 其余 mock 的 ViewModel。
      *
      * `adBlockMatcherSnapshot` 刻意不 stub: 生产代码对它 `runCatching`, null 即"广告侧未知",
      * 正好覆盖 matcher 不可用的分支。
      */
+    @Suppress("LongParameterList") // 测试装配: 每个依赖都显式可见
     private fun createVm(
         store: DomainStatsStore,
         uidLabels: AppUidLabels = mock(),
+        resolver: DomainIpResolver = mock(),
+        routing: RoutingTableStore = routingStore(),
+        routingEditor: RoutingRuleEditor = mock(),
+        remoteResolve: Boolean = false,
     ): DomainStatsViewModel {
         val settings =
             mock<SettingsDataStore> {
-                on { useRemoteResolve } doReturn flowOf(false)
+                on { useRemoteResolve } doReturn flowOf(remoteResolve)
             }
         val domainList =
             mock<DomainListManager> {
@@ -388,24 +756,43 @@ class DomainStatsViewModelTest {
             mock<ProxyExitRepository> {
                 on { allExitsFlow } doReturn flowOf(emptyList<ProxyExit>())
             }
-        val routing =
-            mock<RoutingTableStore> {
-                on { current() } doReturn RoutingSnapshot.DISABLED
-                onBlocking { refresh() } doReturn RoutingSnapshot.DISABLED
-            }
         return DomainStatsViewModel(
             store = store,
             suggestionStore = StatsSuggestionStore(),
             domainListManager = domainList,
             vpnController = mock(),
-            domainIpResolver = mock(),
+            domainIpResolver = resolver,
             settingsDataStore = settings,
             appUidProbe = mock(),
             appUidLabels = uidLabels,
             proxyExitRepository = exits,
             routingTableStore = routing,
-            routingRuleEditor = mock(),
+            routingRuleEditor = routingEditor,
         )
+    }
+
+    private fun routingStore(): RoutingTableStore =
+        mock {
+            on { current() } doReturn RoutingSnapshot.DISABLED
+            onBlocking { refresh() } doReturn RoutingSnapshot.DISABLED
+        }
+
+    /**
+     * 可挂起的 [DomainIpResolver] 替身: 记录每次 `(域名, 是否走远端)` 并返回 [answer]。
+     * 用 [doSuspendableAnswer] 而不是阻塞闩锁 —— 挂起点让虚拟时钟继续可用。
+     */
+    private fun resolving(
+        answer: suspend (domain: String, useRemote: Boolean) -> DomainResolveResult,
+    ): Pair<DomainIpResolver, MutableList<Pair<String, Boolean>>> {
+        val calls = mutableListOf<Pair<String, Boolean>>()
+        val resolver = mock<DomainIpResolver>()
+        wheneverBlocking { resolver.resolve(any(), any()) } doSuspendableAnswer { invocation ->
+            val domain = invocation.getArgument<String>(0)
+            val useRemote = invocation.getArgument<Boolean>(1)
+            calls += domain to useRemote
+            answer(domain, useRemote)
+        }
+        return resolver to calls
     }
 
     /** 三行数据: alpha 1 次连接 / beta 3 次 (带真实 IP) / gamma 2 次。 */
@@ -456,37 +843,26 @@ class DomainStatsViewModelTest {
     }
 
     /**
-     * 有界等待 ViewModel 状态 (计划 §3.2 允许的词汇): ViewModel 的 `withContext(Default/IO)`
-     * 跑在真实线程上, 所以等待也必须在真实调度器上按真实时间计时。
+     * 真实 [RoutingRuleEditor] 的文本存储替身: [writes] 记录每一次真实落盘 (含撤销的回写),
+     * [failWrites] 让下一次写入抛异常以覆盖失败分支。
+     * 读走 [MutableStateFlow], 与生产语义一致。
      */
-    private suspend fun awaitState(
-        vm: DomainStatsViewModel,
-        predicate: (DomainStatsUiState) -> Boolean,
-    ): DomainStatsUiState =
-        withContext(Dispatchers.Default) {
-            withTimeout(AWAIT_TIMEOUT_MS) { vm.state.first(predicate) }
-        }
+    private class FakeRoutingTextStore(
+        initialRules: String = "",
+        initialEnabled: Boolean = true,
+    ) : RoutingTextStore {
+        val rules = MutableStateFlow(initialRules)
+        private val enabled = MutableStateFlow(initialEnabled)
+        val writes = mutableListOf<String?>()
+        var failWrites = false
 
-    /**
-     * 取消 ViewModel 作用域并等它的子协程全部结束。
-     *
-     * 只 `cancel()` 不 join 会偶发失败 (实测 1/40): 在途 `withContext(Dispatchers.Default)`
-     * 的续体可能在下个用例的 `Dispatchers.resetMain()` 之后才回到 Main, JUnit 报
-     * `Dispatchers.Main was accessed ... after Dispatchers.resetMain()`。join 之后 Main 仍处于
-     * 已设置状态, 取消链完整收尾。超时有界 (join 本身没有延迟, 正常是毫秒级)。
-     */
-    private suspend fun DomainStatsViewModel.cancelAndDrain() {
-        viewModelScope.cancel()
-        val job = viewModelScope.coroutineContext[Job] ?: return
-        // 超时必须按真实时间计: runTest 会在测试体挂起时自动推进虚拟时间, 虚拟超时会先于
-        // 真实线程上的收尾触发 (实测 5/40), 所以把有界 join 放到真实调度器上。
-        withContext(Dispatchers.Default) {
-            withTimeout(AWAIT_TIMEOUT_MS) { job.join() }
-        }
-    }
+        override val multiExitEnabled: Flow<Boolean> get() = enabled
+        override val multiExitRules: Flow<String> get() = rules
 
-    private companion object {
-        /** 真实线程等待的上限; 超时即用例失败 (不会挂死 CI)。 */
-        const val AWAIT_TIMEOUT_MS = 5_000L
+        override suspend fun setMultiExitRules(rules: String?) {
+            if (failWrites) throw IOException("simulated datastore failure")
+            writes += rules
+            this.rules.value = rules.orEmpty()
+        }
     }
 }

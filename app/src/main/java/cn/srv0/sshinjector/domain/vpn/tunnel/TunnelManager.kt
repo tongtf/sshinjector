@@ -76,6 +76,47 @@ class TunnelManager
         private val exits = ConcurrentHashMap<String, ActiveExit>()
 
         /**
+         * 启动失败的出口留下的**轻量记录**: 只保留展示/诊断字段, **不持有 `plugin`**。
+         *
+         * 失败插件由失败分支当场 `disconnect()`; 这条记录只保留几个值, 同 id 重建或
+         * [stopAll] 时整条消失。旧实现把 `ActiveExit` (含插件) 留在表里, 那套已断开的插件
+         * 与其引用一直活到重建/全停。
+         */
+        private data class FailedExit(
+            val id: String,
+            /** 展示名 (日志前缀); 主出口为空串。 */
+            val label: String,
+            val serverHost: String,
+            val lastError: String,
+            val failTotal: Long,
+            val startedAt: Long,
+            val failedAt: Long,
+        ) {
+            fun toSnapshot(): ExitSnapshot =
+                ExitSnapshot(
+                    id = id,
+                    label = label,
+                    serverHost = serverHost,
+                    health = ExitHealth.Failed,
+                    // 失败出口没有插件: 没有连接, 也没有累计连接/降级
+                    activeConnections = 0,
+                    connTotal = 0,
+                    failTotal = failTotal,
+                    degradeTotal = 0,
+                    lastError = lastError,
+                    startedAt = startedAt,
+                )
+        }
+
+        /**
+         * 启动失败的出口 (无插件)。与 [exits] **互斥**: 同一个 id 最多出现在一边。
+         *
+         * 只进快照 ([publishExits] 合并为 `health = Failed`), [exit]/[exitsSnapshot] 看不到它 ——
+         * 选路 (`selectExit` 经 [exit]) 与健康巡检因此天然不会碰失败出口。
+         */
+        private val failedExits = ConcurrentHashMap<String, FailedExit>()
+
+        /**
          * 出口状态锁: **所有**计数写 (conn/fail/degrade) 与"改状态 + 发布快照"都经它串行。
          *
          * `publishExits()` 本身是"读全表 → 造新列表 → 赋值"的多步操作, 不串行的话
@@ -99,17 +140,29 @@ class TunnelManager
         val exitsState: StateFlow<List<ExitSnapshot>> = mutableExitsState.asStateFlow()
 
         private fun publishExits() {
-            // 每次 map 出新实例 (不可变副本): 只发布 ActiveExit 的**值**, 不发布可变对象本身。
+            // 每次 map 出新实例 (不可变副本): 只发布出口的**值**, 不发布可变对象本身。
             // 计算与赋值必须同锁: 否则后算出的旧快照可能覆盖先发布的新快照。
+            // 失败记录 (无插件) 合并进同一份快照, 按失败时间稳定排序后追加在活动出口之后。
             synchronized(stateLock) {
-                mutableExitsState.value = exits.values.map { it.toSnapshot() }
+                val failed =
+                    failedExits.values
+                        .sortedWith(compareBy({ it.failedAt }, { it.id }))
+                        .map { it.toSnapshot() }
+                mutableExitsState.value = exits.values.map { it.toSnapshot() } + failed
+            }
+        }
+
+        /** 摘掉某个 id 的失败记录 (若有) 并发布: 同 id 重建开始时调用。 */
+        private fun dropFailedExit(id: String) {
+            synchronized(stateLock) {
+                if (failedExits.remove(id) != null) publishExits()
             }
         }
 
         /**
          * 只有主出口**健康 (Ready)** 才对外发布它的插件; Starting/Failed/Degraded 一律返回 null
-         * (启动失败的主出口会以 Failed 条目留在表里, 直接 `exits[DEFAULT]?.plugin` 会把死插件
-         * 交给 `getActiveOrFallback()` 的消费方)。
+         * (启动失败的主出口只留下不持插件的 `FailedExit` 记录, [exits] 里没有条目, 死插件
+         * 不会经 `getActiveOrFallback()` 交给消费方)。
          */
         private fun readyDefaultPlugin(): TunnelPlugin? {
             val entry = exits[ExitId.DEFAULT] ?: return null
@@ -153,7 +206,8 @@ class TunnelManager
          * 启动一个出口。
          *
          * - 幂等: 同 id 已在运行直接返回 success (重复启动不重建池);
-         * - 失败**不**移除旧的可用实例 (设计 §8.4);
+         * - 失败**不**移除旧的可用实例 (设计 §8.4); 失败本身只登记一条不持插件的 `FailedExit`
+         *   记录 (快照显示 Failed), 插件当场断开, 同 id 下次启动先摘掉该记录再重建;
          * - 每个挂起点之后复查 [sessionGeneration], 断开后完成的启动立即 disconnect 并失败。
          *
          * **不持锁跨 `connect()`**: `connect()` 是阻塞式 SSH 建池 (可达数秒), 持锁会让
@@ -175,7 +229,8 @@ class TunnelManager
                 when (existing.health) {
                     // 已经**在启动中**: 不能回 "success"(调用方会以为出口可用), 也不能再起一个池
                     ExitHealth.Starting -> return Result.failure(IllegalStateException("Exit $id is still starting"))
-                    // Failed 是本会话的终态, 但**允许重建**: 不先摘除的话会静默假成功, 出口永远不恢复
+                    // 防御: 失败条目本应在失败分支就摘除并入 failedExits (见下); 旧形态若还在表里,
+                    // 同样先摘除再重建, 否则会静默假成功, 出口永远不恢复
                     ExitHealth.Failed -> {
                         exits.remove(id, existing)
                         runCatching { existing.plugin.disconnect() }
@@ -185,6 +240,8 @@ class TunnelManager
                     else -> return Result.success(Unit)
                 }
             }
+            // 同 id 重建: 上一次失败只剩轻量记录 (无 plugin), 摘掉; 本次再失败会重新登记。
+            dropFailedExit(id)
 
             val factory =
                 factories[protocolId]
@@ -239,12 +296,22 @@ class TunnelManager
                         Result.success(Unit)
                     }
                     else -> {
-                        // 保留 Failed 条目 (方案 A): 启动失败出口不再从快照/UI 凭空消失;
-                        // 不参与选路 (selectExit 只认 Ready), 本会话不自动复活, 下次 connect 重建。
+                        // 方案 A 的轻量化: 失败出口仍出现在快照/UI (health=Failed), 但活动表里只摘不留 ——
+                        // 记录不持有 plugin, 已断开的插件不会被本类引用到重建/stopAll 之后。
+                        // 不参与选路 (exit() 看不到它), 本会话不自动复活, 下次 connect 重建。
                         synchronized(stateLock) {
-                            entry.health = ExitHealth.Failed
-                            entry.lastError = result.exceptionOrNull()?.message ?: "启动失败"
-                            entry.failTotal++
+                            if (exits.remove(id, entry)) {
+                                failedExits[id] =
+                                    FailedExit(
+                                        id = id,
+                                        label = label,
+                                        serverHost = serverHost,
+                                        lastError = result.exceptionOrNull()?.message ?: "启动失败",
+                                        failTotal = entry.failTotal + 1,
+                                        startedAt = entry.startedAt,
+                                        failedAt = System.currentTimeMillis(),
+                                    )
+                            }
                             publishExits()
                         }
                         runCatching { plugin.disconnect() }
@@ -278,23 +345,51 @@ class TunnelManager
 
         /**
          * 停止并移除单个出口 (断开/禁用/降级后回收)。不存在的 id 是 no-op。
+         * 只有失败记录 (无插件) 的 id 也会被清掉并发布快照。
          *
          * **只动自己的条目**: 不递增 [sessionGeneration] —— 那是 `stopAll()` 的全局语义,
          * 用在这里会让其它正在启动的出口全部作废 (P1-13)。启动中的出口由 `startExit`
          * 的 `exits[id] === entry` 身份复查兜住 (late success 自我回收)。
+         *
+         * 失败语义 (刻意如此): 条目**先**摘除 (标 [ExitHealth.Stopped] 并发布快照)
+         * **再**断开插件, 所以插件断开失败不会把条目留在表里等重试
+         * (再次 `stopExit` 只会是 no-op)。失败不再静默: 记一条带出口 id 的 WARNING
+         * (`出口 <id> 断开失败 · <原因>`), 因为端口/SSH 池可能仍在泄漏。
+         * [CancellationException] 原样上抛
+         * (调用方协程被取消时必须继续取消, 不能折叠成"断开失败")。
          */
         suspend fun stopExit(id: String) {
             val exit =
                 synchronized(stateLock) {
-                    val removed = exits.remove(id) ?: return
+                    // 失败记录没有插件: 摘掉即完成 (无需 disconnect); 但表真的变化了就必须发布。
+                    val failedRemoved = failedExits.remove(id) != null
+                    val removed = exits.remove(id)
+                    if (removed == null) {
+                        if (failedRemoved) publishExits()
+                        return
+                    }
                     removed.health = ExitHealth.Stopped
                     activePlugin.value = readyDefaultPlugin()
                     publishExits()
                     removed
                 }
-            runCatching { exit.plugin.disconnect() }
+            try {
+                exit.plugin.disconnect()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 条目已摘除, 不能假装插件一定停了: 用静态 throttleKey
+                // (动态 id 当 key 会让节流失效)。
+                val reason = e.message ?: e.javaClass.simpleName
+                VpnController.appLogThrottled(
+                    "出口 $id 断开失败 · $reason",
+                    level = LogLevel.WARNING,
+                    throttleKey = "出口断开失败",
+                )
+            }
         }
 
+        /** 活动出口; 启动失败的 id 返回 null (失败记录不持插件, 只出现在 [exitsState] 快照里)。 */
         fun exit(id: String): ActiveExit? = exits[id]
 
         /** 该出口又接了一条新连接 (快照 `累计` 口径); 出口不存在时静默忽略。 */
@@ -345,8 +440,21 @@ class TunnelManager
         /**
          * 可变条目列表 (含 `plugin`): **只给诊断/健康巡检用** (要读插件端口、探测、改 health)。
          * UI 层一律消费 [exitsState] 的 [ExitSnapshot], 不要拿这条路径去渲染。
+         * 启动失败的出口不在其中 (它们只有快照里的轻量 Failed 记录)。
          */
         fun exitsSnapshot(): List<ActiveExit> = exits.values.toList()
+
+        /**
+         * 启动失败出口的**只读快照** (按出口 id 稳定排序): 不可变数据, **不含 `plugin`**。
+         *
+         * 与 [exitsSnapshot] 互补 —— 那个只含运行中的出口 (带插件), 这个只含失败记录
+         * ([FailedExit] 在失败分支已当场 `disconnect()` 插件, 只剩展示/诊断字段)。
+         * 同一 id 不会同时出现在两边 ([failedExits] 与 [exits] 互斥); 同 id 重建、
+         * [stopExit] 或 [stopAll] 之后记录消失。
+         *
+         * 给数据面快照的多出口段用 (失败出口的原因必须可见), **不要**拿它做选路。
+         */
+        fun failedExitsSnapshot(): List<ExitSnapshot> = failedExits.values.sortedBy { it.id }.map { it.toSnapshot() }
 
         /** 当前主出口的插件; null = 隧道未就绪/已拆除 (插件不再有"未连接实例"兜底)。 */
         fun getActiveOrFallback(): TunnelPlugin? = activePlugin.value
@@ -354,20 +462,46 @@ class TunnelManager
         /**
          * 停止全部出口。**必须先自增代际**再 disconnect: 反了的话, 正在 `connect()` 里的
          * 附加出口会在断开之后登记成功 → 端口/SSH 会话跨会话泄漏。
+         *
+         * 单个出口断开失败**不中断**其余出口: 条目在断开前已整表摘除 (与 [stopExit] 同一终态契约),
+         * 失败只让"端口/SSH 池可能仍在泄漏"可见 (一条带出口 id 与原因的 WARNING, 静态 throttleKey),
+         * 然后继续停下一个。[CancellationException] 原样上抛 (取消不是单个出口的失败, 与 [stopExit] 一致)。
+         *
+         * 断开顺序按出口 id 字典序: 断开顺序本身没有语义 (每个出口相互独立, 排序前后断开的集合
+         * 与次数完全相同), 但静态 throttleKey 意味着窗口内只有**第一条**失败 WARNING 可见 ——
+         * 不排序的话归到哪个出口取决于 `ConcurrentHashMap` 的遍历顺序 (未定义), 日志不可复现,
+         * 用例也无法断言具体 id。
          */
         suspend fun stopAll() {
             sessionGeneration++
             val snapshot =
                 synchronized(stateLock) {
-                    val current = exits.values.toList()
+                    // 排序只影响日志归因/用例可复现性, 不改变"全部断开、各自恰好一次"的语义
+                    val current = exits.values.sortedBy { it.id }
                     exits.clear()
+                    // 失败记录一并清空: 断开后快照必须为空, 不能让上一会话的 Failed 留到新会话
+                    failedExits.clear()
                     activePlugin.value = null
                     publishExits()
                     current
                 }
             snapshot.forEach { exit ->
                 exit.health = ExitHealth.Stopped
-                runCatching { exit.plugin.disconnect() }
+                try {
+                    exit.plugin.disconnect()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 条目已整表摘除, 但不能假装插件一定停了 (端口/SSH 池可能仍在):
+                    // 继续停其它出口, 把这一条记成 WARNING。throttleKey 必须是静态前缀,
+                    // 用动态出口 id 当 key 会让每个出口各占一个窗口 = 节流失效。
+                    val reason = e.message ?: e.javaClass.simpleName
+                    VpnController.appLogThrottled(
+                        "出口 ${exit.id} 断开失败 · $reason",
+                        level = LogLevel.WARNING,
+                        throttleKey = "出口断开失败",
+                    )
+                }
             }
         }
     }

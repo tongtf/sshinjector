@@ -472,6 +472,13 @@ private fun ResultStep(
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (result.hostKey == null) {
+                        Text(
+                            stringResource(R.string.wizard_host_key_unavailable),
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Button(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = onSave,
@@ -490,6 +497,13 @@ private fun ResultStep(
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (result.hostKey == null) {
+                        Text(
+                            stringResource(R.string.wizard_host_key_unavailable),
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Button(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = onSave,

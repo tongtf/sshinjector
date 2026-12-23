@@ -1,6 +1,7 @@
 package cn.srv0.sshinjector.domain.vpn
 
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import cn.srv0.sshinjector.testing.TcpStateMachineFixture
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,13 +18,13 @@ import java.nio.ByteBuffer
  * 在没有抽取"帧解析/组包"纯函数之前无法单测 (见 TcpSocksHandshake.kt)。
  */
 class TcpSocksHandshakeTest {
-    private val machine =
-        TcpStateMachine(
-            TunnelManager(emptyMap()),
-            { null },
-            PacketStats(),
-            SshIoDispatcher(),
-        )
+    private val fixture = TcpStateMachineFixture()
+    private val machine = fixture.newStateMachine(tunSink = null)
+
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
 
     private fun request(
         dstIp: String,

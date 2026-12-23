@@ -106,7 +106,8 @@ complexity:
     ignoreOverloaded: false
   CyclomaticComplexMethod:
     active: true
-    threshold: 40
+    # 2026-12-23 detekt 1.23.7 CLI 实测 (main+test): 最大 37 (DomainStatsScreen), 38 = 最大值 + 1。
+    threshold: 38
     ignoreSingleWhenExpression: false
     ignoreSimpleWhenEntries: false
     ignoreNestingFunctions: false
@@ -136,7 +137,9 @@ complexity:
     threshold: 600
   LongMethod:
     active: true
-    threshold: 150
+    # 2026-12-23 detekt 1.23.7 CLI 实测 (main+test): 最长 147 行 (VpnPacketRouting), 148 = 最大值 + 1
+    # (Composable 仍由 ignoreAnnotated 忽略)。
+    threshold: 148
     ignoreAnnotated: ['Composable']
   LongParameterList:
     active: true

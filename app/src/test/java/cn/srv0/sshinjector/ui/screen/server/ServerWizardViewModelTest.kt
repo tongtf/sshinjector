@@ -5,18 +5,18 @@ import cn.srv0.sshinjector.domain.model.LoginCredential
 import cn.srv0.sshinjector.domain.model.ServerProvisionerContract
 import cn.srv0.sshinjector.domain.model.ServerProvisioning
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
-import kotlinx.coroutines.Dispatchers
+import cn.srv0.sshinjector.domain.vpn.HostKeyPresentation
+import cn.srv0.sshinjector.testing.MainDispatcherRule
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.argumentCaptor
@@ -31,6 +31,9 @@ import org.mockito.kotlin.whenever
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ServerWizardViewModelTest {
+    @get:Rule
+    val mainRule = MainDispatcherRule()
+
     private lateinit var serverRepository: ServerRepository
     private lateinit var keyManager: SshKeyManager
     private lateinit var provisioner: ServerProvisionerContract
@@ -47,15 +50,9 @@ class ServerWizardViewModelTest {
         viewModel = ServerWizardViewModel(serverRepository, keyManager, provisioner, settingsDataStore)
     }
 
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
-
     @Test
     fun `server info step validates and advances to login`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             viewModel.setServerName("my vps")
             viewModel.setHost("example.com")
             viewModel.setPort("22")
@@ -70,8 +67,7 @@ class ServerWizardViewModelTest {
 
     @Test
     fun `server info step rejects blank fields`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             viewModel.setHost("example.com")
             viewModel.setPort("22")
 
@@ -85,8 +81,7 @@ class ServerWizardViewModelTest {
 
     @Test
     fun `server info step rejects invalid port`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             viewModel.setServerName("vps")
             viewModel.setHost("example.com")
             viewModel.setPort("99999")
@@ -100,8 +95,7 @@ class ServerWizardViewModelTest {
 
     @Test
     fun `full success path saves server with tunnel account`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             whenever(keyManager.generateKeyPair(any(), any(), any())).thenReturn("pubkey")
             whenever(keyManager.getPublicKey(any())).thenReturn("ssh-ed25519 AAAA pubkey")
             whenever(
@@ -143,8 +137,7 @@ class ServerWizardViewModelTest {
 
     @Test
     fun `local only outcome still saves with tunnel account and generated key`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             whenever(keyManager.generateKeyPair(any(), any(), any())).thenReturn("pubkey")
             whenever(keyManager.getPublicKey(any())).thenReturn("ssh-ed25519 AAAA pubkey")
             whenever(
@@ -189,8 +182,7 @@ class ServerWizardViewModelTest {
 
     @Test
     fun `tamper detected leads to tampered result and no save`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             whenever(keyManager.generateKeyPair(any(), any(), any())).thenReturn("pubkey")
             whenever(keyManager.getPublicKey(any())).thenReturn("ssh-ed25519 AAAA pubkey")
             whenever(
@@ -221,8 +213,7 @@ class ServerWizardViewModelTest {
 
     @Test
     fun `failed outcome shows failed result`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             whenever(keyManager.generateKeyPair(any(), any(), any())).thenReturn("pubkey")
             whenever(keyManager.getPublicKey(any())).thenReturn("ssh-ed25519 AAAA pubkey")
             whenever(
@@ -245,5 +236,97 @@ class ServerWizardViewModelTest {
 
             assertEquals(WizardStep.RESULT, viewModel.currentStep.value)
             assertTrue(viewModel.result.value is WizardResult.Failed)
+        }
+
+    // ---- 主机指纹: 结果传递 + 保存时端点复核 ----
+
+    private fun pin(
+        host: String = "example.com",
+        port: Int = 22,
+    ) = HostKeyPresentation(host, port, "ssh-ed25519", "SHA256:pin")
+
+    /** 走到 RESULT 步并注入给定 outcome (后续可直接 save())。 */
+    private suspend fun TestScope.driveToResult(outcome: ServerProvisioning.Outcome) {
+        whenever(keyManager.generateKeyPair(any(), any(), any())).thenReturn("pubkey")
+        whenever(keyManager.getPublicKey(any())).thenReturn("ssh-ed25519 AAAA pubkey")
+        whenever(
+            provisioner.provision(any<LoginCredential>(), any()),
+        ).thenReturn(flowOf(ServerProvisioning.ProvisionEvent.Finished(outcome)))
+        whenever(serverRepository.saveServerEdit(any(), any(), any())).thenReturn(1L)
+
+        viewModel.setServerName("vps")
+        viewModel.setHost("example.com")
+        viewModel.setPort("22")
+        viewModel.submitServerInfo {}
+        viewModel.setLoginUsername("root")
+        viewModel.submitCredentials {}
+        testScheduler.advanceUntilIdle()
+        assertEquals(WizardStep.RESULT, viewModel.currentStep.value)
+    }
+
+    private suspend fun savedFingerprint(): String? {
+        val captor = argumentCaptor<cn.srv0.sshinjector.domain.model.ServerConfig>()
+        verify(serverRepository).saveServerEdit(eq(-1L), captor.capture(), eq(false))
+        return captor.firstValue.hostKeyFingerprint
+    }
+
+    @Test
+    fun `success result pins the captured host key on the saved server`() =
+        runTest(mainRule.testDispatcher) {
+            driveToResult(ServerProvisioning.Outcome.FullSuccess("sshproxy", pin()))
+
+            viewModel.save {}
+            testScheduler.advanceUntilIdle()
+
+            assertEquals("SHA256:pin", savedFingerprint())
+            assertTrue(viewModel.saved.value)
+        }
+
+    @Test
+    fun `local only result also pins the captured host key`() =
+        runTest(mainRule.testDispatcher) {
+            driveToResult(ServerProvisioning.Outcome.LocalOnly("no root", pin()))
+
+            viewModel.save {}
+            testScheduler.advanceUntilIdle()
+
+            assertEquals("SHA256:pin", savedFingerprint())
+            assertTrue(viewModel.saved.value)
+        }
+
+    @Test
+    fun `host key captured for another host is not written`() =
+        runTest(mainRule.testDispatcher) {
+            driveToResult(ServerProvisioning.Outcome.FullSuccess("sshproxy", pin(host = "other.example")))
+
+            viewModel.save {}
+            testScheduler.advanceUntilIdle()
+
+            assertNull(savedFingerprint())
+            assertTrue("指纹不可用不能阻塞保存", viewModel.saved.value)
+        }
+
+    @Test
+    fun `host key captured for another port is not written`() =
+        runTest(mainRule.testDispatcher) {
+            driveToResult(ServerProvisioning.Outcome.FullSuccess("sshproxy", pin(port = 2222)))
+
+            viewModel.save {}
+            testScheduler.advanceUntilIdle()
+
+            assertNull(savedFingerprint())
+            assertTrue(viewModel.saved.value)
+        }
+
+    @Test
+    fun `missing host key still saves the server`() =
+        runTest(mainRule.testDispatcher) {
+            driveToResult(ServerProvisioning.Outcome.FullSuccess("sshproxy"))
+
+            viewModel.save {}
+            testScheduler.advanceUntilIdle()
+
+            assertNull(savedFingerprint())
+            assertTrue(viewModel.saved.value)
         }
 }

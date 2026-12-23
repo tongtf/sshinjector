@@ -3,13 +3,8 @@ package cn.srv0.sshinjector.domain.usecase
 import cn.srv0.sshinjector.domain.obs.AppLogHub
 import cn.srv0.sshinjector.domain.obs.AppMetrics
 import cn.srv0.sshinjector.domain.obs.LogLevel
-import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
 import cn.srv0.sshinjector.domain.vpn.PacketProcessor
-import cn.srv0.sshinjector.domain.vpn.ResourceContext
-import cn.srv0.sshinjector.domain.vpn.ResourceLimits
-import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
-import kotlinx.coroutines.flow.MutableStateFlow
+import cn.srv0.sshinjector.testing.VpnControllerFixture
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -35,12 +30,14 @@ import java.nio.ByteBuffer
  *   按错位边界解析;
  * - 定界失败 (长度字段 0/越界/截断) 必须统一出口返回 0 并丢弃剩余, 既不能越读后续字节, 也不能抛异常。
  *
- * 装置: 照 `VpnControllerLifecycleTest.newController` 的最小 mock 构造 (`android.util.Log` 在单测
- * 返回默认值, `Context` 是 mock), `vpnInterface` 只塞一个裸 [FileDescriptor] (不建真 TUN),
+ * 装置: 统一走 `cn.srv0.sshinjector.testing.VpnControllerFixture.newController` (harness 的 16 参
+ * 装配入口; 只换入记录型 [PacketProcessor], 其余边界默认 mock, `android.util.Log` 在单测返回默认值),
+ * `vpnInterface` 只塞一个裸 [FileDescriptor] (不建真 TUN)。
  * `PacketProcessor` 是 mock 并在每次分派时记录收到的 buffer 切片 (position / limit / 字节副本)。
  * 全程同步调用, 无线程、无 sleep。
  */
 class VpnTunIoFramingTest {
+    private val controllerFixture = VpnControllerFixture()
     private lateinit var packetProcessor: PacketProcessor
     private val dispatches = mutableListOf<Dispatch>()
 
@@ -66,6 +63,7 @@ class VpnTunIoFramingTest {
 
     @After
     fun tearDown() {
+        controllerFixture.close()
         AppMetrics.resetSession()
         AppLogHub.resetForTest()
     }
@@ -264,45 +262,10 @@ class VpnTunIoFramingTest {
     // ------------------------------------------------------------ 装置
 
     /**
-     * 最小 [VpnController] 构造 (照 `VpnControllerLifecycleTest.newController`):
-     * 只把边界换成 mock, 数据面/隧道都不会被真正触碰。
+     * 最小 [VpnController] 装配, 统一走 [VpnControllerFixture]: 只换入记录型 [packetProcessor],
+     * 其余边界由夹具默认 mock, 数据面/隧道都不会被真正触碰。
      */
-    private fun newController(): VpnController {
-        val resource =
-            ResourceContext(
-                limits = ResourceLimits(),
-                arbiter = mock(),
-                usage = mock(),
-                classifier = mock(),
-            )
-        val tunnelManager =
-            mock<TunnelManager>().also {
-                whenever(it.exitsSnapshot()).thenReturn(emptyList())
-            }
-        val proxyExitRepository =
-            mock<ProxyExitRepository>().also {
-                // init 里的出口对账 collector 会订阅它 (独立 scope, 不随会话取消)
-                whenever(it.allExitsFlow).thenReturn(MutableStateFlow<List<ProxyExit>>(emptyList()))
-            }
-        return VpnController(
-            tunnelManager = tunnelManager,
-            packetProcessor = packetProcessor,
-            dnsInterceptor = DnsInterceptor(),
-            adBlocker = mock(),
-            settingsDataStore = mock(),
-            domainListManager = mock(),
-            adBlockManager = mock(),
-            connectionBudgetHolder = mock(),
-            serverRepository = mock(),
-            routingTableStore = mock(),
-            proxyExitRepository = proxyExitRepository,
-            domainStats = mock(),
-            sshIoDispatcher = mock(),
-            appIdentity = mock(),
-            context = mock(),
-            resource = resource,
-        )
-    }
+    private fun newController(): VpnController = controllerFixture.newController(packetProcessor = packetProcessor)
 
     /** 定界/分派只要求 `vpnInterface != null`; 裸 [FileDescriptor] 足够, 不建真 TUN。 */
     private fun newControllerWithTun(): VpnController = newController().also { it.vpnInterface = FileDescriptor() }

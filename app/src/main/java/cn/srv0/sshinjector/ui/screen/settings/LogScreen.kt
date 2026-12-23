@@ -31,6 +31,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -84,6 +85,7 @@ fun LogScreen(
     val exits by viewModel.exits.collectAsState()
     val routingMessage by viewModel.routingMessage.collectAsState()
     val routingCanUndo by viewModel.routingCanUndo.collectAsState()
+    val redactOnExport by viewModel.redactOnExport.collectAsState()
     var filter by remember { mutableStateOf<LogLevel?>(null) }
     // 默认隐藏 DEBUG (每包/内部机制噪音): 点 DEBUG chip 自动放行, 点"全部"复位
     var showDebug by remember { mutableStateOf(false) }
@@ -126,7 +128,8 @@ fun LogScreen(
 
     fun exportableText(): String? {
         if (entries.isEmpty()) return null
-        return viewModel.formatEntries(entries, lineFormat)
+        // 复制与导出共用: 开关开 → 脱敏, 关 → 原文 (列表展示始终是原文)。
+        return viewModel.formatForExport(entries, lineFormat, redactOnExport)
     }
 
     // 路由结果统一走 Snackbar (带撤销) —— 撤销必须能点, Toast 承载不了操作
@@ -243,6 +246,25 @@ fun LogScreen(
                         label = { Text(stringResource(level.labelRes()), fontSize = 12.sp) },
                     )
                 }
+            }
+
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.log_redact_on_export),
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Switch(
+                    checked = redactOnExport,
+                    onCheckedChange = viewModel::setRedactOnExport,
+                )
             }
 
             if (display.isEmpty()) {

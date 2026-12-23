@@ -1,4 +1,5 @@
 package cn.srv0.sshinjector.domain.vpn
+import cn.srv0.sshinjector.testing.FakeTunnelChannel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -7,8 +8,6 @@ import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
-import java.io.InputStream
-import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
@@ -28,7 +27,9 @@ class Socks5ClientReadTest {
     fun setUp() =
         runBlocking {
             val factory = mock<SshChannelFactory>()
-            whenever(factory.createDirectChannel(any(), any())).thenReturn(NullTunnelChannel())
+            // CONNECT 目标无需真回程数据; 空数据面的 tunnel 即可让 onTargetConnected 发成功响应。
+            whenever(factory.createDirectChannel(any(), any()))
+                .thenReturn(FakeTunnelChannel(streamsAvailable = false))
             server = Socks5ProxyServer(factory, DnsInterceptor(), SshIoDispatcher())
             server.setExpectedAuth("testUser", "testPass")
             port = server.start(0, "127.0.0.1").getOrThrow()
@@ -40,14 +41,13 @@ class Socks5ClientReadTest {
             server.stop()
         }
 
-    /** 逐字节分片写入请求 (模拟 TCP 分段), 服务端以非阻塞写回小报文也易分段。 */
+    /** 逐字节分片写入请求 (模拟 TCP 分段), 服务端以非阻塞写回小报文也易分段; 不用 sleep 赌时序。 */
     private fun writeInChunks(
         sock: SocketChannel,
         data: ByteArray,
     ) {
         for (b in data) {
             sock.write(ByteBuffer.wrap(byteArrayOf(b)))
-            Thread.sleep(5)
         }
     }
 
@@ -115,20 +115,5 @@ class Socks5ClientReadTest {
             if (r <= 0) throw AssertionError("EOF at ${n - buf.remaining()}/$n")
         }
         return buf.array()
-    }
-
-    /** CONNECT 目标无需真回程数据; 空 tunnel 即可让 onTargetConnected 发成功响应。 */
-    private class NullTunnelChannel : TunnelChannel {
-        @Volatile private var open = true
-
-        override fun connect(timeoutMs: Int): Boolean = true
-
-        override val inputStream: InputStream? get() = null
-        override val outputStream: OutputStream? get() = null
-        override val isConnected: Boolean get() = open
-
-        override fun disconnect() {
-            open = false
-        }
     }
 }

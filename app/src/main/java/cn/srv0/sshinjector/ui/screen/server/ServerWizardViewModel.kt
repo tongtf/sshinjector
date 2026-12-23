@@ -13,6 +13,7 @@ import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.ServerProvisionerContract
 import cn.srv0.sshinjector.domain.model.ServerProvisioning
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
+import cn.srv0.sshinjector.domain.vpn.HostKeyPresentation
 import cn.srv0.sshinjector.ui.component.UiMessage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -42,11 +43,15 @@ sealed class WizardResult {
     data class Success(
         val account: String,
         val keyAlias: String,
+        /** 本次 provisioning 一致接受的主机密钥; null = 未采集到, 首次连接仍会要求确认。 */
+        val hostKey: HostKeyPresentation? = null,
     ) : WizardResult()
 
     data class LocalOnly(
         val reason: String,
         val keyAlias: String,
+        /** 同 [Success.hostKey]: 本地保存的服务器行也会落库, 能钉就钉。 */
+        val hostKey: HostKeyPresentation? = null,
     ) : WizardResult()
 
     data class Failed(
@@ -298,12 +303,12 @@ class ServerWizardViewModel
                             _currentProvisionStep.value = null
                             when (val outcome = event.outcome) {
                                 is ServerProvisioning.Outcome.FullSuccess -> {
-                                    _result.value = WizardResult.Success(outcome.account, alias)
+                                    _result.value = WizardResult.Success(outcome.account, alias, outcome.hostKey)
                                     // provisioning 已完成, 凭证不再需要: 立刻从内存里清掉
                                     _loginPassword.value = ""
                                 }
                                 is ServerProvisioning.Outcome.LocalOnly -> {
-                                    _result.value = WizardResult.LocalOnly(outcome.reason, alias)
+                                    _result.value = WizardResult.LocalOnly(outcome.reason, alias, outcome.hostKey)
                                     _loginPassword.value = ""
                                 }
                                 is ServerProvisioning.Outcome.TamperDetected -> {
@@ -332,6 +337,16 @@ class ServerWizardViewModel
             val account =
                 (_result.value as? WizardResult.Success)?.account
                     ?: ServerProvisioning.TUNNEL_ACCOUNT
+            // 指纹与端点绑定: pin 是 provisioning 会话对 (host, port) 那把密钥的记录, 保存时
+            // 端点已变就宁可不钉也不能钉错端点 (RESULT 期间流程上不允许改 host, 但这是
+            // 结构不变量, 不该靠流程巧合)。
+            val capturedHostKey =
+                (_result.value as? WizardResult.Success)?.hostKey
+                    ?: (_result.value as? WizardResult.LocalOnly)?.hostKey
+            val pin =
+                capturedHostKey?.takeIf {
+                    it.host == _host.value.trim() && it.port == (_port.value.toIntOrNull() ?: 22)
+                }
             saveState = SaveState.IN_FLIGHT
             viewModelScope.launch {
                 try {
@@ -345,6 +360,7 @@ class ServerWizardViewModel
                             keyAlias = alias,
                             keyAlgorithm = ServerConfig.KeyAlgorithm.ECDSA_P384,
                             isActive = false,
+                            hostKeyFingerprint = pin?.fingerprintSha256,
                         ),
                         setAsDefault = false,
                     )

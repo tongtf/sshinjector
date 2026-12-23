@@ -7,6 +7,7 @@ import cn.srv0.sshinjector.domain.vpn.AppLimitOverride
 import cn.srv0.sshinjector.domain.vpn.AppUsageDailyRow
 import cn.srv0.sshinjector.domain.vpn.AppUsageDelta
 import cn.srv0.sshinjector.domain.vpn.AppUsagePersistence
+import cn.srv0.sshinjector.domain.vpn.TrimOutcome
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -38,6 +39,14 @@ class RoomAppUsagePersistence
         override suspend fun since(fromDay: Int): List<AppUsageDailyRow> = dao.since(fromDay).map { it.toDomain() }
 
         override suspend fun deleteBefore(beforeDay: Int): Int = dao.deleteBefore(beforeDay)
+
+        override suspend fun trimToMaxRows(
+            maxRows: Int,
+            maxDays: Int,
+        ): TrimOutcome {
+            val result = dao.trimToMaxRows(maxRows, maxDays)
+            return TrimOutcome(deletedDays = result.deletedDays, remainingRows = result.remainingRows)
+        }
 
         override suspend fun countAll(): Int = dao.countAll()
 

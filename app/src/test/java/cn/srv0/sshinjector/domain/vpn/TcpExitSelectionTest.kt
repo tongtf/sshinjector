@@ -6,15 +6,15 @@ import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshot
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshotSource
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTable
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import cn.srv0.sshinjector.testing.FakeTunSink
+import cn.srv0.sshinjector.testing.TcpStateMachineFixture
+import cn.srv0.sshinjector.testing.awaitUntil
+import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.mockito.kotlin.mock
-import org.mockito.kotlin.whenever
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * **多出口最核心的新行为**: 命中规则时, 连接必须真的走附加出口的插件 (而不是主出口)。
@@ -28,10 +28,16 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 3. 命中但出口不可用 + failover 关 → 直接 RST, **不许**悄悄换出口。
  */
 class TcpExitSelectionTest {
+    private val fixture = TcpStateMachineFixture()
     private val clientIp = InetAddress.getByName("10.0.0.2")
 
     /** `203.0.113.0/24` 内的目标 → 命中附加出口 `hk`。 */
     private val targetIp = InetAddress.getByName("203.0.113.9")
+
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
 
     @Test
     fun `a matching rule routes the connection to the additional exit`() {
@@ -47,7 +53,7 @@ class TcpExitSelectionTest {
         try {
             sendSyn(sm, srcPort = 41000)
 
-            assertTrue("附加出口必须收到 CONNECT", awaitUntil { hkServer.accepted.get() == 1 })
+            awaitUntil(5_000, "附加出口必须收到 CONNECT") { hkServer.accepted.get() == 1 }
             assertEquals("主出口不得收到这条连接", 0, primaryServer.accepted.get())
         } finally {
             primaryServer.close()
@@ -69,7 +75,7 @@ class TcpExitSelectionTest {
         try {
             sendSyn(sm, srcPort = 41000)
 
-            assertTrue("failover 开: 连接必须回落到主出口而不是失败", awaitUntil { primaryServer.accepted.get() == 1 })
+            awaitUntil(5_000, "failover 开: 连接必须回落到主出口而不是失败") { primaryServer.accepted.get() == 1 }
         } finally {
             primaryServer.close()
         }
@@ -79,23 +85,22 @@ class TcpExitSelectionTest {
     fun `a pre-connect exit failure does not retry when failover is off`() {
         val primaryServer = FakeSocksServer()
         val deadPort = java.net.ServerSocket(0).use { it.localPort }
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
+        val sink = FakeTunSink()
         val sm =
             newStateMachine(
                 primary = FakeSocksPlugin(primaryServer.port),
                 additional = FakeSocksPlugin(deadPort),
                 failover = false,
-                tunPackets = tunPackets,
+                sink = sink,
             )
 
         try {
             sendSyn(sm, srcPort = 41000)
 
             // RST 是"重试判定已走完且决定不换出口"的可观测信号; 等它而不是空等一段固定时间
-            assertTrue(
-                "failover 关: 判定完成后必须发 RST, 不许静默换出口",
-                awaitUntil { tunPackets.any { isRst(it) } },
-            )
+            awaitUntil(5_000, "failover 关: 判定完成后必须发 RST, 不许静默换出口") {
+                sink.packets().any(::isRst)
+            }
             assertEquals("关掉回退后不许静默换出口", 0, primaryServer.accepted.get())
         } finally {
             primaryServer.close()
@@ -118,10 +123,9 @@ class TcpExitSelectionTest {
         try {
             sendSyn(sm, srcPort = 41000)
 
-            assertTrue(
-                "握手阶段秒失败必须换主出口重试一次, 而不是让客户端白等",
-                awaitUntil { primaryServer.accepted.get() == 1 },
-            )
+            awaitUntil(5_000, "握手阶段秒失败必须换主出口重试一次, 而不是让客户端白等") {
+                primaryServer.accepted.get() == 1
+            }
         } finally {
             primaryServer.close()
         }
@@ -141,10 +145,9 @@ class TcpExitSelectionTest {
         try {
             sendSyn(sm, srcPort = 41000)
 
-            assertTrue(
-                "软上限不是失败: 超限必须回主出口 (连 failover=false 也不该 RST)",
-                awaitUntil { primaryServer.accepted.get() == 1 },
-            )
+            awaitUntil(5_000, "软上限不是失败: 超限必须回主出口 (连 failover=false 也不该 RST)") {
+                primaryServer.accepted.get() == 1
+            }
         } finally {
             primaryServer.close()
         }
@@ -153,19 +156,19 @@ class TcpExitSelectionTest {
     @Test
     fun `an unhealthy exit rejects the connection when failover is off`() {
         val primaryServer = FakeSocksServer()
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
+        val sink = FakeTunSink()
         val sm =
             newStateMachine(
                 primary = FakeSocksPlugin(primaryServer.port),
                 additional = FakeSocksPlugin(0),
                 failover = false,
-                tunPackets = tunPackets,
+                sink = sink,
             )
 
         try {
             sendSyn(sm, srcPort = 41000)
 
-            assertTrue("failover 关: 必须发 RST 而不是悄悄换出口", awaitUntil { tunPackets.any { isRst(it) } })
+            awaitUntil(5_000, "failover 关: 必须发 RST 而不是悄悄换出口") { sink.packets().any(::isRst) }
             assertEquals("不得回落到主出口", 0, primaryServer.accepted.get())
         } finally {
             primaryServer.close()
@@ -178,11 +181,12 @@ class TcpExitSelectionTest {
         primary: FakeSocksPlugin,
         additional: FakeSocksPlugin,
         failover: Boolean,
-        tunPackets: CopyOnWriteArrayList<ByteArray> = CopyOnWriteArrayList(),
+        sink: FakeTunSink = FakeTunSink(),
     ): TcpStateMachine {
-        val tunnelManager = mock<TunnelManager>()
-        whenever(tunnelManager.getActiveOrFallback()).thenReturn(primary)
-        whenever(tunnelManager.exit("hk")).thenReturn(
+        // 多出口的 exit(id) 由夹具的 stubExit 配在夹具自己的 tunnelManager 上;
+        // getActiveOrFallback 仍由 plugin 参数 stub (stubExit 刻意不碰它)。
+        fixture.stubExit(
+            "hk",
             TunnelManager.ActiveExit(
                 id = "hk",
                 label = "hk",
@@ -202,13 +206,10 @@ class TcpExitSelectionTest {
                     ),
                 table = RoutingTable.fromText("203.0.113.0/24 -> hk", setOf("hk")),
             )
-        val source = RoutingSnapshotSource { snapshot }
-        return TcpStateMachine(
-            tunnelManager,
-            { tunSinkOf { p: ByteArray -> tunPackets.add(p) } },
-            PacketStats(),
-            SshIoDispatcher(),
-            routingSnapshotSource = source,
+        return fixture.newStateMachine(
+            plugin = primary,
+            tunSink = sink,
+            routingSnapshotSource = RoutingSnapshotSource { snapshot },
         )
     }
 
@@ -247,17 +248,5 @@ class TcpExitSelectionTest {
         val ihl = (packet[0].toInt() and 0x0F) * 4
         if (packet.size < ihl + 14) return false
         return (packet[ihl + 13].toInt() and 0x04) != 0
-    }
-
-    private fun awaitUntil(
-        timeoutMs: Long = 5000,
-        cond: () -> Boolean,
-    ): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (cond()) return true
-            Thread.sleep(20)
-        }
-        return cond()
     }
 }

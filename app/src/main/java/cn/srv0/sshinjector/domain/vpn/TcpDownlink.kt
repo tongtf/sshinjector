@@ -37,8 +37,10 @@ private const val TAG = TcpStateMachine.TAG
  * 两条"不能用"的原因必须一起看:
  * - **不能同步**: [flushPendingReturn] 会等客户端窗口并阻塞在 TUN 写队列上, 而调用点
  *   ([processTcpPacket]) 是 packetLoop 单线程 —— 一次就能把全部连接拖死;
- * - **不能走 `SshIoDispatcher`**: 它的拒绝策略是 `CallerRunsPolicy`, 队列满时会把这段
- *   阻塞代码**原地跑在 packetLoop 上**, 正好是上一条要避免的情况。
+ * - **不能走 `SshIoDispatcher`**: 主池满时它把关键循环线程上的任务转交**有界**溢出执行器
+ *   (2 线程 + 队列 64), 溢出也满就拒绝 (计数 + 节流 WARNING + 向提交方抛 RejectedExecutionException)
+ *   —— 这段排空被拒时, 缓存里的回程数据原样留在 pendingReturn 队列里, 等下一次触发再发;
+ *   而且它只服务阻塞且不可挂起的 JSch 读写, 不该被这段可延后的排空占用配额。
  *
  * 按 key 在执行时重新取连接: 期间同五元组可能已被关闭/重建, 取到的新连接 flush 自己的
  * 队列是无害的, 而拿着旧对象既可能已 Closed 也可能已不在 map 里。
@@ -81,11 +83,14 @@ internal fun TcpStateMachine.writeTcpPayloadToTun(
         if (fromFlush) {
             false
         } else {
+            val lockStartNs = System.nanoTime()
             synchronized(conn.pendingReturnLock) {
+                lockWaits.recordPendingReturn(lockStartNs)
                 if (!conn.synAckWritten || conn.pendingReturnBytes > 0 || conn.pendingReturnFlushing) {
                     if (conn.pendingReturnBytes < maxPendingReturnBytes()) {
                         conn.pendingReturn.addLast(payload.copyOfRange(offset, end))
                         conn.pendingReturnBytes += length.toLong()
+                        lockWaits.notePendingReturnDepth(conn.pendingReturnBytes)
                     } else {
                         // 队列满: 静默丢会让客户端无限重传且各计数器全为 0 —— 必须显式上报
                         droppedReturnQueueBytes.addAndGet(length.toLong())
@@ -125,8 +130,10 @@ internal fun TcpStateMachine.writeTcpPayloadToTun(
         var budget = capacity
         // seq 分配 + TUN 写与关闭包共用 downlinkLock: 否则 FIN/RST 可能抢在
         // 已分配更早序号的数据段前面写出 (客户端先看到 FIN 再收到数据)。
+        val downlinkLockStartNs = System.nanoTime()
         val batchOk =
             synchronized(conn.downlinkLock) {
+                lockWaits.recordDownlink(downlinkLockStartNs)
                 while (budget > 0 && batch.size < TcpStateMachine.RETURN_BATCH_PACKETS) {
                     if (pos >= end || conn.state == TcpConnection.TcpState.Closed) break
                     val chunkLen = minOf(maxSegment, end - pos, budget)
@@ -153,7 +160,12 @@ internal fun TcpStateMachine.writeTcpPayloadToTun(
             return
         }
     }
-    val tailOk = synchronized(conn.downlinkLock) { flushReturnBatch(sink, conn, batch) }
+    val tailLockStartNs = System.nanoTime()
+    val tailOk =
+        synchronized(conn.downlinkLock) {
+            lockWaits.recordDownlink(tailLockStartNs)
+            flushReturnBatch(sink, conn, batch)
+        }
     if (!tailOk) closeAfterFailedBatch(conn)
 }
 
@@ -180,8 +192,12 @@ private fun TcpStateMachine.flushReturnBatch(
     batch: MutableList<ByteArray>,
 ): Boolean {
     if (batch.isEmpty()) return true
+    lockWaits.noteBatchSize(batch.size)
     val bytes = batch.sumOf { it.size }
+    // TUN 队列阻塞时长 (流 9): 与 flowBlockedMillis (窗口等待) 是两个不同的阻塞源, 不重复计
+    val writeStartNs = System.nanoTime()
     val ok = conn.state != TcpConnection.TcpState.Closed && sink.writeBlockingBatch(batch)
+    lockWaits.recordTunBatch(writeStartNs)
     if (!ok && bytes > 0) {
         // 组包时已计 downstreamBytes; 失败/关闭必须回退, 否则"下行字节"虚高,
         // 还会把真实的零回程上报抑制掉 (reportTunnelBlackHole 只看 downstreamBytes > 0)。
@@ -232,14 +248,18 @@ internal fun TcpStateMachine.flushPendingReturn(conn: TcpConnection) {
     // 单 flusher 约束: 两个并发 flusher 各自从队首取块时, 后取的块可能先写出
     // (本栈无乱序缓存 → 永久错位)。F3 之后 SYN 重传也会触发 flush, 所以入口必须
     // 用 pendingReturnFlushing 抢一次; 抢不到 = 另一个 flusher 正在跑, 它会一直排到队列空。
+    val enterLockStartNs = System.nanoTime()
     synchronized(conn.pendingReturnLock) {
+        lockWaits.recordPendingReturn(enterLockStartNs)
         if (conn.pendingReturnFlushing) return
         if (conn.pendingReturn.isEmpty()) return
         conn.pendingReturnFlushing = true
     }
     while (true) {
         val chunk: ByteArray
+        val lockStartNs = System.nanoTime()
         synchronized(conn.pendingReturnLock) {
+            lockWaits.recordPendingReturn(lockStartNs)
             val head = conn.pendingReturn.removeFirstOrNull()
             if (head == null) {
                 // 队列空 = 已无更旧的数据待发。此刻才允许中继线程直接写 TUN;
@@ -339,7 +359,14 @@ internal fun TcpStateMachine.startRelayFromSocks(
 ) {
     val socksChannel = conn.socksChannel ?: return
 
-    scope.launch(sshIoDispatcher.dispatcher) {
+    // L16: 经 helper 派发。拒绝时协程体与 finally 都不会运行, 由收尾路径立即关闭
+    // TCP 连接 (RST + 移除条目 + 归还假 IP/配额), 不再挂到 300s 陈旧清理。
+    sshIoDispatcher.launchSshTask(
+        scope,
+        onDispatchRejected = {
+            closeTcpConnection(connKey, conn, graceful = false, reason = "SSH IO 派发被拒绝")
+        },
+    ) {
         val buffer = ByteBuffer.allocateDirect(relayBufferSize())
         var cleanEof = false
         // socksChannel 是非阻塞的: read 返回 0 = 暂无数据, 必须退避。否则空闲连接忙轮询

@@ -6,6 +6,7 @@ import cn.srv0.sshinjector.domain.vpn.exit.ExitHealth
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
 import cn.srv0.sshinjector.domain.vpn.routing.RouteTarget
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
+import java.util.concurrent.atomic.AtomicLong
 
 /*
  * 诊断面: 数据面快照拼装 (diagnostics/routingDiagnostics)、零回程黑洞归因、
@@ -44,13 +45,135 @@ private const val RETRY_MAX_ELAPSED_MS = 3000
 internal const val SESSION_LOST_REASON = "SSH 会话断开(通道 EOF)"
 
 /**
+ * 锁等待的噪声下限: 未竞争时一次 monitor 获取只有几十 ns, 低于此值不累计。
+ *
+ * 只省下两条原子指令, 不丢真实竞争 (真被别的线程挡住必然远超 1µs); 阈值内的测量本来也
+ * 无法与 nanoTime 自身抖动区分。
+ */
+internal const val MIN_CONTENDED_WAIT_NS = 1_000L
+
+private const val NANOS_PER_MICRO = 1_000L
+private const val NANOS_PER_MILLI = 1_000_000L
+private const val NANOS_PER_SECOND = 1_000_000_000L
+
+/**
+ * 锁等待 / TUN 队列的可观测计数 (只计数, 不参与任何决策, 不改变等待语义)。
+ *
+ * 为什么收进一个类而不是铺成十个 AtomicLong 字段: `TcpStateMachine.kt` 贴着 600 行结构门禁上限,
+ * 计数逻辑集中在这里 (TcpDiagnostics.kt) 后主文件只多一行持有字段。
+ *
+ * 口径:
+ * - 等待 = `synchronized` **之前**取 [System.nanoTime], 进入临界区后**立刻**再取一次
+ *   (只含获取锁的时间, 不含临界区内的写/TUN 操作);
+ * - 低于 [MIN_CONTENDED_WAIT_NS] 的测量视为未竞争噪声, 不累计也不刷峰值;
+ * - 峰值用 CAS 更新 (best-effort 但不会回退), 全部字段是 AtomicLong, 热路径零分配。
+ */
+internal class LockWaits {
+    private val uplinkTotalNs = AtomicLong(0)
+    private val uplinkMaxNs = AtomicLong(0)
+    private val downlinkTotalNs = AtomicLong(0)
+    private val downlinkMaxNs = AtomicLong(0)
+    private val pendingReturnTotalNs = AtomicLong(0)
+    private val pendingReturnMaxNs = AtomicLong(0)
+    private val tunBatchTotalNs = AtomicLong(0)
+    private val tunBatchMaxNs = AtomicLong(0)
+    private val maxBatchPackets = AtomicLong(0)
+    private val maxPendingReturnBytes = AtomicLong(0)
+
+    /** [TcpConnection.uplinkWriteLock] 的获取等待。 */
+    fun recordUplink(startNs: Long) = record(uplinkTotalNs, uplinkMaxNs, startNs)
+
+    /** [TcpConnection.downlinkLock] 的获取等待。 */
+    fun recordDownlink(startNs: Long) = record(downlinkTotalNs, downlinkMaxNs, startNs)
+
+    /**
+     * [TcpConnection.pendingReturnLock] 的获取等待 (TCP 侧的背压锁口径)。
+     *
+     * SOCKS 连接层真正的 `backpressureLock` 在 `Socks5Connection` 里, 不在本组文件的
+     * 所有权内; 回程排队锁是 Tcp 数据面上与之对应的那把。
+     */
+    fun recordPendingReturn(startNs: Long) = record(pendingReturnTotalNs, pendingReturnMaxNs, startNs)
+
+    /** TUN 批量写 ([TunSink.writeBlockingBatch]) 的阻塞时长 (队列等待 + 实际写, 两者无法从外部拆开)。 */
+    fun recordTunBatch(startNs: Long) = record(tunBatchTotalNs, tunBatchMaxNs, startNs)
+
+    /** 回程批量峰值段数。 */
+    fun noteBatchSize(size: Int) {
+        bumpMax(maxBatchPackets, size.toLong())
+    }
+
+    /** pendingReturn 深度峰值 (字节); 调用方必须已持有 [TcpConnection.pendingReturnLock]。 */
+    fun notePendingReturnDepth(bytes: Long) {
+        bumpMax(maxPendingReturnBytes, bytes)
+    }
+
+    /** 会话边界清零 (调用方: [TcpStateMachine.resetSessionCounters])。 */
+    fun reset() {
+        uplinkTotalNs.set(0)
+        uplinkMaxNs.set(0)
+        downlinkTotalNs.set(0)
+        downlinkMaxNs.set(0)
+        pendingReturnTotalNs.set(0)
+        pendingReturnMaxNs.set(0)
+        tunBatchTotalNs.set(0)
+        tunBatchMaxNs.set(0)
+        maxBatchPackets.set(0)
+        maxPendingReturnBytes.set(0)
+    }
+
+    /** 数据面快照 `锁等待` 节的正文 (总/峰, 单位自适应)。 */
+    fun text(): String =
+        "上行写 ${waitText(uplinkTotalNs, uplinkMaxNs)}" +
+            " · 回程写 ${waitText(downlinkTotalNs, downlinkMaxNs)}" +
+            " · 回程排队 ${waitText(pendingReturnTotalNs, pendingReturnMaxNs)}" +
+            " · TUN 批量写 ${waitText(tunBatchTotalNs, tunBatchMaxNs)}" +
+            " · 批量峰值 ${maxBatchPackets.get()} 段" +
+            " · 回程排队峰值 ${maxPendingReturnBytes.get()}B"
+
+    private fun record(
+        totalNs: AtomicLong,
+        maxNs: AtomicLong,
+        startNs: Long,
+    ) {
+        val waited = System.nanoTime() - startNs
+        if (waited < MIN_CONTENDED_WAIT_NS) return
+        totalNs.addAndGet(waited)
+        bumpMax(maxNs, waited)
+    }
+
+    private fun bumpMax(
+        target: AtomicLong,
+        value: Long,
+    ) {
+        var current = target.get()
+        while (value > current) {
+            if (target.compareAndSet(current, value)) return
+            current = target.get()
+        }
+    }
+
+    private fun waitText(
+        totalNs: AtomicLong,
+        maxNs: AtomicLong,
+    ): String = "${nanosText(totalNs.get())}/${nanosText(maxNs.get())}"
+
+    /** 纳秒 → 紧凑可读 (仅诊断串, 非热路径; 单位按量级切换)。 */
+    private fun nanosText(ns: Long): String =
+        when {
+            ns < NANOS_PER_MILLI -> "${ns / NANOS_PER_MICRO}µs"
+            ns < NANOS_PER_SECOND -> "${ns / NANOS_PER_MILLI}ms"
+            else -> "${ns / NANOS_PER_SECOND}.${(ns % NANOS_PER_SECOND) / (NANOS_PER_SECOND / 10)}s"
+        }
+}
+
+/**
  * ④ 发起一次归属反查 (每个客户端 socket 一次, 结果缓存在 [TcpConnection.appUid])。
  *
  * 结果通常会早于关闭到达; 但 `存活 0s` 的短连接上关闭可能**先**发生 —— 统计条目在关闭时才创建,
  * 那时读 `conn.appUid` 必然是 [AppUidResolver.NO_UID], 所以在回调里补一次回写 (按同一口径的
  * 统计键)。域名此时仍可反查: 假 IP 归零有 60s 摘除宽限 (`DnsInterceptor.releaseFakeIp`)。
  */
-internal fun TcpStateMachine.enqueueAppUidLookup(conn: TcpConnection) {
+private fun TcpStateMachine.enqueueAppUidLookup(conn: TcpConnection) {
     val request = appUidResolver.request(conn.srcIpBytes, conn.srcPort, conn.dstIpBytes, conn.dstPort)
     conn.uidRequest = request
     request.onComplete { uid ->
@@ -71,6 +194,23 @@ private fun TcpStateMachine.statsKey(conn: TcpConnection): String {
     return dnsInterceptor?.lookupDomain(ip) ?: "$ip:${conn.dstPort}"
 }
 
+internal fun TcpStateMachine.createTcpConnection(
+    key: Long,
+    parsed: IpPacketParser.ParsedPacket,
+    srcPort: Int,
+    dstPort: Int,
+): TcpConnection {
+    val id = connectionIdCounter.incrementAndGet()
+    // T-A05: 地址在这里**唯一一次**物化 (每连接 2 个 InetAddress, 而不是每包), 因为它要跨帧
+    // 长期持有 (bypass 判定 / 假 IP 查表 / 日志)。TcpConnection 内部把字节拷成自有副本。
+    val conn = TcpConnection(id, parsed.srcIp, parsed.dstIp, srcPort, dstPort)
+    tcpConnections[key] = conn
+    // ④ 归属反查的**唯一发起处**: 客户端 socket 此刻必然存在 (SYN 就是它发的) —— 关闭时才查会
+    // 因为应用已销毁 socket 而大面积落空 (见 TcpConnection.appUid)。入队即返回, 不阻塞本线程。
+    enqueueAppUidLookup(conn)
+    return conn
+}
+
 /**
  * 多出口按应用分流的诊断 (快照 `出口 …` 段追加)。
  *
@@ -85,12 +225,29 @@ fun TcpStateMachine.routingDiagnostics(): String =
         "快速重试 ${exitRetryTotal.get()}"
 
 /**
+ * `回程闸门阻塞` 的渲染 (毫秒级真值不再被整秒截断):
+ *
+ * - `<= 0` → `0ms` (含负数: 累计值本不应为负, 异常负值也只按 0 显示, 不扩散成 `-1ms`);
+ * - `< 1000` → `Nms`;
+ * - `>= 1000` → `X.Ys`, 十分位**截断** (1999 → `1.9s`, 不是四舍五入的 `2.0s`)。
+ *
+ * 全程整数运算, 不用 `String.format`: 后者的小数点跟着默认 locale 走 (`,` 的地区会输出
+ * `1,9s`), 而这条诊断串要能在任何地区设置下按同一套规则判读。
+ */
+internal fun blockedMillisText(millis: Long): String =
+    when {
+        millis <= 0L -> "0ms"
+        millis < 1000L -> "${millis}ms"
+        else -> "${millis / 1000}.${(millis % 1000) / 100}s"
+    }
+
+/**
  * 数据面诊断快照 (周期日志用): 活跃连接数、背压丢段累计、回程闸门累计阻塞时长。
  * 三者共同回答"隧道此刻是否在空转/死锁"。
  */
 fun TcpStateMachine.diagnostics(): String =
     "TCP 连接 ${tcpConnections.size} · 背压丢段 ${droppedByBackpressure.get()}B · " +
-        "上行缓存累计 ${upstreamBufferedBytes.get()}B · 回程闸门阻塞 ${flowBlockedMillis.get() / 1000}s · " +
+        "上行缓存累计 ${upstreamBufferedBytes.get()}B · 回程闸门阻塞 ${blockedMillisText(flowBlockedMillis.get())} · " +
         "闸门等待 ${flowWaiters.get()} · 假 IP 引用 ${fakeIpActiveConns.size} · " +
         "孤儿包 ${droppedOrphanPackets.get()}(${droppedOrphanBytes.get()}B · " +
         "fin ${orphanFinPackets.get()}/rst ${orphanRstPackets.get()}" +
@@ -100,7 +257,9 @@ fun TcpStateMachine.diagnostics(): String =
         "零回程 ${tunnelBlackHoleConns.get()}" +
         "(秒断 ${tunnelBlackHoleImmediate.get()}/迟断 ${tunnelBlackHoleDelayed.get()}) · " +
         "会话断开关闭 ${sessionLostCloses.get()} · " +
-        "地址惰性失效 ${IpPacketParser.staleAddressReads()}"
+        "地址惰性失效 ${IpPacketParser.staleAddressReads()} · " +
+        // 锁等待 / TUN 队列 (流 9): 追加在末尾, 既有字段与顺序保持不变
+        "锁等待 ${lockWaits.text()}"
 
 /**
  * **隧道黑洞检测**: 通道建立成功, 客户端也把数据交进了隧道 (上行 > 0), 但一个字节的
@@ -198,6 +357,8 @@ internal fun TcpStateMachine.resetSessionCounters() {
     uidTimeoutTotal.set(0)
     uidMissTotal.set(0)
     exitRetryTotal.set(0)
+    // 锁等待 / TUN 队列峰值 (流 9): 与其它展示计数同一会话口径
+    lockWaits.reset()
     // 两个 gauge: 所有连接已被关闭, 此刻在途应为 0 (清掉是为了不把上一会话的残值当现状)
     flowWaiters.set(0)
 }

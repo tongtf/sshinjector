@@ -20,6 +20,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.Date
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * [ProxyExitRepositoryImpl] 的端口 ↔ DAO 映射与委托契约 (B7 测试补强)。
@@ -176,7 +177,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `allExitsFlow maps every domain field from the entity`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.observeAllResult =
                 listOf(
                     ProxyExitEntity(
@@ -201,7 +202,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `allExitsFlow preserves DAO order and maps an empty table`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.observeAllResult =
                 listOf(
                     entity(id = 1L, name = "b-second", priority = 10),
@@ -219,7 +220,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `getEnabled maps the query rows in order and makes exactly one call`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.getEnabledBlockingResult =
                 listOf(
                     entity(id = 3L, name = "jp", serverId = 9L, priority = 1),
@@ -240,14 +241,14 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `getEnabled maps an empty table to an empty list`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             assertTrue(repository.getEnabled().isEmpty())
             assertEquals(listOf("getEnabledBlocking"), dao.calls)
         }
 
     @Test
     fun `create normalizes the name and stamps one timestamp with the default priority`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.insertResult = 9L
 
             val result = repository.create("  HK  ", serverId = 5L)
@@ -263,7 +264,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `create forwards an explicit priority and returns the DAO id`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.insertResult = 77L
 
             val result = repository.create("jp", 2L, priority = 7)
@@ -275,7 +276,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `create rejects reserved blank and malformed names without touching the DAO`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val reserved = repository.create("default", 1L)
             val blank = repository.create("   ", 1L)
             val malformed = repository.create("hk hk", 1L)
@@ -290,7 +291,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `create translates a DAO abort into a Result failure`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val abort = IllegalStateException("UNIQUE constraint failed: proxy_exits.name")
             dao.insertFailure = abort
 
@@ -303,7 +304,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `create rethrows cancellation instead of folding it into Result`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.insertFailure = CancellationException("cancelled")
 
             var thrown: CancellationException? = null
@@ -319,7 +320,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `rename normalizes and issues exactly getByName plus the targeted update`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val before = System.currentTimeMillis()
             val result = repository.rename(7L, "  HK  ")
             val after = System.currentTimeMillis()
@@ -335,7 +336,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `rename rejects a name owned by another exit before updating`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.getByNameResult = entity(id = 2L, name = "hk")
 
             val result = repository.rename(7L, "hk")
@@ -347,7 +348,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `rename allows keeping the same name on the same id`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.getByNameResult = entity(id = 7L, name = "hk")
 
             val result = repository.rename(7L, "hk")
@@ -358,7 +359,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `rename fails when the row disappeared`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.renameResult = 0
 
             val result = repository.rename(7L, "hk")
@@ -369,7 +370,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `rename rejects an illegal name without touching the DAO`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val result = repository.rename(7L, "hk!")
 
             assertTrue(result.isFailure)
@@ -379,7 +380,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `setEnabled forwards id flag and timestamp and logs nothing on success`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val before = System.currentTimeMillis()
             val result = repository.setEnabled(7L, false)
             val after = System.currentTimeMillis()
@@ -395,7 +396,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `setEnabled reports a stale id as one warning`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.setEnabledResult = 0
 
             val result = repository.setEnabled(7L, true)
@@ -409,7 +410,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `repeated setEnabled failures share one throttle window across ids`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.setEnabledResult = 0
 
             repository.setEnabled(7L, true)
@@ -421,7 +422,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `delete forwards the id and logs nothing on success`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val result = repository.delete(7L)
 
             assertTrue(result.isSuccess)
@@ -432,7 +433,7 @@ class ProxyExitRepositoryImplTest {
 
     @Test
     fun `delete reports a stale id as one warning`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             dao.deleteResult = 0
 
             val result = repository.delete(9L)

@@ -17,10 +17,16 @@ internal fun DnsInterceptor.diagnostics(): String =
 /**
  * 会话边界 (connect 与 disconnect 都调用): 在途查询、DNS 缓存、待投递应答全部作废。
  * 上次会话的应答留在缓存里会让网络切换后继续返回旧网络的真实 IP (最长 TTL)。
+ *
+ * 整段在 [DnsInterceptor.sessionLock] 内完成 (与 offerDnsResponse/commitDnsResponse 互斥):
+ * 代际推进与队列排空必须是同一个原子步骤, 否则"比对通过 → reset → 入队"的应答会留在
+ * 新会话的队列里 (见 sessionLock 的 KDoc)。锁内只有内存操作, 不挂起、不做 IO。
  */
 internal fun DnsInterceptor.resetSessionState() {
-    sessionGeneration.incrementAndGet()
-    pendingQueries.clear()
-    dnsCache.clear()
-    clearPendingResponses()
+    synchronized(sessionLock) {
+        sessionGeneration.incrementAndGet()
+        pendingQueries.clear()
+        dnsCache.clear()
+        clearPendingResponses()
+    }
 }

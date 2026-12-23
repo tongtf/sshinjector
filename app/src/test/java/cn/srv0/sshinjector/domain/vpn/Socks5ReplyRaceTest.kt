@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.testing.FakeTunnelChannel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -8,14 +9,11 @@ import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
-import java.util.concurrent.LinkedBlockingDeque
-import java.util.concurrent.TimeUnit
 
 /**
  * P1-9: `sendReply` (sshIo/回程线程: `pendingWrites.add` + 置 OP_WRITE) 与 `handleWrite`
@@ -25,19 +23,21 @@ import java.util.concurrent.TimeUnit
  * 这条应答就永远躺在 `pendingWrites` 里没人写 —— 客户端表现为"连接悬挂", 而所有计数器
  * 都是干净的 (与"远端不回话"同形, 是最难排的一类)。
  *
- * 这里用真实 loopback socket + 假隧道把这条路径压出来: 隧道下行按块供给, relay 每读到
- * 一块就在**回程线程**调一次 `sendReply`; 客户端持续读, eventLoop 的 `handleWrite` 不停
- * 清 OP_WRITE。10k 块是上限, 30s 是整条用例的硬 deadline (所有读都有界, 没有无界 while)。
+ * 这里用真实 loopback socket + 共享 harness 的 [FakeTunnelChannel] 把这条路径压出来:
+ * 隧道下行经 [FakeTunnelChannel.feed] 按块供给, relay 每读到一块就在**回程线程**调一次
+ * `sendReply`; 客户端持续读, eventLoop 的 `handleWrite` 不停清 OP_WRITE。socket 就绪等待
+ * 走 [Selector] (有界 deadline, 没有 sleep 轮询)。10k 块是上限, 30s 是整条用例的硬
+ * deadline (所有读都有界, 没有无界 while)。
  */
 class Socks5ReplyRaceTest {
     private lateinit var server: Socks5ProxyServer
-    private lateinit var tunnel: ChunkTunnel
+    private lateinit var tunnel: FakeTunnelChannel
     private var port = 0
 
     @Before
     fun setUp() =
         runBlocking {
-            tunnel = ChunkTunnel()
+            tunnel = FakeTunnelChannel()
             val factory = mock<SshChannelFactory>()
             whenever(factory.createDirectChannel(any(), any())).thenReturn(tunnel)
             server = Socks5ProxyServer(factory, DnsInterceptor(), SshIoDispatcher())
@@ -77,7 +77,7 @@ class Socks5ReplyRaceTest {
             val feeder =
                 Thread {
                     for (i in 0 until ROUNDS) {
-                        tunnel.offer(chunkAt(i))
+                        tunnel.feed(chunkAt(i))
                     }
                 }.apply {
                     isDaemon = true
@@ -122,19 +122,19 @@ class Socks5ReplyRaceTest {
 
     private fun chunkAt(index: Int): ByteArray = ByteArray(CHUNK) { ((index) % 251).toByte() }
 
+    /** 非阻塞精确写; 写不动时用 [Selector] 等可写 (有界 deadline), 不 sleep 轮询。 */
     private fun writeFully(
         sock: SocketChannel,
         data: ByteArray,
         deadline: Long,
     ) {
         val buf = ByteBuffer.wrap(data)
-        while (buf.hasRemaining()) {
-            val written = sock.write(buf)
-            if (written == 0) {
-                if (System.currentTimeMillis() > deadline) {
-                    throw AssertionError("${DEADLINE_MS}ms 内写不完 ${data.size}B (服务端不再读)")
+        Selector.open().use { selector ->
+            sock.register(selector, SelectionKey.OP_WRITE)
+            while (buf.hasRemaining()) {
+                if (sock.write(buf) == 0) {
+                    awaitReady(selector, deadline, "${DEADLINE_MS}ms 内写不完 ${data.size}B (服务端不再读)")
                 }
-                Thread.sleep(1)
             }
         }
     }
@@ -146,20 +146,38 @@ class Socks5ReplyRaceTest {
         deadline: Long,
     ): ByteArray {
         val buf = ByteBuffer.allocate(n)
-        while (buf.hasRemaining()) {
-            val read = sock.read(buf)
-            if (read < 0) throw AssertionError("服务端提前关闭: 已收 ${buf.position()}/$n 字节")
-            if (read == 0) {
-                if (System.currentTimeMillis() > deadline) {
-                    throw AssertionError(
+        Selector.open().use { selector ->
+            sock.register(selector, SelectionKey.OP_READ)
+            while (buf.hasRemaining()) {
+                val read = sock.read(buf)
+                if (read < 0) throw AssertionError("服务端提前关闭: 已收 ${buf.position()}/$n 字节")
+                if (read == 0) {
+                    awaitReady(
+                        selector,
+                        deadline,
                         "DEADLINE ${DEADLINE_MS}ms 内只收到 ${buf.position()}/$n 字节 —— " +
                             "剩余应答被留在 pendingWrites 里 (OP_WRITE 被 handleWrite 误清, P1-9)",
                     )
                 }
-                Thread.sleep(1)
             }
         }
         return buf.array()
+    }
+
+    /** 等 [selector] 上至少一个就绪事件, 最多等到 [deadline]; 超时抛带 [failMessage] 的断言错误。 */
+    private fun awaitReady(
+        selector: Selector,
+        deadline: Long,
+        failMessage: String,
+    ) {
+        while (true) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) throw AssertionError(failMessage)
+            if (selector.select(remaining) > 0) {
+                selector.selectedKeys().clear()
+                return
+            }
+        }
     }
 
     private fun assertBytes(
@@ -168,61 +186,6 @@ class Socks5ReplyRaceTest {
         actual: ByteArray,
     ) {
         assertEquals(what, expected.toList(), actual.toList())
-    }
-
-    /**
-     * 假隧道: 下行按块供给 (每块对应 relay 的一次 read → 一次 `sendReply`), 上行只吞字节。
-     * 与真实 JSch 通道的区别只有"数据从哪来", `Socks5Connection` 侧代码路径完全相同。
-     */
-    private class ChunkTunnel : TunnelChannel {
-        private val down = LinkedBlockingDeque<ByteArray>()
-        private val up = ByteArrayOutputStream()
-
-        @Volatile private var open = true
-
-        override val inputStream: InputStream =
-            object : InputStream() {
-                override fun read(): Int = -1
-
-                override fun read(
-                    b: ByteArray,
-                    off: Int,
-                    len: Int,
-                ): Int {
-                    while (true) {
-                        if (!open) return -1
-                        val chunk = down.pollFirst(POLL_MS, TimeUnit.MILLISECONDS) ?: continue
-                        if (chunk.isEmpty()) return -1
-                        val n = minOf(len, chunk.size)
-                        System.arraycopy(chunk, 0, b, off, n)
-                        return n
-                    }
-                }
-            }
-
-        override val outputStream: OutputStream get() = up
-
-        override fun connect(timeoutMs: Int): Boolean = true
-
-        override val isConnected: Boolean get() = open
-
-        override fun disconnect() {
-            open = false
-        }
-
-        fun offer(chunk: ByteArray) {
-            down.offerLast(chunk)
-        }
-
-        /** 关掉远端: 唤醒阻塞在队列上的 relay 线程 (read 返回 -1)。 */
-        fun closeInput() {
-            open = false
-            down.offerLast(ByteArray(0))
-        }
-
-        private companion object {
-            const val POLL_MS = 100L
-        }
     }
 
     private companion object {

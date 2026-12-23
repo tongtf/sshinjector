@@ -1,5 +1,7 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.testing.FakeTunnelChannel
+import cn.srv0.sshinjector.testing.awaitUntil
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -10,11 +12,9 @@ import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
@@ -33,14 +33,16 @@ import java.util.concurrent.TimeUnit
  * 所有等待都有界 (CI 上不许无限等)。
  */
 class Socks5ConnectWindowTest {
-    private lateinit var tunnel: GatedTunnelChannel
+    private lateinit var tunnel: FakeTunnelChannel
     private lateinit var server: Socks5ProxyServer
     private var port = 0
 
     @Before
     fun setUp() =
         runBlocking {
-            tunnel = GatedTunnelChannel()
+            tunnel = FakeTunnelChannel()
+            // 连接闸门: connect() 停在闸门里 = 服务端被钉在 Connecting (与旧局部替身同一语义)
+            tunnel.gateConnect()
             val factory = mock<SshChannelFactory>()
             whenever(factory.createDirectChannel(any(), any())).thenReturn(tunnel)
             server = Socks5ProxyServer(factory, DnsInterceptor(), SshIoDispatcher())
@@ -51,7 +53,7 @@ class Socks5ConnectWindowTest {
     @After
     fun tearDown() =
         runBlocking {
-            tunnel.close()
+            tunnel.disconnect()
             server.stop()
         }
 
@@ -93,12 +95,11 @@ class Socks5ConnectWindowTest {
             tunnel.releaseConnect()
 
             assertEquals(0x00, readExact(input, SOCKS_REPLY_SIZE)[1].toInt())
-            assertTrue("上行应在通道就绪后被转发", tunnel.received.await(10, TimeUnit.SECONDS))
-            assertArrayEquals(PAYLOAD, tunnel.written())
-            assertTrue(
-                "上行必须在 Relaying 期被真正读到 (从内核接收缓冲转发的唯一证据)",
-                awaitUntil { server.relayTrafficStats.relayingReads.get() >= 1 },
-            )
+            awaitUntil(10_000, "上行应在通道就绪后被转发") { tunnel.writtenSize > 0 }
+            assertArrayEquals(PAYLOAD, tunnel.writtenBytes())
+            awaitUntil(5_000, "上行必须在 Relaying 期被真正读到 (从内核接收缓冲转发的唯一证据)") {
+                server.relayTrafficStats.relayingReads.get() >= 1
+            }
         }
     }
 
@@ -136,87 +137,11 @@ class Socks5ConnectWindowTest {
         return buf
     }
 
-    private fun awaitUntil(
-        timeoutMs: Long = 5_000,
-        cond: () -> Boolean,
-    ): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (cond()) return true
-            Thread.sleep(20)
-        }
-        return cond()
-    }
-
     companion object {
         private const val USER = "testUser"
         private const val PASS = "testPass"
         private const val TARGET_HOST = "example.test"
         private const val SOCKS_REPLY_SIZE = 10
         private val PAYLOAD = "PING".toByteArray()
-    }
-}
-
-/**
- * 假隧道: `connect()` 阻塞到 [releaseConnect] 为止 (把服务端钉在 Connecting),
- * 并记录真正写进隧道的上行字节。
- *
- * 回程 `read()` 只在 [close] 之后返回 -1 —— 提前 EOF 会让 relayFromTarget 收尾关闭整条
- * 连接, 被测的上行转发就没了入口。
- */
-private class GatedTunnelChannel : TunnelChannel {
-    val connectEntered = CountDownLatch(1)
-    val received = CountDownLatch(1)
-    private val connectGate = CountDownLatch(1)
-    private val closeGate = CountDownLatch(1)
-    private val out = ByteArrayOutputStream()
-
-    @Volatile private var open = true
-
-    override fun connect(timeoutMs: Int): Boolean {
-        connectEntered.countDown()
-        connectGate.await(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-        return open
-    }
-
-    override val inputStream: InputStream =
-        object : InputStream() {
-            override fun read(): Int {
-                // 有界等待: 被测路径结束前不给 EOF, 之后回 -1 (中继自行收尾)
-                closeGate.await(30, TimeUnit.SECONDS)
-                return -1
-            }
-        }
-
-    override val outputStream: OutputStream =
-        object : OutputStream() {
-            override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
-
-            override fun write(
-                b: ByteArray,
-                off: Int,
-                len: Int,
-            ) {
-                synchronized(out) { out.write(b, off, len) }
-                received.countDown()
-            }
-        }
-
-    fun written(): ByteArray = synchronized(out) { out.toByteArray() }
-
-    fun releaseConnect() {
-        connectGate.countDown()
-    }
-
-    fun close() {
-        open = false
-        connectGate.countDown()
-        closeGate.countDown()
-    }
-
-    override val isConnected: Boolean get() = open
-
-    override fun disconnect() {
-        close()
     }
 }

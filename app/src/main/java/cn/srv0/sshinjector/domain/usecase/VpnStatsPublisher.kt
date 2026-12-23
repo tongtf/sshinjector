@@ -5,6 +5,7 @@ import cn.srv0.sshinjector.domain.model.ConnectStage
 import cn.srv0.sshinjector.domain.model.HealthStep
 import cn.srv0.sshinjector.domain.model.VpnState
 import cn.srv0.sshinjector.domain.model.connectFailureState
+import cn.srv0.sshinjector.domain.obs.AppLogHub
 import cn.srv0.sshinjector.domain.obs.AppMetrics
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.obs.StrictModeReporter
@@ -12,6 +13,8 @@ import cn.srv0.sshinjector.domain.vpn.DataPlaneSnapshot
 import cn.srv0.sshinjector.domain.vpn.StageCounters
 import cn.srv0.sshinjector.domain.vpn.diagnostics
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
+import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 
@@ -35,6 +38,12 @@ private const val WATCHDOG_TICKS = 300
 
 /** 数据面快照周期: 60s 一条, 让"隧道此刻是否还在搬数据"可见 (应用内日志唯一诊断面)。 */
 private const val DATA_SNAPSHOT_INTERVAL_MS = 60_000L
+
+/** 多出口诊断段最多列出的失败出口数: 其余只报数量, 单条快照日志保持有界。 */
+private const val MAX_FAILED_EXITS_IN_DIAGNOSTICS = 8
+
+/** 失败出口原因最多渲染的字符数 (完整内容仍在 logcat 与失败 WARNING 里)。 */
+private const val MAX_EXIT_ERROR_CHARS = 160
 
 /**
  * 节流发布连接统计: 热点路径只累加原子计数, 每 100ms 汇总一次到 StateFlow,
@@ -87,6 +96,23 @@ internal suspend fun VpnController.statsFlushLoop() {
 }
 
 /**
+ * 出口对账 scope 的存活子任务数 (诊断: 快照的 `reconciler 子任务 N`)。
+ *
+ * [VpnController.reconcilerScope] 刻意是**进程级**生命周期, 不随 `disconnect()`/`forceReset()`
+ * 取消: 它只观察出口表并调用幂等的 `stopExit`, 与连接会话无关; 若跟着会话取消,
+ * "服务器被删除 → 运行中的出口回收" 会在本进程剩余生命周期内永久失效
+ * (泄漏的端口 + SSH 会话再也没人收, 且没有任何可见迹象)。
+ *
+ * 因此这个数应当**恒定** (init 起的那条对账 collector), 跨 connect/disconnect 循环不增长;
+ * 持续增长 = 每次会话都往 scope 里 launch 了新任务且没有结束, 即泄漏的判据。
+ * 已完成的子任务会自动从父 Job 的 children 里移除, 正常收尾不会留下计数。
+ */
+internal fun VpnController.reconcilerJobCount(): Int {
+    val scopeJob = reconcilerScope.coroutineContext[Job] ?: return 0
+    return scopeJob.children.count()
+}
+
+/**
  * 打一条**数据面快照** (60s 周期 / 断开前强制)。
  *
  * 两个调用点: [statsFlushLoop] 的 60s 周期, 与 `disconnect` 断开前的强制一条。
@@ -127,6 +153,20 @@ internal fun VpnController.emitDataPlaneSnapshot(force: Boolean) {
                 tunControlDroppedBytes = droppedTunControlBytes.get(),
                 tunTrailingDropped = trailingBytesDropped.get(),
                 tunNoInterfaceDropped = droppedNoTun.get(),
+                // 慢订阅者占满日志缓冲时 tryEmit 会静默丢行, 只在这个计数里留痕:
+                // 不进快照 = 日志被丢这件事本身不可见 (失败路径不能写日志, 会递归)。
+                logDropped = AppLogHub.emitFailureCount(),
+                // 审计环: 普通流丢行时 WARNING/ERROR 仍留在有界副本里。两次加锁读取
+                // (size / 淘汰数) 不原子, 并发写入下可能差一条 —— 只作诊断。
+                auditLines = AppLogHub.auditSnapshot().size,
+                auditDropped = AppLogHub.auditDroppedCount(),
+                // DNS 代际拒绝: 按 TUN 写出口实例计数 (会话级) —— 换出口 (startTunWriter 新建)
+                // 即从 0 开始, 与上面两个进程级计数口径相反。无出口 = 0。
+                // 生产上必须恒为 0; 非 0 = 旧会话应答被结构性挡在新出口之外。
+                dnsTagRejected = tunWriter?.tagRejectedCount() ?: 0L,
+                // 出口对账 scope (进程级, 刻意不随会话取消) 的存活子任务数: 正常恒为 1
+                // (init 起的那条 collector), 跨 connect/disconnect 不增长; 持续增长 = 泄漏。
+                reconcilerJobs = reconcilerJobCount(),
                 // 资源占用: 泄漏类问题 (队列堆积 / 映射表打满) 的唯一可见面
                 resourceDiagnostics = resourceDiagnostics(),
                 tcpDiagnostics = packetProcessor.tcpDiagnostics(),
@@ -151,31 +191,30 @@ internal fun VpnController.emitDataPlaneSnapshot(force: Boolean) {
  *
  * 每条出口带**活跃连接数**(单一真相源 = 插件) 与健康状态: "规则配了但流量没走对出口"
  * 的第一判据就是这里 —— 目标出口是否真的 Ready、上面有没有连接。
+ *
+ * 启动失败的出口也在这里 (L6 残留): 它们只剩不持插件的轻量记录, `exitsSnapshot()` 又只有
+ * 活动出口 —— 不合并的话, "配了但没起来"及其原因在无 adb 现场完全不可见。
+ * 失败条目只报最后一次错误; 活动 + 失败统一按 id 稳定排序, 失败条目最多
+ * [MAX_FAILED_EXITS_IN_DIAGNOSTICS] 条 (其余只报数量), 原因截断到 [MAX_EXIT_ERROR_CHARS]。
+ * 纯只读诊断, 不参与选路, 也不在每连接热路径上调用 (只随 60s/断开前快照)。
  */
 private fun VpnController.exitDiagnostics(): String {
     val routing = routingTableStore.current()
     if (!routing.enabled) return ""
-    val exits = tunnelManager.exitsSnapshot()
+    val active = tunnelManager.exitsSnapshot().map { it.id to it.renderActiveExit() }
+    val failed = tunnelManager.failedExitsSnapshot()
+    val shownFailed = failed.take(MAX_FAILED_EXITS_IN_DIAGNOSTICS)
+    val hiddenFailed = failed.size - shownFailed.size
+    val entries = (active + shownFailed.map { it.id to it.renderFailedExit() }).sortedBy { it.first }
     // 启用但一个出口都没起来 (全部启动失败/尚未重连) 恰恰是最需要诊断的场景:
     // 不能返回空串, 否则日志看起来和"功能没开"一模一样。
     val exitText =
-        if (exits.isEmpty()) {
+        if (entries.isEmpty()) {
             "无运行中的出口"
         } else {
-            exits.joinToString(" · ") { exit ->
-                val label = if (exit.id == ExitId.DEFAULT) "主出口" else "出口 ${exit.id}"
-                val extra =
-                    buildString {
-                        if (exit.failTotal > 0) append(" · 失败 ${exit.failTotal}")
-                        if (exit.degradeTotal > 0) append(" · 降级 ${exit.degradeTotal}")
-                    }
-                val traffic =
-                    exit.plugin.sessionTraffic?.let {
-                        val up = DataPlaneSnapshot.bytesText(it.upBytes)
-                        val down = DataPlaneSnapshot.bytesText(it.downBytes)
-                        " · ↑$up ↓$down"
-                    } ?: ""
-                "$label(${exit.serverHost}): ${exit.plugin.activeConnections} 连$traffic · ${exit.health}$extra"
+            buildString {
+                append(entries.joinToString(" · ") { it.second })
+                if (hiddenFailed > 0) append(" · 另 $hiddenFailed 个失败出口")
             }
         }
     // 引用了不存在/未启动出口的规则数是"配了没反应"的另一个直接判据 (UI 有行内提示,
@@ -183,6 +222,30 @@ private fun VpnController.exitDiagnostics(): String {
     val unresolved = routing.table.unresolvedRules.size
     val withUnresolved = if (unresolved == 0) exitText else "$exitText · 未解析规则 $unresolved"
     return "$withUnresolved · ${packetProcessor.routingDiagnostics()}"
+}
+
+/** 出口在诊断段里的前缀: 主出口恒为 "主出口", 其余带 id (与 UI chip 同口径)。 */
+private fun exitLabel(id: String): String = if (id == ExitId.DEFAULT) "主出口" else "出口 $id"
+
+/** 活动出口的诊断片段 (与改造前逐字一致: 连接数 · 流量 · 健康 · 失败/降级计数)。 */
+private fun TunnelManager.ActiveExit.renderActiveExit(): String =
+    buildString {
+        append("${exitLabel(id)}($serverHost): ${plugin.activeConnections} 连")
+        plugin.sessionTraffic?.let {
+            append(" · ↑${DataPlaneSnapshot.bytesText(it.upBytes)} ↓${DataPlaneSnapshot.bytesText(it.downBytes)}")
+        }
+        append(" · $health")
+        if (failTotal > 0) append(" · 失败 $failTotal")
+        if (degradeTotal > 0) append(" · 降级 $degradeTotal")
+    }
+
+/** 失败出口的诊断片段: 无插件, 所以只有 0 连接 + 失败状态 + 原因 (截断到一行有界)。 */
+private fun TunnelManager.ExitSnapshot.renderFailedExit(): String {
+    val reason =
+        lastError
+            .ifBlank { "启动失败" }
+            .let { if (it.length <= MAX_EXIT_ERROR_CHARS) it else it.take(MAX_EXIT_ERROR_CHARS) + "…" }
+    return "${exitLabel(id)}($serverHost): 0 连 · $health · 失败 $failTotal · $reason"
 }
 
 /**

@@ -4,6 +4,7 @@ import android.util.Log
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.tunnel.TargetEof
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,6 +30,9 @@ private const val THROTTLE_KEY_CONN_LIMIT = "本地代理连接数超限"
 
 /** 全出口共享预算耗尽的节流日志键。 */
 private const val THROTTLE_KEY_CONN_BUDGET = "本地代理连接预算已满"
+
+/** onClosed 清理步骤失败的节流日志键 (静态前缀, 不随异常细节变化)。 */
+private const val THROTTLE_KEY_CONN_CLOSE_FAILURE = "本地代理连接关闭异常"
 
 /**
  * loopback 接收缓冲 (本栈上行 → 本地 SOCKS)。与 TcpStateMachine 的 512KB 通告窗口配套:
@@ -321,14 +325,18 @@ class Socks5ProxyServer
                     sshChannelFactory = sshChannelFactory,
                     sshIoDispatcher = sshIoDispatcher,
                     onClosed = { upBytes, downBytes ->
-                        connections.remove(connectionId.toInt())
-                        removeTunCallback(clientPort)
-                        removeTargetEofCallback(clientPort)
-                        // 预算**恰好**在这里归还一次: close() 有 state==Closed 占位, onClosed 只会跑一次。
-                        // budgetHeld 兜住"没 acquire 就关闭"的路径 (预算拒绝), 否则会凭空放大容量。
-                        if (budgetHeld.compareAndSet(true, false)) budget?.release()
-                        totalUpCounter.addAndGet(upBytes)
-                        totalDownCounter.addAndGet(downBytes)
+                        handleConnectionClosed(
+                            connectionId = connectionId.toInt(),
+                            budgetHeld = budgetHeld,
+                            upBytes = upBytes,
+                            downBytes = downBytes,
+                            removeSteps =
+                                listOf(
+                                    { connections.remove(connectionId.toInt()) },
+                                    { removeTunCallback(clientPort) },
+                                    { removeTargetEofCallback(clientPort) },
+                                ),
+                        )
                     },
                     ipToDomainLookup = { dnsInterceptor.lookupDomain(it) },
                     expectedAuth = expectedAuth,
@@ -370,6 +378,69 @@ class Socks5ProxyServer
                 Log.w("Socks5Proxy", "register connection $connectionId failed: ${e.message}")
                 connection.close()
             }
+        }
+
+        /**
+         * `onClosed` 的执行体: 每个清理步骤独立执行, **预算归还永远执行**,
+         * 失败汇总成一条节流 WARNING。
+         *
+         * 为什么不能顺序直写: [Socks5Connection.close] 只保证 `onClosed` 被调用,
+         * 不保证它内部某一步抛异常后还会继续。连接表/回调表摘除任一步失败,
+         * 后面的 `budget.release()` 就会被跳过, 全出口共享预算随之永久少一格,
+         * 直到会话结束。
+         * 口径与 [Socks5Connection.close] 的 `runStep` 一致: 非取消异常只记录,
+         * 全部步骤 (含归还) 跑完后汇总一行; `CancellationException` 记录第一个,
+         * 其余步骤照跑, 最后**原样重抛** (取消不是清理失败, 绝不能被吞掉)。
+         *
+         * 预算**恰好**归还一次: `close()` 有 `state == Closed` 占位, `onClosed` 只会跑一次;
+         * `budgetHeld` 的 CAS 兜住"没 acquire 就关闭"的路径 (预算拒绝) 与重复调用,
+         * 否则会凭空放大容量。
+         *
+         * [removeSteps] 是连接级摘除动作 (连接表 + 两个回调表), 注入点只为单测能确定性地
+         * 让某一步抛异常; 生产调用点见 [handleAccept]。
+         */
+        internal fun handleConnectionClosed(
+            connectionId: Int,
+            budgetHeld: AtomicBoolean,
+            upBytes: Long,
+            downBytes: Long,
+            removeSteps: List<() -> Unit>,
+        ) {
+            var firstCancellation: CancellationException? = null
+            val failures = mutableListOf<Throwable>()
+
+            fun runStep(step: () -> Unit) {
+                try {
+                    step()
+                } catch (e: CancellationException) {
+                    if (firstCancellation == null) firstCancellation = e
+                } catch (e: Exception) {
+                    failures.add(e)
+                }
+            }
+
+            removeSteps.forEach { runStep(it) }
+
+            // 预算是全出口共享资源: 归还放在所有摘除之后且自身也受 runStep 保护,
+            // 前面任何一步失败都不会跳过它; CAS 保证重复调用不再递减。
+            runStep { if (budgetHeld.compareAndSet(true, false)) budget?.release() }
+            runStep { totalUpCounter.addAndGet(upBytes) }
+            runStep { totalDownCounter.addAndGet(downBytes) }
+
+            if (failures.isNotEmpty()) {
+                try {
+                    VpnController.appLogThrottled(
+                        "$THROTTLE_KEY_CONN_CLOSE_FAILURE · conn=$connectionId — " +
+                            "${failures.size} 个清理步骤失败 (其余步骤与预算归还已执行): " +
+                            failures.joinToString("; ") { "${it::class.simpleName}: ${it.message}" },
+                        level = LogLevel.WARNING,
+                        throttleKey = THROTTLE_KEY_CONN_CLOSE_FAILURE,
+                    )
+                } catch (_: Exception) {
+                    // 日志本身失败不能挡住下面取消的重抛
+                }
+            }
+            firstCancellation?.let { throw it }
         }
 
         private fun handleRead(key: SelectionKey) {

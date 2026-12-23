@@ -15,7 +15,7 @@
 | N2 | UI / ViewModel 测试 | `2026-12-23-ui-viewmodel-test-plan.md` | 16 个 ViewModel 及其抽出的纯函数协作者 | P0 5 / P1 7 / P2 4; ui.viewmodel 4.98%; Compose 屏幕测试明确不做 (§5) | VM 用例; seam S1/S2/S3 |
 | N3 | 真机回归 | `2026-12-23-device-regression-plan.md` | 重构后的真机回归: 场景 D0–D13、证据包、出口判据 | 变更→风险映射 R1–R10; 最小冒烟 6 场 (30–60 min); 完整矩阵发版前; 清单缺口 G1–G14 | 跑什么 / 看什么 / 交什么; 最终权威 |
 | N4 | 暂缓问题三分流 | `2026-12-23-deferred-findings-triage.md` | handoff §3.4 的 7 条 + 静态审计遗留 | 5 条值得动作; #4 已收口; #7 won't fix; 首批 #2/#3/#5a | 每条修复方案、测试计划与 `file:line` 证据 |
-| N5 | 覆盖率棘轮 | `2026-12-23-coverage-ratchet-plan.md` | 基线策略、包目标、E0 排除口径、`--update` 流程 | 41.12% (实测); M1 已达成, M2 ≥9800 行待做; `--update` 仅三种情形 | 数字、口径与 `coverage-baseline.json` 的更新 |
+| N5 | 覆盖率棘轮 | `2026-12-23-coverage-ratchet-plan.md` | 基线策略、包目标、E0 排除口径、`--update` 流程 | 42.19% (实测); M1/M2 已达成, M3 ≥10897 行待做; `--update` 仅三种情形 | 数字、口径与 `coverage-baseline.json` 的更新 |
 | N6 | 集成 harness | `2026-12-23-integration-harness-plan.md` | 集成测试选型与最小 harness | 选 A (纯 JVM + 共享 fakes); 不引入 B–F; 骨架 5 个文件; 测试时长预算 ≤20s | `testing/` 夹具形态与迁移纪律 |
 | N7 | 复用收口 | `2026-12-23-reuse-consolidation-plan.md` | 三组重复实现: TargetEof / 网络快照映射 / 字节格式化 | A→C→B 顺序; **三组已于本批全部落地** (§2) | 每组的设计与验收 grep 判据 |
 
@@ -192,8 +192,8 @@ W2 是唯一改生产码的数据面流, W1/W3 只写测试; 若 W2 的 seam 失
 
 ### 测试数
 
-- 实际运行 `@Test` 计数: **1527** 条 (0 失败/0 跳过)。
-- `scripts/test-baseline.json` 已更新为 `min_tests: 1527`; 覆盖率整体 41.12% (`coverage-baseline.json` 已更新)。
+- 实际运行 `@Test` 计数: **1668** 条 (0 失败/0 跳过)。
+- `scripts/test-baseline.json` 已更新为 `min_tests: 1668`; 覆盖率整体 42.19% (`coverage-baseline.json` 已更新)。
 
 ### 结构门 (本批静态)
 
@@ -224,7 +224,7 @@ W2 是唯一改生产码的数据面流, W1/W3 只写测试; 若 W2 的 seam 失
 - [x] 两个 Python 结构门 `--strict` 0 命中。
 - [x] 本批六项与 #3 均有确定性单测在树中。
 - [x] M0 全绿 / 五道 Gradle 门 / mutation 23/23 (2026-12-23 实跑)。
-- [x] `min_tests` = 实跑值 1527; 覆盖率基线 41.12%。
+- [x] `min_tests` = 实跑值 1668; 覆盖率基线 42.19%。
 - [ ] M1 覆盖率目标与 `coverage-baseline.json`: 本批未重跑。
 - [ ] 真机最小冒烟 6 场与完整矩阵: 未执行。
 - [ ] N1 P0 / UI P0 断言清单: 用例已铺, 以官方执行为准。

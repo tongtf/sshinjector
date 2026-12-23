@@ -16,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -216,28 +217,37 @@ internal class VpnHealthProbeRunner(
         lastReportedStep = null
     }
 
-    /**
-     * 出口 IP 取证 (会话级, 成功一次即停): 单飞 + 配额 + 代际三重闸门。
-     *
-     * 1. **单飞** ([exitIpFetchInFlight]): 周期探测与事件触发探测并发时只有一轮真正发请求;
-     * 2. **配额** ([reserveExitIpFetchAttempt]): 端点全不可达时不无限重试, 最多
-     *    [MAX_EXIT_IP_FETCH_ATTEMPTS] 轮;
-     * 3. **代际** ([exitIpSessionGeneration]): 回写结果前复查会话是否已切换 —— 旧会话的
-     *    在飞请求不能把出口 IP 写进新会话。
-     *
-     * 调用点已确认探测成功; 本函数自身不抛异常 (fetchExitIp 内部已兜底), 失败只记 INFO。
-     */
+    /** 出口 IP 取证 (会话级, 成功一次即停): 闸门核心见 [fetchExitIpGuarded]。 */
     private suspend fun fetchExitIpIfNeeded(prober: ConnectivityProber) {
-        if (vpnController.vpnState.value.exitIp != null) return
-        if (!exitIpFetchInFlight.compareAndSet(0, 1)) return
+        fetchExitIpGuarded { prober.fetchExitIp() }
+    }
+
+    /**
+     * 出口 IP 取证的闸门核心 (internal: 同包测试用假 fetch 确定性覆盖并发不变量)。
+     *
+     * 1. **单飞** ([exitIpFetchInFlight]): 周期探测与事件触发探测并发时只有一轮真正发请求,
+     *    抢占失败的调用直接返回 null (由在途那轮写结果);
+     * 2. **配额** ([reserveExitIpFetchAttempt]): 端点全不可达时不无限重试, 每会话最多
+     *    [MAX_EXIT_IP_FETCH_ATTEMPTS] 轮; 一次调用最多消耗一轮 (fetch 失败也只一轮);
+     * 3. **代际** ([exitIpSessionGeneration]): fetch 前后各复查一次会话是否已切换 —— 旧会话的
+     *    在飞请求既不能把出口 IP 写进新会话, 也不能记成新会话的失败。
+     *
+     * 成功时经 [VpnController.reportExitIp] 写入会话状态; 最后一轮失败写一条 INFO。
+     * 调用点已确认探测成功; 本函数自身不抛异常 (fetchExitIp 内部已兜底), 失败只记 INFO。
+     *
+     * @return fetch 的结果; 被单飞/配额/代际拒绝或结果已过期时为 null。
+     */
+    internal suspend fun fetchExitIpGuarded(fetch: suspend () -> String?): String? {
+        if (vpnController.vpnState.value.exitIp != null) return null
+        if (!exitIpFetchInFlight.compareAndSet(0, 1)) return null
         try {
             val generation = exitIpSessionGeneration.get()
             val attempt = reserveExitIpFetchAttempt()
             // 配额可能落在"会话已切换"之后 (否则会白白消耗新会话的一轮): 再复查一次代际
-            if (attempt <= 0 || generation != exitIpSessionGeneration.get()) return
-            val exitIp = prober.fetchExitIp()
+            if (attempt <= 0 || generation != exitIpSessionGeneration.get()) return null
+            val exitIp = fetch()
             // 会话已切换 (断开/重连): 结果属于上一个会话, 丢弃 (也不能写失败日志)
-            if (generation != exitIpSessionGeneration.get()) return
+            if (generation != exitIpSessionGeneration.get()) return null
             if (exitIp != null) {
                 // 单飞保证这里通常仍为 null; 复查一次防"事件探测刚落库"的竞态覆盖
                 if (vpnController.vpnState.value.exitIp == null) {
@@ -251,6 +261,7 @@ internal class VpnHealthProbeRunner(
                     LogLevel.INFO,
                 )
             }
+            return exitIp
         } finally {
             exitIpFetchInFlight.set(0)
         }
@@ -268,25 +279,139 @@ internal class VpnHealthProbeRunner(
         }
     }
 
-    /** 连接期失败 → 步骤归因 (spec D4): 按异常消息映射, 与运行期探测共用 HealthStep。 */
+    /**
+     * 连接期失败 → 步骤归因 (spec D4): 按异常消息映射, 与运行期探测共用 HealthStep。
+     *
+     * 纯函数、大小写不敏感的**子串**匹配 (只看传入的这一条消息; 异常链请用 [Throwable] 重载)。
+     * 判定顺序 = 先具体后一般, 先命中先返回:
+     *
+     * 1. **AUTH** — 认证失败短语 (歧义短语还要认证上下文, 见 [isAuthFailure]);
+     * 2. **TUNNEL** — 含 `tunnel`。**必须排在 TUN 之前**: `"tunnel"` 自身含 `"tun"`,
+     *    顺序反过来隧道层失败会被永久误归成 TUN;
+     * 3. **TUN** — 含 `establish` / `interface` / `tun`;
+     * 4. **PROXY** — 本地代理相关 (见 [isLocalProxyFailure]);
+     * 5. **DNS** — 含 `dns`;
+     * 6. **SSH** 兜底 (未知失败绝不吞掉)。
+     *
+     * 可达步骤: SSH / AUTH / TUN / TUNNEL / PROXY / DNS。
+     * 不可达步骤: REMOTE (远端目标类失败由运行期探测或 RST 归因, 连接期消息没有可靠信号)、
+     * FORWARD (只由分阶段健康计数产生)。
+     */
     fun mapConnectFailureToStep(message: String?): HealthStep {
         val m = message ?: return HealthStep.SSH
         return when {
-            m.contains("Auth fail", ignoreCase = true) -> HealthStep.AUTH
+            isAuthFailure(m) -> HealthStep.AUTH
+            m.contains("tunnel", ignoreCase = true) -> HealthStep.TUNNEL
             m.contains("establish", ignoreCase = true) ||
                 m.contains("interface", ignoreCase = true) ||
                 m.contains("tun", ignoreCase = true) -> HealthStep.TUN
-            m.contains("proxy", ignoreCase = true) ||
-                m.contains("socks", ignoreCase = true) ||
-                m.contains("in use", ignoreCase = true) ->
-                HealthStep.PROXY
+            isLocalProxyFailure(m) -> HealthStep.PROXY
             m.contains("dns", ignoreCase = true) -> HealthStep.DNS
             else -> HealthStep.SSH
         }
     }
 
+    /**
+     * [Throwable] 重载: 先把 cause 链拼成一条消息 ([describeFailureChain]) 再走 [mapConnectFailureToStep]。
+     * 包装异常 (如 `RuntimeException("connect failed", JSchException("Auth fail"))`) 的根因文案
+     * 因此不会丢; String 重载保持原语义 (只看传入文本)。
+     */
+    fun mapConnectFailureToStep(error: Throwable?): HealthStep = mapConnectFailureToStep(describeFailureChain(error))
+
+    /**
+     * 拼接异常链消息 (自身 → cause → …): 跳过空消息与相邻重复, `" | "` 分隔,
+     * 最多 [MAX_CAUSE_DEPTH] 层并按身份去重防环。null = 链上没有任何消息。
+     */
+    internal fun describeFailureChain(error: Throwable?): String? {
+        if (error == null) return null
+        val messages = mutableListOf<String>()
+        val seen = IdentityHashMap<Throwable, Boolean>()
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < MAX_CAUSE_DEPTH) {
+            if (seen.put(current, true) != null) break // cause 环: 重复访问同一异常即停
+            val text = current.message
+            if (!text.isNullOrBlank() && messages.lastOrNull() != text) messages += text
+            current = current.cause
+            depth++
+        }
+        return if (messages.isEmpty()) null else messages.joinToString(CAUSE_CHAIN_SEPARATOR)
+    }
+
+    /**
+     * AUTH 判定: **歧义短语要认证上下文**。
+     *
+     * - `auth fail` / `auth cancel` / `authentication failed` / `userauth fail` 只出现在认证路径,
+     *   直接归 AUTH (JSch 的固定短语);
+     * - `permission denied` 与文件/系统权限错误同形 (`SecurityException: Permission denied`),
+     *   只有同一消息里出现认证上下文词 ([hasAuthContext]) 才归 AUTH, 否则交给后续分支
+     *   (最终多为 SSH 兜底) —— 这条就是"不把文件权限错误当认证失败"的界线。
+     */
+    private fun isAuthFailure(message: String): Boolean =
+        AUTH_FAILURE_PHRASES.any { message.contains(it, ignoreCase = true) } ||
+            (message.contains("permission denied", ignoreCase = true) && hasAuthContext(message))
+
+    /**
+     * 认证上下文词 (`ssh` / `auth` / `publickey` / `password`) 按**词边界**匹配:
+     * 路径里的 `sshinjector`、`authorized_keys` 不算上下文, 而
+     * `Permission denied (publickey,password).` 与 `ssh: Permission denied` 算。
+     */
+    private fun hasAuthContext(message: String): Boolean = AUTH_CONTEXT_TOKENS.any { containsToken(message, it) }
+
+    /** [token] 是否作为独立词出现 (前后都不是字母/数字, 大小写不敏感)。 */
+    private fun containsToken(
+        message: String,
+        token: String,
+    ): Boolean {
+        var index = message.indexOf(token, ignoreCase = true)
+        while (index >= 0) {
+            val before = if (index > 0) message[index - 1] else null
+            val afterIndex = index + token.length
+            val after = if (afterIndex < message.length) message[afterIndex] else null
+            val startOk = before == null || !before.isLetterOrDigit()
+            val endOk = after == null || !after.isLetterOrDigit()
+            if (startOk && endOk) return true
+            index = message.indexOf(token, index + 1, ignoreCase = true)
+        }
+        return false
+    }
+
+    /**
+     * PROXY 判定: 本地 SOCKS 代理相关失败。
+     *
+     * - `proxy` / `socks` / `in use`: 代理启动失败或端口占用 (`Address already in use`);
+     * - `connection refused` **且**引用回环/本地代理 ([referencesLocalProxy]): 连不上本地监听
+     *   = 代理没起来; 没有回环线索的 `Connection refused` 仍归 SSH 兜底 (远端端口拒绝)。
+     */
+    private fun isLocalProxyFailure(message: String): Boolean =
+        message.contains("proxy", ignoreCase = true) ||
+            message.contains("socks", ignoreCase = true) ||
+            message.contains("in use", ignoreCase = true) ||
+            (message.contains("connection refused", ignoreCase = true) && referencesLocalProxy(message))
+
+    /** 回环 / 本地代理标志 (127.0.0.1 / localhost / socks / proxy)。 */
+    @Suppress("ktlint:standard:function-signature") // 单行签名 + 长表达式: 两条规则互斥
+    private fun referencesLocalProxy(message: String): Boolean =
+        LOCAL_PROXY_MARKERS.any { message.contains(it, ignoreCase = true) }
+
     private companion object {
         private const val HEALTH_PROBE_INTERVAL_MS = 15_000L
         private const val MAX_EXIT_IP_FETCH_ATTEMPTS = 2
+
+        /** [describeFailureChain] 最多拼接的 cause 层数 (防深链/病态链)。 */
+        private const val MAX_CAUSE_DEPTH = 8
+
+        /** 异常链消息分隔符。 */
+        private const val CAUSE_CHAIN_SEPARATOR = " | "
+
+        /** 只出现在认证路径的固定短语 (大小写不敏感)。 */
+        private val AUTH_FAILURE_PHRASES =
+            listOf("auth fail", "auth cancel", "authentication failed", "userauth fail")
+
+        /** `permission denied` 的认证上下文词 (按词边界匹配, 见 [containsToken])。 */
+        private val AUTH_CONTEXT_TOKENS = listOf("ssh", "auth", "publickey", "password")
+
+        /** 指代本地 SOCKS 代理/回环地址的标志。 */
+        private val LOCAL_PROXY_MARKERS = listOf("127.0.0.1", "localhost", "socks", "proxy")
     }
 }

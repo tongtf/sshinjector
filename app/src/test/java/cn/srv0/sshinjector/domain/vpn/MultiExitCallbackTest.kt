@@ -1,17 +1,15 @@
 package cn.srv0.sshinjector.domain.vpn
 
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
+import cn.srv0.sshinjector.testing.TcpStateMachineFixture
+import cn.srv0.sshinjector.testing.awaitUntil
+import org.junit.After
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.mockito.kotlin.mock
-import org.mockito.kotlin.whenever
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * C-2: 回程回调必须记在**连接**上, 不是机器级字段。
@@ -23,25 +21,32 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 多出口之前只有一条出口, 两种后果都不可见 —— 这个用例就是为了让它在单出口下也能复现。
  */
 class MultiExitCallbackTest {
+    private val fixture = TcpStateMachineFixture()
     private val clientIp = InetAddress.getByName("10.0.0.2")
     private val serverIp = InetAddress.getByName("93.184.216.34")
+
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
 
     @Test
     fun `closing one connection removes callbacks only from its own exit`() {
         val server = FakeSocksServer()
         val exitA = FakeSocksPlugin(server.port)
         val exitB = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(exitA, exitB, tunPackets)
+        // 每条新连接取一次插件: 第一次 A, 之后 B
+        fixture.stubActiveOrFallback(exitA, exitB)
+        val sm = fixture.newStateMachine()
 
         try {
             // 两条连接先后建立: 第一次拿出口 A, 第二次拿出口 B
             sendSyn(sm, srcPort = 41000)
             sendSyn(sm, srcPort = 41001)
 
-            assertTrue("出口 A 必须收到回调注册", awaitUntil { exitA.tunCallback != null })
-            assertTrue("出口 B 必须收到回调注册", awaitUntil { exitB.tunCallback != null })
-            assertTrue("两条连接都必须走到 CONNECT", awaitUntil { server.accepted.get() == 2 })
+            awaitUntil(5_000, "出口 A 必须收到回调注册") { exitA.tunCallback != null }
+            awaitUntil(5_000, "出口 B 必须收到回调注册") { exitB.tunCallback != null }
+            awaitUntil(5_000, "两条连接都必须走到 CONNECT") { server.accepted.get() == 2 }
 
             // 关掉**第一条**连接。
             //
@@ -51,10 +56,9 @@ class MultiExitCallbackTest {
             // 旧实现 (机器级字段) 无论谁先谁后都会把另一条出口的回调一起摘掉。
             sendFinAck(sm, srcPort = 41000)
 
-            assertTrue(
-                "关闭连接 1 必须摘掉它自己那条出口的回调",
-                awaitUntil { exitA.removedPorts.isNotEmpty() || exitB.removedPorts.isNotEmpty() },
-            )
+            awaitUntil(5_000, "关闭连接 1 必须摘掉它自己那条出口的回调") {
+                exitA.removedPorts.isNotEmpty() || exitB.removedPorts.isNotEmpty()
+            }
             val firstExit = if (exitA.removedPorts.isNotEmpty()) exitA else exitB
             val otherExit = if (firstExit === exitA) exitB else exitA
             assertNull("被关闭连接所属出口的回调必须清掉", firstExit.tunCallback)
@@ -66,27 +70,11 @@ class MultiExitCallbackTest {
 
             // 再关掉第二条: 这次才轮到另一条出口
             sendFinAck(sm, srcPort = 41001)
-            assertTrue("关闭连接 2 必须摘掉另一条出口的回调", awaitUntil { otherExit.removedPorts.isNotEmpty() })
+            awaitUntil(5_000, "关闭连接 2 必须摘掉另一条出口的回调") { otherExit.removedPorts.isNotEmpty() }
             assertNull(otherExit.tunCallback)
         } finally {
             server.close()
         }
-    }
-
-    private fun newStateMachine(
-        first: TunnelPlugin,
-        second: TunnelPlugin,
-        tunPackets: CopyOnWriteArrayList<ByteArray>,
-    ): TcpStateMachine {
-        val tunnelManager = mock<TunnelManager>()
-        // 每条新连接取一次插件: 第一次 A, 之后 B
-        whenever(tunnelManager.getActiveOrFallback()).thenReturn(first, second)
-        return TcpStateMachine(
-            tunnelManager,
-            { tunSinkOf { p: ByteArray -> tunPackets.add(p) } },
-            PacketStats(),
-            SshIoDispatcher(),
-        )
     }
 
     private fun sendSyn(
@@ -109,18 +97,6 @@ class MultiExitCallbackTest {
             ByteBuffer.wrap(pkt).order(ByteOrder.BIG_ENDIAN),
             IpPacketParser.ParsedPacket(clientIp, serverIp, 6, 0, pkt.size),
         )
-    }
-
-    private fun awaitUntil(
-        timeoutMs: Long = 5000,
-        cond: () -> Boolean,
-    ): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (cond()) return true
-            Thread.sleep(20)
-        }
-        return cond()
     }
 
     private fun buildTcpPacket(

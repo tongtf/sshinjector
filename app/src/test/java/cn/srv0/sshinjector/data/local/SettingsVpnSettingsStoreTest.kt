@@ -10,6 +10,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyBlocking
 import org.mockito.kotlin.verifyNoMoreInteractions
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * B2 适配器 [SettingsVpnSettingsStore] 的委托契约。
@@ -141,7 +142,7 @@ class SettingsVpnSettingsStoreTest {
 
     @Test
     fun `setCategoryPercents forwards the non empty csv unchanged`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsVpnSettingsStore(settings)
 
@@ -153,7 +154,7 @@ class SettingsVpnSettingsStoreTest {
 
     @Test
     fun `setCategoryPercents forwards the empty string unchanged`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsVpnSettingsStore(settings)
 

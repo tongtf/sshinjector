@@ -10,6 +10,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * N1-01: [VpnReconnectScheduler] 的调度契约 (L2, 只替换 scope 与四个边界 lambda)。
@@ -28,7 +29,7 @@ import org.junit.Test
 class VpnReconnectSchedulerTest {
     @Test
     fun `earlier reconnect request replaces a later deadline`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val harness = Harness(backgroundScope)
             harness.scheduler.scheduleReconnect(2000)
             harness.scheduler.scheduleReconnect(500)
@@ -47,7 +48,7 @@ class VpnReconnectSchedulerTest {
 
     @Test
     fun `later reconnect request never pushes an existing deadline out`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val harness = Harness(backgroundScope)
             harness.scheduler.scheduleReconnect(500)
             harness.scheduler.scheduleReconnect(2000)
@@ -61,7 +62,7 @@ class VpnReconnectSchedulerTest {
 
     @Test
     fun `cancel leaves no job behind and clears the deadline`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val harness = Harness(backgroundScope)
             harness.scheduler.scheduleReconnect(2000)
             harness.scheduler.cancelPendingReconnect()
@@ -81,7 +82,7 @@ class VpnReconnectSchedulerTest {
 
     @Test
     fun `reconnect gate is checked when the debounce fires`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val harness = Harness(backgroundScope)
             harness.scheduler.scheduleReconnect(100)
             harness.canReconnect = false
@@ -101,7 +102,7 @@ class VpnReconnectSchedulerTest {
 
     @Test
     fun `pending switch is handed back exactly once when reconnect finishes`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val harness = Harness(backgroundScope)
             val first = serverConfig("first")
             val second = serverConfig("second")
@@ -125,7 +126,7 @@ class VpnReconnectSchedulerTest {
 
     @Test
     fun `user disconnect drops a queued switch`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val harness = Harness(backgroundScope)
             val target = serverConfig("target")
             assertTrue(harness.scheduler.tryBeginReconnect())
@@ -138,7 +139,7 @@ class VpnReconnectSchedulerTest {
 
     @Test
     fun `pool fail retry is deduplicated and fires after the backoff window`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val harness = Harness(backgroundScope)
             harness.scheduler.schedulePoolFailReconnectRetry(1000)
             harness.scheduler.schedulePoolFailReconnectRetry(1000)
@@ -165,7 +166,7 @@ class VpnReconnectSchedulerTest {
 
     @Test
     fun `pool fail retry re-checks its preconditions at fire time`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val harness = Harness(backgroundScope)
 
             harness.server = null
@@ -194,7 +195,7 @@ class VpnReconnectSchedulerTest {
 
     @Test
     fun `cancelPoolFailRetry prevents the deferred retry`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val harness = Harness(backgroundScope)
             harness.scheduler.schedulePoolFailReconnectRetry(1000)
             harness.scheduler.cancelPoolFailRetry()

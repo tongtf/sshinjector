@@ -1,6 +1,8 @@
 package cn.srv0.sshinjector.data.remote.tunnel
 
+import androidx.annotation.VisibleForTesting
 import cn.srv0.sshinjector.data.local.dao.ServerDao
+import cn.srv0.sshinjector.data.remote.ssh.HostKeyTrustCoordinator
 import cn.srv0.sshinjector.data.remote.ssh.JschSshClient
 import cn.srv0.sshinjector.data.remote.ssh.KnownHostsManager
 import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
@@ -48,6 +50,14 @@ class Socks5TunnelPluginFactory
         private val sshIoDispatcher: SshIoDispatcher,
         private val budgetHolder: ConnectionBudgetHolder,
         private val resourceLimits: cn.srv0.sshinjector.domain.vpn.ResourceLimits,
+        /**
+         * 首次主机密钥信任协调器 (进程级单例, 由 `HostKeyTrustModule` 提供)。
+         *
+         * 附加出口也必须拿到**同一个**实例: 每个出口各建一个会让同一台服务器按出口重复弹窗,
+         * 并发 KEX 的两把不同主机密钥也会被分别确认, 而不是判成 CONFLICT。
+         * 默认 null 只服务单测; null 时行为与接线前完全一致 (未知主机 fail closed)。
+         */
+        private val hostKeyTrust: HostKeyTrustCoordinator? = null,
     ) : TunnelPluginFactory {
         override val protocolId = "socks5"
 
@@ -55,14 +65,7 @@ class Socks5TunnelPluginFactory
             exitId: String,
             label: String,
         ): TunnelPlugin {
-            val client =
-                if (exitId == DEFAULT_EXIT_ID) {
-                    primaryClient
-                } else {
-                    // 附加出口必须有自己的池 (3 条会话), 否则出口之间没有任何隔离。
-                    // `exitLabel` 让它的池失败日志降 WARNING 并指明出口 (C-5)。
-                    JschSshClient(keyManager, knownHosts, serverDao, resourceLimits).also { it.exitLabel = exitId }
-                }
+            val client = clientFor(exitId)
             return Socks5TunnelPlugin(
                 client = client,
                 dnsInterceptor = dnsInterceptor,
@@ -73,6 +76,24 @@ class Socks5TunnelPluginFactory
                 label = label,
             )
         }
+
+        /**
+         * 按出口选择 SSH 客户端: 主出口复用 Hilt 单例, 附加出口新建独立池。
+         *
+         * `@VisibleForTesting internal` 是最小可测缝隙: `Socks5TunnelPlugin.client` 是私有的,
+         * 单测只能经这里断言"附加出口的客户端拿到了同一个 [hostKeyTrust]" ([create] 也走它)。
+         */
+        @VisibleForTesting
+        internal fun clientFor(exitId: String): JschSshClient =
+            if (exitId == DEFAULT_EXIT_ID) {
+                primaryClient
+            } else {
+                // 附加出口必须有自己的池 (3 条会话), 否则出口之间没有任何隔离。
+                // `exitLabel` 让它的池失败日志降 WARNING 并指明出口 (C-5)。
+                // hostKeyTrust 透传进程级单例: 各出口各建一个会让确认与 CONFLICT 判定都按出口分裂。
+                JschSshClient(keyManager, knownHosts, serverDao, resourceLimits, hostKeyTrust)
+                    .also { it.exitLabel = exitId }
+            }
 
         private companion object {
             const val DEFAULT_EXIT_ID = "default"

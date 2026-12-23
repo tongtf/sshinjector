@@ -6,7 +6,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
-import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.ConnectionStats
@@ -22,11 +21,10 @@ import cn.srv0.sshinjector.domain.vpn.DNS_MODE_DOMAIN_SPLIT
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_REMOTE
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.testing.MainDispatcherRule
+import cn.srv0.sshinjector.testing.awaitMainQueueUntil
+import cn.srv0.sshinjector.testing.cancelAndDrain
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
@@ -34,8 +32,6 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -99,7 +95,7 @@ class MainViewModelActionsTest {
                 assertEquals("Connecting", fixture.ui.serverConnectionStatus[7L])
                 assertNull("权限已授予时没有待处理的连接 id", fixture.ui.pendingConnectServerId)
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -120,7 +116,7 @@ class MainViewModelActionsTest {
                 verify(fixture.context, never()).startForegroundService(any())
                 assertEquals("Connected", fixture.ui.serverConnectionStatus[7L])
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -145,7 +141,7 @@ class MainViewModelActionsTest {
                     ) { "启动失败必须留下 WARNING: ${AppLogHub.logFlow.replayCache}" }
                 assertTrue("细节必须带异常信息: ${warning.message}", warning.message.contains("fgs quota"))
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -177,7 +173,7 @@ class MainViewModelActionsTest {
                 verify(fixture.context, times(1)).startForegroundService(any())
             } finally {
                 mocked.close()
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -200,7 +196,7 @@ class MainViewModelActionsTest {
                 assertNull(fixture.ui.pendingConnectServerId)
                 assertNull("取消授权必须收回该行的乐观 Connecting", fixture.ui.serverConnectionStatus[4L])
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -227,7 +223,7 @@ class MainViewModelActionsTest {
                 // 状态仍是 Disconnecting → 必须走强制断开兜底
                 verify(fixture.context, times(2)).startService(any())
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -245,7 +241,7 @@ class MainViewModelActionsTest {
 
                 verify(fixture.context, times(1)).startService(any())
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -273,7 +269,7 @@ class MainViewModelActionsTest {
                 // 请求没送出去时不得再排 3s 兜底
                 verify(fixture.context, times(1)).startService(any())
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -311,7 +307,7 @@ class MainViewModelActionsTest {
                 // 第二次读到已激活 → 走取消默认
                 verify(fixture.serverRepository, times(1)).deactivateAllServers()
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -339,7 +335,7 @@ class MainViewModelActionsTest {
                 assertEquals(0L, fixture.ui.defaultServerId)
                 assertFalse(fixture.ui.hasDefaultServer)
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -352,7 +348,9 @@ class MainViewModelActionsTest {
             try {
                 // init 的 loadNetworkInfo 也写同一组字段: 先等它落地再改输入,
                 // 否则分不清是谁写的
-                runMainUntil { fixture.ui.deviceIpv4 != "-" }
+                awaitMainQueueUntil(description = "init 的 loadNetworkInfo 落地 (deviceIpv4)") {
+                    fixture.ui.deviceIpv4 != "-"
+                }
                 val network: Network = mock()
                 val caps: NetworkCapabilities =
                     mock { on { hasTransport(NetworkCapabilities.TRANSPORT_VPN) } doReturn true }
@@ -362,7 +360,7 @@ class MainViewModelActionsTest {
 
                 fixture.viewModel.refreshNetworkInfo()
                 runCurrent()
-                runMainUntil {
+                awaitMainQueueUntil(description = "refreshNetworkInfo 映射网络详情与 DNS 模式") {
                     val ui = fixture.ui
                     ui.networkDetail == "VPN" && ui.dnsModeValue == DNS_MODE_WHITELIST
                 }
@@ -381,7 +379,7 @@ class MainViewModelActionsTest {
                     ui.deviceIpv6 == "---" || ui.deviceIpv6.contains(":"),
                 )
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
@@ -390,12 +388,16 @@ class MainViewModelActionsTest {
         runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             try {
-                runMainUntil { fixture.ui.deviceIpv4 != "-" }
+                awaitMainQueueUntil(description = "init 的 loadNetworkInfo 落地 (deviceIpv4)") {
+                    fixture.ui.deviceIpv4 != "-"
+                }
                 fixture.dnsModeValue = DNS_MODE_DOMAIN_SPLIT
 
                 fixture.viewModel.refreshNetworkInfo()
                 runCurrent()
-                runMainUntil { fixture.ui.dnsModeValue == DNS_MODE_DOMAIN_SPLIT }
+                awaitMainQueueUntil(description = "refreshNetworkInfo 写入域名分流 DNS 模式") {
+                    fixture.ui.dnsModeValue == DNS_MODE_DOMAIN_SPLIT
+                }
 
                 assertEquals(
                     "没有活动网络时详情必须是安全占位符, 而不是崩溃",
@@ -403,44 +405,11 @@ class MainViewModelActionsTest {
                     fixture.ui.networkDetail,
                 )
             } finally {
-                fixture.viewModel.cancelAndDrain()
+                fixture.viewModel.cancelAndDrain(timeoutMs = SCOPE_DRAIN_TIMEOUT_MS)
             }
         }
 
     // ---------------------------------------------------------------- harness
-
-    /**
-     * 有界地推进 Main 队列直到 [condition] 成立。
-     *
-     * `loadNetworkInfo`/`refreshNetworkInfo` 里有一段真实的 `withContext(Dispatchers.IO)`
-     * (NetworkInterface/系统服务查询), 测试调度器管不到那条线程: IO 段结束后它把续体投回
-     * Main 队列, 只能"跑当前队列 + 让出 CPU"等它。**不能用 `advanceUntilIdle`**:
-     * init 里的 while(true) 轮询会让它永不返回。
-     */
-    private fun TestScope.runMainUntil(
-        timeoutMs: Long = 5_000,
-        condition: () -> Boolean,
-    ) {
-        val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000
-        while (!condition()) {
-            check(System.nanoTime() < deadlineNs) { "Main 队列在 ${timeoutMs}ms 内没有推进到预期状态" }
-            runCurrent()
-            Thread.yield()
-        }
-        runCurrent()
-    }
-
-    /**
-     * 取消 ViewModel 作用域并等子协程收敛 (仓库既有约定): 只 cancel 不 join 会让在途续体
-     * 落到下个用例 `resetMain()` 之后。超时必须按真实时间计, 所以 join 放在 Default 上。
-     */
-    private suspend fun MainViewModel.cancelAndDrain() {
-        viewModelScope.cancel()
-        val job = viewModelScope.coroutineContext[Job] ?: return
-        withContext(Dispatchers.Default) {
-            withTimeout(SCOPE_DRAIN_TIMEOUT_MS) { job.join() }
-        }
-    }
 
     /**
      * MainViewModel 的最小构造基座。

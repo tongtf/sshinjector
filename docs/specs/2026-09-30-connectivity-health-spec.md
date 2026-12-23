@@ -16,7 +16,7 @@
 | D1 | 探测端点 | 默认 `http://www.msftconnecttest.com/connecttest.txt`（**2026-10-26**: 旧默认 gstatic 在中国家宽/国内节点上 TCP 被墙, 会把健康探测误判为失败; NCSI 境内外出口都可达）, **可配置**（SettingsDataStore 全局 `probeUrl`，null=默认）；收到任意 HTTP 响应状态行（204/200/3xx…）= 端到端可用 |
 | D2 | 节奏 | 15s 周期 + 事件触发（连接成功/网络切换/解锁/重连成功）；**连败 2 次降级，1 次成功恢复** |
 | D3 | 失败处置 | **仅显示**；自动重连继续走既有钩子（解锁/网络切换/keepAlive），不因探测失败杀连接 |
-| D4 | 连接阶段归因 | 要，统一步骤枚举；复用 `lastError`/异常消息映射 |
+| D4 | 连接阶段归因 | 要，统一步骤枚举；复用 `lastError`/异常链映射（首版只看异常消息，现由 `Throwable` 重载拼接 cause 链后按固定优先级表判定，见「SshVpnService 集成」） |
 
 ## 模型
 
@@ -52,7 +52,7 @@ UI 映射：`Connected && verified && failedStep==null` → 已连接；`Connect
 - 连接成功（含 reconnect）→ `verified=false` + 立即探测 + 启动 15s 循环（`healthJob`，disconnect 时 cancel）
 - 事件触发重探测：网络切换 callback、`ACTION_USER_PRESENT`、重连成功
 - D3：探测失败只经 `vpnController.reportHealth` 更新展示状态（`serviceVpnState` 由既有 observer 镜像），不触发 autoReconnect
-- 连接期归因（D4）：`connect()`/`autoReconnect()` catch → `mapConnectFailureToStep(异常消息)`（Auth fail→AUTH、establish/interface/tun→TUN、proxy/socks/in use→PROXY、dns→DNS、其余→SSH）；`observeJschConnectionState` Failed 经 autoReconnect 成败间接归因；`packetLoop` TUN 失败直接归因 `HealthStep.TUN`
+- 连接期归因（D4）：`connect()`/`autoReconnect()` catch → `mapConnectFailureToStep(e)`（2026-12-23 起传 `Throwable` 重载：`describeFailureChain` 拼接自身→cause 链，最多 8 层、按身份去重、防环，再由固定优先级表判定 AUTH→TUNNEL→TUN→PROXY→DNS→SSH 兜底。首版只映射单条异常消息（Auth fail→AUTH、establish/interface/tun→TUN、proxy/socks/in use→PROXY、dns→DNS、其余→SSH），该行为在只传单条消息时保持不变）；`observeJschConnectionState` Failed 经 autoReconnect 成败间接归因；`packetLoop` TUN 失败直接归因 `HealthStep.TUN`
 - 通知栏文案跟随状态（验证中/已连接/异常·步骤）
 
 ## 配置

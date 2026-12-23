@@ -5,6 +5,7 @@ import cn.srv0.sshinjector.data.local.dao.ServerDao
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
+import cn.srv0.sshinjector.domain.vpn.HostKeyPresentation
 import cn.srv0.sshinjector.domain.vpn.RemoteDomainResolver
 import cn.srv0.sshinjector.domain.vpn.RemoteResolveOutcome
 import cn.srv0.sshinjector.domain.vpn.ResourceLimits
@@ -28,11 +29,15 @@ import javax.inject.Singleton
 
 /**
  * 单次远程命令执行结果。
+ *
+ * [hostKey] = 本次 SSH 会话在 KEX 里**实际接受**的主机密钥 (展示型值, 不含密钥材料);
+ * null = 没连上 / 取不到。向导用它给新服务器行预置指纹, 其它调用方忽略即可。
  */
 data class ExecResult(
     val exitCode: Int,
     val stdout: String,
     val stderr: String,
+    val hostKey: HostKeyPresentation? = null,
 )
 
 /**
@@ -52,6 +57,11 @@ class JschSshClient
         internal val knownHostsManager: KnownHostsManager,
         internal val serverDao: ServerDao,
         internal val resourceLimits: ResourceLimits = ResourceLimits(),
+        /**
+         * 首次信任确认入口 (KEX 内阻塞等待, 有界): null = 无确认界面, 未知主机 fail closed。
+         * 默认值只服务单测; 生产由 `HostKeyTrustModule` 注入进程级单例。
+         */
+        internal val hostKeyTrust: HostKeyTrustCoordinator? = null,
     ) : SshChannelFactory,
         RemoteCommandExecutor,
         RemoteDomainResolver {

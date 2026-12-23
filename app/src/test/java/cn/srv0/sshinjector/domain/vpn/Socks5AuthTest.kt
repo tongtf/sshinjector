@@ -1,5 +1,8 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.testing.FakeTunnelChannel
+import cn.srv0.sshinjector.testing.awaitCount
+import cn.srv0.sshinjector.testing.awaitUntil
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -10,8 +13,6 @@ import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
-import java.io.InputStream
-import java.io.OutputStream
 import java.net.Socket
 import java.nio.ByteBuffer
 
@@ -20,6 +21,9 @@ import java.nio.ByteBuffer
  *
  * 服务端 fail-closed: 未配置凭据或客户端不提供 0x02 方法一律回 0xFF,
  * 不再降级到无认证 (0x00) — 任何能连到 127.0.0.1 的进程此前都可以裸连代理。
+ *
+ * 隧道替身用共享 harness 的 [FakeTunnelChannel]: 出向字节经 [FakeTunnelChannel.writtenBytes] 断言,
+ * 跨线程观测走 Wait.kt 的有界等待 (不再有局部 sleep 轮询实现)。
  */
 class Socks5AuthTest {
     private lateinit var fakeTunnel: FakeTunnelChannel
@@ -103,7 +107,6 @@ class Socks5AuthTest {
             for (b in byteArrayOf(0x05, 0x01, 0x02)) {
                 out.write(b.toInt())
                 out.flush()
-                Thread.sleep(20)
             }
             assertArrayEquals(byteArrayOf(0x05, 0x02), readFully(sock, 2))
 
@@ -128,7 +131,6 @@ class Socks5AuthTest {
                 // IntRange.last 是末元素 (不含尾界), 长度 = last+1-first
                 out.write(req, seg.first, seg.last + 1 - seg.first)
                 out.flush()
-                Thread.sleep(20)
             }
             val reply = readFully(sock, 10)
             assertEquals("ver", 0x05, reply[0].toInt() and 0xFF)
@@ -236,25 +238,17 @@ class Socks5AuthTest {
         return buf
     }
 
-    /** 有界等待隧道累计收到 >= n 字节, 返回前 n 字节的解码结果; 超时 fail。 */
+    /** 有界等待隧道累计收到 >= n 字节并返回前 n 字节; 超时 fail 且带观测值。 */
     private fun awaitTunnelBytes(
         n: Int,
         firstOnly: Boolean,
     ): String {
-        val deadline = System.currentTimeMillis() + SOCKET_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadline) {
-            val data = fakeTunnel.received()
-            if (data.size >= n) {
-                val head = data.copyOfRange(0, n)
-                if (firstOnly && data.size != n) {
-                    fail("expected exactly $n bytes, tunnel got ${data.size}")
-                }
-                return String(head, Charsets.UTF_8)
-            }
-            Thread.sleep(20)
+        awaitCount(n, description = "隧道累计写出字节") { fakeTunnel.writtenSize }
+        val data = fakeTunnel.writtenBytes()
+        if (firstOnly && data.size != n) {
+            fail("expected exactly $n bytes, tunnel got ${data.size}")
         }
-        fail("tunnel received only ${fakeTunnel.received().size} bytes, expected >= $n")
-        return ""
+        return String(data.copyOfRange(0, n), Charsets.UTF_8)
     }
 
     /** 有界条件轮询 (缓存计数器/隧道字节这类跨线程观测的同步点); 超时 fail。 */
@@ -262,65 +256,9 @@ class Socks5AuthTest {
         message: String,
         timeoutMs: Long = SOCKET_TIMEOUT_MS.toLong(),
         cond: () -> Boolean,
-    ) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (cond()) return
-            Thread.sleep(20)
-        }
-        fail(message)
-    }
+    ) = awaitUntil(timeoutMs = timeoutMs, description = message, condition = cond)
 
     companion object {
         private const val SOCKET_TIMEOUT_MS = 5000
-    }
-}
-
-/** 回程流: 在 disconnect() 前阻塞 (不立即 EOF, 避免成功回复被 close 丢弃); 捕获出向写入字节供断言。 */
-private class FakeTunnelChannel : TunnelChannel {
-    @Volatile private var open = true
-
-    private val receivedLock = Any()
-    private val receivedBytes = java.io.ByteArrayOutputStream()
-
-    fun received(): ByteArray = synchronized(receivedLock) { receivedBytes.toByteArray() }
-
-    override fun connect(timeoutMs: Int): Boolean = true
-
-    override val inputStream: InputStream =
-        object : InputStream() {
-            override fun read(): Int {
-                while (open) {
-                    try {
-                        Thread.sleep(50)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                }
-                return -1
-            }
-
-            override fun read(
-                b: ByteArray,
-                off: Int,
-                len: Int,
-            ): Int = read()
-        }
-
-    override val outputStream: OutputStream =
-        object : OutputStream() {
-            override fun write(b: Int) = synchronized(receivedLock) { receivedBytes.write(b) }
-
-            override fun write(
-                b: ByteArray,
-                off: Int,
-                len: Int,
-            ) = synchronized(receivedLock) { receivedBytes.write(b, off, len) }
-        }
-
-    override val isConnected: Boolean get() = open
-
-    override fun disconnect() {
-        open = false
     }
 }

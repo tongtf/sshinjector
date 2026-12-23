@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import cn.srv0.sshinjector.domain.model.VpnState
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
@@ -50,8 +51,20 @@ internal class VpnNetworkMonitor(
     private val canReconnect: (allowFailed: Boolean) -> Boolean,
     private val isReconnecting: () -> Boolean,
     private val onScheduleReconnect: (delayMs: Long) -> Unit,
+    /** 可注入的网络 id 解析 (默认 = `Network.networkHandle`); 单测里的 Network 是 mock。 */
+    networkIdOf: ((Network?) -> Long)? = null,
+    /** 可注入的 capabilities 解析 (默认 = `ConnectivityManager.getNetworkCapabilities`)。 */
+    capsOf: ((Network?) -> NetworkCapabilities?)? = null,
+    /** 可注入的网络请求构造 (默认 = [defaultNetworkRequest]); 单测注入假请求, 不碰 Builder 空 stub。 */
+    private val networkRequestFactory: () -> NetworkRequest = ::defaultNetworkRequest,
 ) {
     private var connectivityManager: ConnectivityManager? = null
+
+    /** 注入优先, 否则 = 现逻辑 (见 [defaultNetworkIdOf]); 只在调用时求值。 */
+    private val idResolver: (Network?) -> Long = networkIdOf ?: ::defaultNetworkIdOf
+
+    /** 注入优先, 否则 = 现逻辑 (见 [defaultCapsOf]); 只在调用时求值。 */
+    private val capsResolver: (Network?) -> NetworkCapabilities? = capsOf ?: ::defaultCapsOf
 
     // 物理网络切换判定 (纯逻辑, 可单测): 顺序语义 = 闸门 → 去重 → 延迟,
     // **闸门必须在去重之前**, 被闸掉的事件不消费去重状态 (审计 P1-6 / Failed 恢复)。
@@ -65,10 +78,10 @@ internal class VpnNetworkMonitor(
     /** 回调线程维护、发布时拷贝的物理网络视图 (只喂 UI 快照, 不参与重连判定)。 */
     private val observedNetworks = ConcurrentHashMap<Long, PhysicalNetworkSnapshot>()
 
-    private val networkCallback =
+    internal val networkCallback =
         object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val caps = capabilitiesOf(network)
+                val caps = capsResolver(network)
                 if (rememberNetwork(network, caps)) publishNetworkState()
                 handleNetworkBecameUsable(network, caps)
             }
@@ -84,7 +97,7 @@ internal class VpnNetworkMonitor(
 
             override fun onLost(network: Network) {
                 if (forgetNetwork(network)) publishNetworkState()
-                val id = networkIdOf(network)
+                val id = idResolver(network)
                 val known = validatedNetworks.remove(id)
                 // 生命周期 INFO 用默认 key (= 整条 message): 静态 key 会让 onLost 与
                 // onAvailable 在 10s 节流窗口内互相吞掉, 正好盖住要诊断的那次切换 (OCR 2026-12-09)
@@ -110,16 +123,7 @@ internal class VpnNetworkMonitor(
     fun register() {
         try {
             connectivityManager = service.getSystemService(ConnectivityManager::class.java)
-            val request =
-                NetworkRequest
-                    .Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    // 只看物理网络: VPN 起来后系统默认网络是 TUN, 用 NOT_VPN 让回调跟踪
-                    // "承载 VPN 的那条物理网络" (VPN 应用跟踪 underlay 的标准做法)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .build()
+            val request = networkRequestFactory()
             // 注意: 该 SDK 的 registerDefaultNetworkCallback **没有** request 重载, 用
             // registerNetworkCallback(NOT_VPN) + "VALIDATED 才算数"来近似"物理网络切换":
             // 打开 Wi-Fi 时蜂窝仍在, 旧实现只按 activeNetwork 过滤会把这条事件整条丢掉。
@@ -145,14 +149,22 @@ internal class VpnNetworkMonitor(
         }
     }
 
-    /** 服务销毁: 注销回调 (注册阶段失败后注销会抛, 单独吞掉不影响后续清理)。 */
+    /**
+     * 服务销毁: 注销回调 (注册阶段失败后注销会抛, 单独吞掉不影响后续清理)。
+     *
+     * **刻意保留 [physicalNetworkState] 的最后一份快照, 这里不清空**: 它是"最后已知的物理
+     * 网络", 不是"当前是否在线"的判据。服务停止时清空等于向消费方伪造一次"网络全部丢失"——
+     * 快照流只由回调驱动, VPN 关闭后不会再有回调把视图纠正回来, 消费方 ([MainViewModel] 的
+     * 500ms 去抖刷新) 只会收到一帧无来源的变化并白读一次系统状态; 而保留时下次 `register()`
+     * 会用新 revision 覆盖, 服务不存活期间消费方另有状态迁移/初始化刷新兜底 (见
+     * [physicalNetworkState] KDoc)。保留的只是一个不可变小值, 不构成泄漏。
+     * 清空只存在于测试入口 [resetPhysicalNetworkStateForTest] (生产代码绝不调用)。
+     */
     fun unregister() {
         try {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         } catch (_: Exception) {
         }
-        // 不重置 [physicalNetworkState]: 最后一份快照仍是"已知的物理网络",
-        // 下次 register() 会以新 revision 覆盖; 消费方在服务不存活时另有刷新兜底。
     }
 
     /**
@@ -182,7 +194,7 @@ internal class VpnNetworkMonitor(
             -1L
         }
 
-    private fun capabilitiesOf(network: Network): NetworkCapabilities? =
+    private fun defaultCapsOf(network: Network?): NetworkCapabilities? =
         try {
             connectivityManager?.getNetworkCapabilities(network)
         } catch (_: Exception) {
@@ -199,15 +211,15 @@ internal class VpnNetworkMonitor(
         network: Network,
         caps: NetworkCapabilities?,
     ): Boolean {
-        val id = networkIdOf(network)
+        val id = idResolver(network)
         if (id <= 0) return false
-        val snapshot = physicalNetworkSnapshot(id, caps ?: capabilitiesOf(network))
+        val snapshot = physicalNetworkSnapshot(id, caps ?: capsResolver(network))
         return observedNetworks.put(id, snapshot) != snapshot
     }
 
     /** @return true = 确实移除了一个已知网络 (需要发布)。 */
     private fun forgetNetwork(network: Network): Boolean {
-        val id = networkIdOf(network)
+        val id = idResolver(network)
         return id > 0 && observedNetworks.remove(id) != null
     }
 
@@ -217,7 +229,7 @@ internal class VpnNetworkMonitor(
         publishPhysicalNetworkState(networks, currentPhysicalNetworkId())
     }
 
-    private fun networkIdOf(network: Network?): Long =
+    private fun defaultNetworkIdOf(network: Network?): Long =
         try {
             network?.networkHandle ?: -1L
         } catch (_: Exception) {
@@ -235,14 +247,9 @@ internal class VpnNetworkMonitor(
         network: Network,
         suppliedCaps: NetworkCapabilities?,
     ) {
-        val id = networkIdOf(network)
+        val id = idResolver(network)
         if (id <= 0) return
-        val caps =
-            suppliedCaps ?: try {
-                connectivityManager?.getNetworkCapabilities(network)
-            } catch (_: Exception) {
-                null
-            }
+        val caps = suppliedCaps ?: capsResolver(network)
         val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         VpnController.appLog(
             "网络回调 · 物理网络可用 id=$id — validated=$validated 已记录=${validatedNetworks.contains(id)}",
@@ -261,14 +268,9 @@ internal class VpnNetworkMonitor(
         network: Network?,
         isLost: Boolean,
     ) {
-        val id = networkIdOf(network)
+        val id = idResolver(network)
         // 防御: 个别 ROM 的回调仍会带出 VPN 网络
-        val caps =
-            try {
-                connectivityManager?.getNetworkCapabilities(network)
-            } catch (_: Exception) {
-                null
-            }
+        val caps = capsResolver(network)
         if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
 
         // **闸门在去重之前**: 被闸掉的事件不消费去重状态, 否则"这次切换"被记成已处理,
@@ -328,5 +330,42 @@ internal class VpnNetworkMonitor(
                 )
             }
         }
+
+        /**
+         * 仅供单测: 把进程级快照清回初始值 ([PhysicalNetworkState], revision 回到 0)。
+         *
+         * 为什么 revision 复位成 0 而不是单调递增: 快照不落盘、没有跨进程含义, 也没有消费方
+         * 跨复位比较 revision ([MainViewModel] 只对每次发射做去抖刷新, 不读数值; 单测一律断言
+         * 相对差值)。复位让"已清空"可以被精确断言, 也不会给下一个用例留下非零基线。
+         * 代价是 revision 不再全局单调 —— 任何消费方都不得跨 reset 比较它 (现状没有)。
+         *
+         * 注意: 与任何一次发布一样, 写 [mutablePhysicalNetworkState] 会向**当前订阅者**发一帧。
+         * 因此只应在用例边界 (setUp/tearDown) 或确认无活跃消费方时调用。它只动快照, 不碰回调
+         * 去重 (`validatedNetworks`) 与重连判定 ([networkReconnect]), 所以不会伪造重连事件;
+         * 反过来, 实例级去重状态也不归它管 (每个用例自带新的 [VpnNetworkMonitor])。
+         * 生产代码绝不调用: 服务停止时刻意保留最后快照, 见 [unregister]。
+         */
+        @VisibleForTesting
+        internal fun resetPhysicalNetworkStateForTest() {
+            mutablePhysicalNetworkState.value = PhysicalNetworkState()
+        }
     }
 }
+
+/**
+ * 生产用的网络请求: INTERNET + NOT_VPN, 只跟踪 Wi-Fi/蜂窝两种物理传输。
+ *
+ * 只看物理网络: VPN 起来后系统默认网络是 TUN, 用 NOT_VPN 让回调跟踪"承载 VPN 的那条物理
+ * 网络" (VPN 应用跟踪 underlay 的标准做法)。
+ *
+ * 抽成顶层函数只为给 [VpnNetworkMonitor] 的构造参数提供默认值: JVM 的 mockable android.jar
+ * 里 `NetworkRequest.Builder` 是空 stub (链式调用恒 null), 单测必须经构造参数注入假请求。
+ */
+private fun defaultNetworkRequest(): NetworkRequest =
+    NetworkRequest
+        .Builder()
+        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+        .build()

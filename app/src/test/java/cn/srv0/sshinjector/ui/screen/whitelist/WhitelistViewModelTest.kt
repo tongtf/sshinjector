@@ -8,8 +8,8 @@ import cn.srv0.sshinjector.domain.obs.AppLogHub
 import cn.srv0.sshinjector.domain.obs.AppMetrics
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.repository.ServerStore
+import cn.srv0.sshinjector.testing.MainDispatcherRule
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
@@ -17,17 +17,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doReturn
@@ -46,9 +43,11 @@ import java.io.IOException
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class WhitelistViewModelTest {
+    @get:Rule
+    val mainRule = MainDispatcherRule()
+
     @Before
     fun setUp() {
-        Dispatchers.setMain(StandardTestDispatcher())
         // 进程级 object: 节流表与 replay 缓存会跨用例残留 (照抄 AppLogHubTest 的隔离方式)
         AppLogHub.resetForTest()
         AppLogHub.clearLogs()
@@ -57,7 +56,6 @@ class WhitelistViewModelTest {
 
     @After
     fun tearDown() {
-        Dispatchers.resetMain()
         AppLogHub.resetForTest()
         AppLogHub.clearLogs()
         AppMetrics.resetSession()
@@ -67,8 +65,7 @@ class WhitelistViewModelTest {
 
     @Test
     fun `overlapping enable and disable writes serialize and the last request wins`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             val store = FakeServerStore()
             val vm = WhitelistViewModel(store, mock(), settings())
             try {
@@ -100,8 +97,7 @@ class WhitelistViewModelTest {
 
     @Test
     fun `batch enable writes only the added packages in one transaction`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             val store = FakeServerStore(listOf(WhitelistApp(OLD, "Old")))
             val vm = WhitelistViewModel(store, mock(), settings())
             try {
@@ -143,8 +139,7 @@ class WhitelistViewModelTest {
 
     @Test
     fun `batch disable writes only the removed packages`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             val store =
                 FakeServerStore(
                     listOf(
@@ -184,8 +179,7 @@ class WhitelistViewModelTest {
 
     @Test
     fun `loadApps is single flight while in flight and reads again after completion`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             val gate = CompletableDeferred<Unit>()
             val forceFlags = mutableListOf<Boolean>()
             val source = mock<InstalledAppsSource>()
@@ -226,8 +220,7 @@ class WhitelistViewModelTest {
 
     @Test
     fun `load failure is logged and clears the loading flag while keeping the old cache`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             var fail = false
             var calls = 0
             val source = mock<InstalledAppsSource>()
@@ -275,8 +268,7 @@ class WhitelistViewModelTest {
 
     @Test
     fun `empty or already-satisfied selections never write`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             val store = FakeServerStore(listOf(WhitelistApp("com.example.on", "On")))
             val vm = WhitelistViewModel(store, mock(), settings())
             try {

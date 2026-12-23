@@ -1,9 +1,8 @@
 package cn.srv0.sshinjector.domain.vpn
 
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
-import kotlinx.coroutines.flow.first
+import cn.srv0.sshinjector.testing.awaitValue
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -32,7 +31,12 @@ class PacketProcessorDispatchTest {
         atLeast: Long,
     ): Long =
         runBlocking {
-            withTimeout(ERRORS_TIMEOUT_MS) { processor.errors.first { it >= atLeast } }
+            awaitValue(
+                timeoutMs = ERRORS_TIMEOUT_MS,
+                description = "累计错误数 >= $atLeast",
+                supplier = { processor.errors.value },
+                predicate = { it >= atLeast },
+            )
         }
 
     @Test

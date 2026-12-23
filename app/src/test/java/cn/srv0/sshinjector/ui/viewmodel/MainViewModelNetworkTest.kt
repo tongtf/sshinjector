@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkRequest
-import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.ConnectionStats
@@ -17,11 +16,10 @@ import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.testing.MainDispatcherRule
+import cn.srv0.sshinjector.testing.awaitMainQueueUntil
+import cn.srv0.sshinjector.testing.cancelAndDrain
 import cn.srv0.sshinjector.vpn.VpnNetworkMonitor
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,15 +27,12 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -68,7 +63,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * 自己 `runCurrent()` 取回: **不能**在测试体里挂起等待 (如常见的
  * `withContext(Dispatchers.Default) { withTimeout { … } }`) —— `MainViewModel` 的 init
  * 还有 `while(true)` 轮询, `runTest` 会在测试体挂起期间把虚拟时间不断推进到下一个延迟
- * 任务, 永不收敛。所以等待统一走 [runMainUntil] (有界自旋, 不 sleep)。
+ * 任务, 永不收敛。所以等待统一走 [awaitMainQueueUntil] (有界轮询, 不 sleep)。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModelNetworkTest {
@@ -95,7 +90,10 @@ class MainViewModelNetworkTest {
         runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             try {
-                runMainUntil { fixture.dnsCollections >= INITIAL_COLLECTIONS }
+                awaitMainQueueUntil(
+                    timeoutMs = MAIN_QUEUE_TIMEOUT_MS,
+                    description = "init 的 loadNetworkInfo 落地 (dnsMode 收集数)",
+                ) { fixture.dnsCollections >= INITIAL_COLLECTIONS }
                 assertEquals(
                     "observeDnsModeChanges + 首次 loadNetworkInfo 各收集一次",
                     INITIAL_COLLECTIONS,
@@ -125,7 +123,10 @@ class MainViewModelNetworkTest {
         runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             try {
-                runMainUntil { fixture.dnsCollections >= INITIAL_COLLECTIONS }
+                awaitMainQueueUntil(
+                    timeoutMs = MAIN_QUEUE_TIMEOUT_MS,
+                    description = "init 的 loadNetworkInfo 落地 (dnsMode 收集数)",
+                ) { fixture.dnsCollections >= INITIAL_COLLECTIONS }
                 val base = fixture.dnsCollections
 
                 fixture.publishNetworkRevision(NETWORK_ID)
@@ -135,7 +136,10 @@ class MainViewModelNetworkTest {
 
                 advanceTimeBy(1)
                 runCurrent()
-                runMainUntil { fixture.dnsCollections >= base + 1 }
+                awaitMainQueueUntil(
+                    timeoutMs = MAIN_QUEUE_TIMEOUT_MS,
+                    description = "新 revision 经去抖后触发一次刷新",
+                ) { fixture.dnsCollections >= base + 1 }
                 assertEquals("新 revision 必须刷新一次", base + 1, fixture.dnsCollections)
 
                 advanceTimeBy(1_000)
@@ -151,7 +155,10 @@ class MainViewModelNetworkTest {
         runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             try {
-                runMainUntil { fixture.dnsCollections >= INITIAL_COLLECTIONS }
+                awaitMainQueueUntil(
+                    timeoutMs = MAIN_QUEUE_TIMEOUT_MS,
+                    description = "init 的 loadNetworkInfo 落地 (dnsMode 收集数)",
+                ) { fixture.dnsCollections >= INITIAL_COLLECTIONS }
                 val base = fixture.dnsCollections
 
                 // 300ms 一条: 三条之后只应保留最后一条的去抖窗口 (collectLatest 取消前一次)
@@ -164,7 +171,10 @@ class MainViewModelNetworkTest {
                 assertEquals("最后一次 revision 的去抖窗口未到", base, fixture.dnsCollections)
 
                 advance(1)
-                runMainUntil { fixture.dnsCollections >= base + 1 }
+                awaitMainQueueUntil(
+                    timeoutMs = MAIN_QUEUE_TIMEOUT_MS,
+                    description = "连续 revision 合并后只触发一次刷新",
+                ) { fixture.dnsCollections >= base + 1 }
                 assertEquals("三次 revision 只能刷新一次", base + 1, fixture.dnsCollections)
             } finally {
                 fixture.close()
@@ -176,7 +186,10 @@ class MainViewModelNetworkTest {
         runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             try {
-                runMainUntil { fixture.dnsCollections >= INITIAL_COLLECTIONS }
+                awaitMainQueueUntil(
+                    timeoutMs = MAIN_QUEUE_TIMEOUT_MS,
+                    description = "init 的 loadNetworkInfo 落地 (dnsMode 收集数)",
+                ) { fixture.dnsCollections >= INITIAL_COLLECTIONS }
                 val base = fixture.dnsCollections
 
                 // 非 Connected 迁移 → 500ms 后刷新一次
@@ -184,13 +197,19 @@ class MainViewModelNetworkTest {
                 advance(MainViewModel.NETWORK_INFO_REFRESH_DEBOUNCE_MS - 1)
                 assertEquals("兜底刷新同样有 500ms 去抖", base, fixture.dnsCollections)
                 advance(1)
-                runMainUntil { fixture.dnsCollections >= base + 1 }
+                awaitMainQueueUntil(
+                    timeoutMs = MAIN_QUEUE_TIMEOUT_MS,
+                    description = "非 Connected 迁移的兜底刷新落地",
+                ) { fixture.dnsCollections >= base + 1 }
                 assertEquals(base + 1, fixture.dnsCollections)
 
                 // Connected → observeVpnState 立即刷新, 兜底必须跳过 (不得排队第二次)
                 fixture.networkDetailCalls.clear()
                 fixture.vpnState.value = VpnState(status = VpnState.VpnStatus.Connected, verified = true)
-                runMainUntil { fixture.dnsCollections >= base + 2 }
+                awaitMainQueueUntil(
+                    timeoutMs = MAIN_QUEUE_TIMEOUT_MS,
+                    description = "Connected 迁移由 observeVpnState 立即刷新",
+                ) { fixture.dnsCollections >= base + 2 }
                 assertEquals("Connected 由 observeVpnState 立即刷新", base + 2, fixture.dnsCollections)
                 assertNotNull("Connected 的刷新必须已进入 IO 段", fixture.networkDetailCalls.poll())
 
@@ -244,44 +263,10 @@ class MainViewModelNetworkTest {
 
     // ---------------------------------------------------------------- harness
 
-    /**
-     * 有界地推进 Main 队列直到 [condition] 成立 (不 sleep、不挂起)。
-     *
-     * `loadNetworkInfo` 的 `withContext(Dispatchers.IO)` 段跑在真实线程上, 结束后把续体投回
-     * Main 队列; 测试调度器管不到那条线程, 只能"跑当前队列 + 让出 CPU"等它。
-     * **不能换成挂起式等待**: `MainViewModel` 的 init 有 `while(true)` 轮询, 测试体一旦挂起,
-     * `runTest` 就会不断推进虚拟时间跑它们, 永不收敛。
-     */
-    private fun TestScope.runMainUntil(
-        timeoutMs: Long = MAIN_QUEUE_TIMEOUT_MS,
-        condition: () -> Boolean,
-    ) {
-        val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000
-        while (!condition()) {
-            if (System.nanoTime() >= deadlineNs) fail("Main 队列在 ${timeoutMs}ms 内没有推进到预期状态")
-            runCurrent()
-            Thread.yield()
-        }
-        runCurrent()
-    }
-
     /** [advanceTimeBy] 的惯用组合: 推进虚拟时间并立即执行落在新时刻的任务。 */
     private fun TestScope.advance(ms: Long) {
         advanceTimeBy(ms)
         runCurrent()
-    }
-
-    /**
-     * 取消 ViewModel 作用域并等子协程收敛 (仓库既有约定): 只 cancel 不 join 会让在途续体
-     * 落到下个用例的 `resetMain()` 之后。取消之后没有永不结束的轮询, 才允许挂起等待;
-     * 超时必须按真实时间计, 所以 join 放在 Default 上。
-     */
-    private suspend fun MainViewModel.cancelAndDrain() {
-        viewModelScope.cancel()
-        val job = viewModelScope.coroutineContext[Job] ?: return
-        withContext(Dispatchers.Default) {
-            withTimeout(SCOPE_DRAIN_TIMEOUT_MS) { job.join() }
-        }
     }
 
     /** 源码门禁用: 工作目录是 `app/` (Gradle 单测) 或仓库根 (IDE), 两种都接受。 */
@@ -305,10 +290,11 @@ class MainViewModelNetworkTest {
      *
      * 构造前 `setMain(StandardTestDispatcher)` 已由 [MainDispatcherRule] 完成; `init` 末尾
      * `runCurrent()` 让 init 的收集器先处理首帧 (首次 `loadNetworkInfo` 仍在真实 IO 线程上,
-     * 由用例里的 [runMainUntil] 收敛)。
+     * 由用例里的 [awaitMainQueueUntil] 收敛)。
      *
      * 物理网络事件通过 [VpnNetworkMonitor] 的真实回调发布: `physicalNetworkState` 是进程级
-     * 只读流, 没有 (也不该有) 测试专用的写入入口。回调实例只能从实例字段取出,
+     * 只读流, 没有 (也不该有) 测试专用的写入入口。回调实例直接取 internal 的
+     * [VpnNetworkMonitor.networkCallback] (同一模块的测试源集可见, 无需反射),
      * 再直接调用 `onAvailable`: `register()` 里的 `NetworkRequest.Builder` 在 JVM 的
      * mockable android.jar 上是空 stub (链式调用拿回 null), 单测里根本注册不了。
      */
@@ -354,7 +340,7 @@ class MainViewModelNetworkTest {
                     isReconnecting = { false },
                     onScheduleReconnect = {},
                 )
-            callback = networkCallbackOf(monitor)
+            callback = monitor.networkCallback
 
             viewModel =
                 MainViewModel(
@@ -365,13 +351,6 @@ class MainViewModelNetworkTest {
                     settingsDataStore,
                 )
             scope.runCurrent()
-        }
-
-        /** 真实回调对象 (私有字段, 只在测试里读取; 名字变了会立刻 NoSuchField)。 */
-        private fun networkCallbackOf(monitor: VpnNetworkMonitor): ConnectivityManager.NetworkCallback {
-            val field = VpnNetworkMonitor::class.java.getDeclaredField("networkCallback")
-            field.isAccessible = true
-            return field.get(monitor) as ConnectivityManager.NetworkCallback
         }
 
         val ui get() = viewModel.uiState.value
@@ -392,7 +371,7 @@ class MainViewModelNetworkTest {
         }
 
         suspend fun close() {
-            viewModel.cancelAndDrain()
+            viewModel.cancelAndDrain(SCOPE_DRAIN_TIMEOUT_MS)
         }
     }
 }

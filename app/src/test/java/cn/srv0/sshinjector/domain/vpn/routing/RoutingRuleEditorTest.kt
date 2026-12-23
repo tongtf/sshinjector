@@ -22,6 +22,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * 一键路由的**唯一**写入口 (设计 §"一键路由的 Mutex 串行")。
@@ -64,7 +65,7 @@ class RoutingRuleEditorTest {
 
     @Test
     fun `upsertDomain writes the row level result and reports the pre edit text`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val rules = MutableStateFlow("example.com -> hk\n")
             val settings = settingsWith(rules, enabled = true)
             val tableStore = noopTableStore()
@@ -84,7 +85,7 @@ class RoutingRuleEditorTest {
 
     @Test
     fun `upserting the same target again is a no op and touches nothing`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val rules = MutableStateFlow("a.com -> hk")
             val settings = settingsWith(rules, enabled = true)
             val tableStore = noopTableStore()
@@ -100,7 +101,7 @@ class RoutingRuleEditorTest {
 
     @Test
     fun `undo writes the previous text back verbatim and refreshes the snapshot`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val rules = MutableStateFlow("b.com -> jp")
             val settings = settingsWith(rules, enabled = true)
             val tableStore = noopTableStore()
@@ -139,7 +140,7 @@ class RoutingRuleEditorTest {
 
     @Test
     fun `replaceText swaps the whole text and allows clearing`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val rules = MutableStateFlow("old.com -> hk")
             val settings = settingsWith(rules, enabled = true)
             val tableStore = noopTableStore()

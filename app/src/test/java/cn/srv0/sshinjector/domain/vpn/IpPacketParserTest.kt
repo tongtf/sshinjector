@@ -3,11 +3,17 @@ package cn.srv0.sshinjector.domain.vpn
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * TUN 一次 read 里粘连多个 IP 包时的定界语义 (`IpPacketParser.ipPacketTotalLength`), 以及
@@ -153,6 +159,250 @@ class IpPacketParserTest {
         assertEquals(-1, IpPacketParser.udpPayloadOffset(ByteArray(10), 4))
         assertEquals(-1, IpPacketParser.udpPayloadOffset(ByteArray(40), 6)) // 头刚好占满, 无 UDP 头
         assertEquals(-1, IpPacketParser.ipHeaderLength(udpV4Packet(5, ByteArray(4)), 5)) // 版本未知
+    }
+
+    // ---------------------------------------------------------------- 复用解析目标 (每包 0 分配)
+
+    /** 旧的单参重载保持"每次新对象"语义 (测试/冷路径依赖它, 不能被复用槽污染)。 */
+    @Test
+    fun `the allocating overload returns a fresh instance per parse`() {
+        IpPacketParser.newFrame()
+        val bytes = ipv4With("10.0.0.2", "192.168.1.1")
+        val first = IpPacketParser.parseIpv4Header(buffer(bytes))!!
+        val second = IpPacketParser.parseIpv4Header(buffer(bytes))!!
+        assertNotSame(first, second)
+        assertEquals(first.srcLow, second.srcLow)
+        assertEquals(first.payloadLength, second.payloadLength)
+        assertArrayEquals(first.srcIp.address, second.srcIp.address)
+    }
+
+    /** 复用目标: 返回同一个实例, 且每个字段都与新分配的结果一致。 */
+    @Test
+    fun `parse into reuses the same instance and matches a fresh parse`() {
+        IpPacketParser.newFrame()
+        val target = IpPacketParser.newParseTarget()
+        val bytes = ipv4With("10.0.0.2", "192.168.1.1")
+        val fresh = IpPacketParser.parseIpv4Header(buffer(bytes))!!
+        val reused = IpPacketParser.parseIpv4Header(buffer(bytes), target)!!
+
+        assertSame(target, reused)
+        assertEquals(fresh.protocol, reused.protocol)
+        assertEquals(fresh.payloadStart, reused.payloadStart)
+        assertEquals(fresh.payloadLength, reused.payloadLength)
+        assertEquals(fresh.srcLow, reused.srcLow)
+        assertEquals(fresh.dstLow, reused.dstLow)
+        assertArrayEquals(fresh.srcIp.address, reused.srcIp.address)
+        assertArrayEquals(fresh.dstIp.address, reused.dstIp.address)
+    }
+
+    /** 跨帧复用: 实例不变, 惰性地址缓存必须被清空而不是命中上一包。 */
+    @Test
+    fun `a reused target is rebound across frames and never serves the previous packet`() {
+        IpPacketParser.newFrame()
+        val target = IpPacketParser.newParseTarget()
+        val first = IpPacketParser.parseIpv4Header(buffer(ipv4With("10.0.0.2", "192.168.1.1")), target)!!
+        // 先把两个地址都物化进缓存 (下面的断言必须证明它们被清掉, 而不是命中旧缓存)
+        assertArrayEquals(InetAddress.getByName("10.0.0.2").address, first.srcIp.address)
+        assertArrayEquals(InetAddress.getByName("192.168.1.1").address, first.dstIp.address)
+
+        IpPacketParser.newFrame()
+        val before = IpPacketParser.staleAddressReads()
+        val second = IpPacketParser.parseIpv4Header(buffer(ipv4With("10.0.0.9", "192.168.1.9")), target)!!
+        assertSame(target, second)
+        assertEquals(0x0A000009L, second.srcLow)
+        assertArrayEquals(InetAddress.getByName("10.0.0.9").address, second.srcIp.address)
+        assertArrayEquals(InetAddress.getByName("192.168.1.9").address, second.dstIp.address)
+        // 重绑必须同时换上当前帧号: 否则之后每次读地址都会被误计成越帧读取 (哨兵变成噪声)
+        assertEquals(before, IpPacketParser.staleAddressReads())
+    }
+
+    /** 同一个目标从 IPv4 切到 IPv6: dst 偏移 (4 vs 16) 必须跟着版本走。 */
+    @Test
+    fun `a reused target switches address families`() {
+        IpPacketParser.newFrame()
+        val target = IpPacketParser.newParseTarget()
+        IpPacketParser.parseIpv4Header(buffer(ipv4With("10.0.0.2", "192.168.1.1")), target)!!
+        val v6 = IpPacketParser.parseIpv6Header(buffer(ipv6With("2001:db8::1", "fd00::abcd:1234")), target)!!
+        assertSame(target, v6)
+        assertArrayEquals(InetAddress.getByName("2001:db8::1").address, v6.srcIp.address)
+        // dst 偏移依赖版本: 版本没跟着换会读到源地址的后半段
+        assertArrayEquals(InetAddress.getByName("fd00::abcd:1234").address, v6.dstIp.address)
+    }
+
+    /** 复用槽在新帧里尚未重填时, 读旧引用必须计失效 (代际哨兵对复用目标仍然有效)。 */
+    @Test
+    fun `reading a reused target after the frame ended is counted`() {
+        IpPacketParser.newFrame()
+        val target = IpPacketParser.newParseTarget()
+        val parsed = IpPacketParser.parseIpv4Header(buffer(ipv4With("10.0.0.2", "192.168.1.1")), target)!!
+        assertArrayEquals(InetAddress.getByName("10.0.0.2").address, parsed.srcIp.address) // 同帧物化 src
+        val before = IpPacketParser.staleAddressReads()
+
+        IpPacketParser.newFrame() // 新帧, 槽尚未重填
+        assertNotNull(parsed.dstIp) // dst 首次物化 → 越帧 → 计一次
+        assertEquals(before + 1, IpPacketParser.staleAddressReads())
+    }
+
+    /** 解析失败: 目标必须失效并清缓存, 同一帧内读旧引用也要计数, 不能返回上一包的地址。 */
+    @Test
+    fun `a failed parse invalidates the reused target instead of leaving the previous packet`() {
+        IpPacketParser.newFrame()
+        val target = IpPacketParser.newParseTarget()
+        val ok = IpPacketParser.parseIpv4Header(buffer(ipv4With("10.0.0.2", "192.168.1.1")), target)!!
+        assertArrayEquals(InetAddress.getByName("10.0.0.2").address, ok.srcIp.address)
+        assertArrayEquals(InetAddress.getByName("192.168.1.1").address, ok.dstIp.address)
+        val before = IpPacketParser.staleAddressReads()
+
+        assertNull(IpPacketParser.parseIpv4Header(buffer(ByteArray(10)), target))
+        assertNotNull(ok.srcIp)
+        assertEquals(before + 1, IpPacketParser.staleAddressReads())
+    }
+
+    /** 粘连包逐个解析进同一个目标: 每个包的结果只属于它自己 (与 drainPackets 的步进一致)。 */
+    @Test
+    fun `a reused target parses stitched packets one by one without cross contamination`() {
+        IpPacketParser.newFrame()
+        val target = IpPacketParser.newParseTarget()
+        val a = ipv4With("10.0.0.2", "192.168.1.1")
+        val b = ipv4With("10.0.0.9", "192.168.1.9")
+        val buf = buffer(a + b)
+
+        val first = IpPacketParser.parseIpv4Header(buf, target)!!
+        assertEquals(0x0A000002L, first.srcLow)
+        assertArrayEquals(InetAddress.getByName("10.0.0.2").address, first.srcIp.address)
+
+        // drainPackets 就是这样按定界长度步进的
+        buf.position(a.size)
+        val second = IpPacketParser.parseIpv4Header(buf, target)!!
+        assertSame(target, second)
+        assertEquals(0x0A000009L, second.srcLow)
+        assertArrayEquals(InetAddress.getByName("10.0.0.9").address, second.srcIp.address)
+        assertArrayEquals(InetAddress.getByName("192.168.1.9").address, second.dstIp.address)
+    }
+
+    // ------------------------------------------------ 并发复用 (每线程一个目标)
+
+    /**
+     * ThreadLocal 契约的并发回归: 4 条 daemon 线程各持自己的复用目标, 交替解析 IPv4/IPv6 共 1000 次
+     * (生产 `PacketProcessor.parseTarget` 正是 `ThreadLocal.withInitial { newParseTarget() }`)。
+     *
+     * 复用目标是**可变**对象: 一旦被两条线程共享, 一条线程就会读到另一条线程刚解析的包
+     * (src/dst 串号)。
+     * 本用例钉死三点:
+     * ① 四个目标互不相同 (每线程一个, 不是全局单例);
+     * ② 每次解析的 srcLow/dstLow 与**完整地址**都等于本线程自己的报文;
+     * ③ 全程 [IpPacketParser.staleAddressReads] 不增长 (没有跨帧物化), 且没有线程抛异常。
+     *
+     * 全部等待有界: 启动闩 + 10s 结束闩 + 每线程 1s join; 不 sleep。
+     */
+    @Test
+    fun `four threads reusing their own parse targets never see each other's packets`() {
+        val threadCount = 4
+        val iterations = 1000
+        IpPacketParser.newFrame()
+        val staleBefore = IpPacketParser.staleAddressReads()
+
+        val targets = arrayOfNulls<IpPacketParser.ParsedPacket>(threadCount)
+        val failures = List(threadCount) { mutableListOf<String>() }
+        val errors = arrayOfNulls<Throwable>(threadCount)
+        val start = CountDownLatch(1)
+        val finished = CountDownLatch(threadCount)
+
+        val workers =
+            (0 until threadCount).map { index ->
+                Thread({
+                    try {
+                        val target = IpPacketParser.newParseTarget()
+                        targets[index] = target
+                        start.await()
+                        for (iteration in 0 until iterations) {
+                            parseAndCheck(index, iteration, target, failures[index])
+                        }
+                    } catch (t: Throwable) {
+                        errors[index] = t
+                    } finally {
+                        finished.countDown()
+                    }
+                }, "ip-parse-target-$index").apply { isDaemon = true }
+            }
+
+        workers.forEach { it.start() }
+        start.countDown()
+
+        val allFinished = finished.await(10, TimeUnit.SECONDS)
+        workers.forEach { it.join(1000) }
+        val stuck = workers.filter { it.isAlive }.map { it.name }
+        assertTrue("解析线程未在 10s 内结束: $stuck", allFinished && stuck.isEmpty())
+
+        val thrown = errors.filterNotNull()
+        assertTrue("解析线程抛出异常: ${thrown.firstOrNull()}", thrown.isEmpty())
+
+        for (index in 0 until threadCount) {
+            assertNotNull("线程 $index 没拿到解析目标", targets[index])
+            for (other in index + 1 until threadCount) {
+                assertNotSame("线程 $index 与 $other 共用了同一个解析目标", targets[index], targets[other])
+            }
+        }
+
+        val firstMismatch = failures.firstNotNullOfOrNull { it.firstOrNull() }
+        if (firstMismatch != null) fail("复用目标串号: $firstMismatch")
+
+        assertEquals("并发复用不得产生越帧读取", staleBefore, IpPacketParser.staleAddressReads())
+    }
+
+    /**
+     * 一条线程的一轮: 奇偶交替 IPv4/IPv6, 逐字段比对。不一致只记录 (每线程前 10 条),
+     * 不抛异常 —— 断言统一放在 join 之后, 失败信息才稳定可读。
+     */
+    private fun parseAndCheck(
+        thread: Int,
+        iteration: Int,
+        target: IpPacketParser.ParsedPacket,
+        failures: MutableList<String>,
+    ) {
+        val isIpv4 = iteration % 2 == 0
+        val src = if (isIpv4) v4Address(thread, iteration, 1) else v6Address(thread, iteration, 1)
+        val dst = if (isIpv4) v4Address(thread, iteration, 2) else v6Address(thread, iteration, 2)
+        val packet = if (isIpv4) ipv4FromBytes(src, dst) else ipv6FromBytes(src, dst)
+        val parsed =
+            if (isIpv4) {
+                IpPacketParser.parseIpv4Header(buffer(packet), target)
+            } else {
+                IpPacketParser.parseIpv6Header(buffer(packet), target)
+            }
+
+        val where = "线程 $thread 第 $iteration 轮"
+        if (parsed == null) {
+            recordFailure(failures, "$where 解析返回 null")
+            return
+        }
+        if (parsed !== target) recordFailure(failures, "$where 没有写回复用目标")
+        if (parsed.srcLow != low32(src)) {
+            recordFailure(failures, "$where srcLow=${parsed.srcLow} 期望 ${low32(src)}")
+        }
+        if (parsed.dstLow != low32(dst)) {
+            recordFailure(failures, "$where dstLow=${parsed.dstLow} 期望 ${low32(dst)}")
+        }
+        if (!parsed.srcIp.address.contentEquals(src)) {
+            recordFailure(
+                failures,
+                "$where srcIp=${parsed.srcIp.hostAddress} 期望 ${InetAddress.getByAddress(src)}",
+            )
+        }
+        if (!parsed.dstIp.address.contentEquals(dst)) {
+            recordFailure(
+                failures,
+                "$where dstIp=${parsed.dstIp.hostAddress} 期望 ${InetAddress.getByAddress(dst)}",
+            )
+        }
+    }
+
+    /** 共享目标被误用时每条线程会产出成千上万条不一致, 只留前几条用于定位。 */
+    private fun recordFailure(
+        failures: MutableList<String>,
+        message: String,
+    ) {
+        if (failures.size < MAX_REPORTED_FAILURES) failures += message
     }
 
     // ---------------------------------------------------------------- helpers
@@ -405,6 +655,67 @@ class IpPacketParserTest {
         return pkt
     }
 
+    /** 线程/迭代唯一的 IPv4 地址 (tag 区分 src/dst), 用于断言结果没被别的线程覆盖。 */
+    private fun v4Address(
+        thread: Int,
+        iteration: Int,
+        tag: Int,
+    ): ByteArray =
+        byteArrayOf(
+            10.toByte(),
+            thread.toByte(),
+            (((iteration shr 8) shl 4) or tag).toByte(),
+            iteration.toByte(),
+        )
+
+    /** 同上, IPv6: 前 4 字节固定 2001:db8:, 其余字节随线程/迭代/tag 变化 (低 32 位也会变)。 */
+    private fun v6Address(
+        thread: Int,
+        iteration: Int,
+        tag: Int,
+    ): ByteArray {
+        val bytes = ByteArray(16)
+        bytes[0] = 0x20
+        bytes[1] = 0x01
+        bytes[2] = 0x0d
+        bytes[3] = 0xb8.toByte()
+        bytes[4] = tag.toByte()
+        bytes[5] = thread.toByte()
+        bytes[6] = (iteration shr 8).toByte()
+        bytes[7] = iteration.toByte()
+        for (i in 8 until 16) bytes[i] = (thread * 97 + tag * 31 + i + iteration).toByte()
+        return bytes
+    }
+
+    /** 参考口径的低 32 位: IPv4 取全 4 字节, IPv6 取后 4 字节 (与连接 key 的取样规则一致)。 */
+    private fun low32(bytes: ByteArray): Long {
+        val offset = bytes.size - 4
+        return ((bytes[offset].toLong() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toLong() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toLong() and 0xFF) shl 8) or
+            (bytes[offset + 3].toLong() and 0xFF)
+    }
+
+    private fun ipv4FromBytes(
+        src: ByteArray,
+        dst: ByteArray,
+    ): ByteArray {
+        val pkt = ipv4Packet(ByteArray(8))
+        System.arraycopy(src, 0, pkt, 12, 4)
+        System.arraycopy(dst, 0, pkt, 16, 4)
+        return pkt
+    }
+
+    private fun ipv6FromBytes(
+        src: ByteArray,
+        dst: ByteArray,
+    ): ByteArray {
+        val pkt = ipv6Packet(ByteArray(8))
+        System.arraycopy(src, 0, pkt, 8, 16)
+        System.arraycopy(dst, 0, pkt, 24, 16)
+        return pkt
+    }
+
     /**
      * **独立于生产实现**的参考公式: 低位取样 + 位布局按 `AGENTS.md`/历史实现写死。
      * IPv4 取 bytes[0..3]; IPv6 取 bytes[12..15]。
@@ -423,5 +734,10 @@ class IpPacketParserTest {
                 (b[off + 3].toLong() and 0xFF)
         }
         return (low(src) shl 48) xor (low(dst) shl 32) xor (srcPort.toLong() shl 16) xor dstPort.toLong()
+    }
+
+    private companion object {
+        /** 每条线程最多记录的不一致条数 (共享目标时会产出成千上万条)。 */
+        const val MAX_REPORTED_FAILURES = 10
     }
 }

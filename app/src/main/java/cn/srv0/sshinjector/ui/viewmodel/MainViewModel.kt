@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
+import cn.srv0.sshinjector.data.remote.ssh.PendingHostKeyTrust
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.VpnState
 import cn.srv0.sshinjector.domain.obs.LogLevel
@@ -27,6 +28,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -415,6 +417,48 @@ class MainViewModel
                     }
                 }
             }
+        }
+
+        /**
+         * 等待用户确认的主机密钥 (首次信任); 没有请求时为 null。
+         *
+         * 直接委托 [VpnController.pendingHostKeyTrust]: 状态活在进程级单例闸门里,
+         * Activity 重建后对话框仍能拿到同一个请求 (requestId 不变, 迟到答案由闸门丢弃)。
+         * 用 getter 而不是构造期快照, 保证始终读到控制器当前的那条流。
+         */
+        val pendingHostKeyTrust: StateFlow<PendingHostKeyTrust?>
+            get() = vpnController.pendingHostKeyTrust
+
+        /**
+         * 「信任并连接」: 只接受当前请求 id, 迟到/重复答案返回 false。
+         *
+         * [VpnController.hostKeyTrustGate] 为 null (未接线 / 单测装配) 时是安全 no-op 并返回
+         * false: 未知主机本来就会 fail closed, UI 不需要为此加分支。
+         */
+        fun approveHostKey(requestId: Long): Boolean = vpnController.hostKeyTrustGate?.approve(requestId) == true
+
+        /** 「取消连接」: 语义同 [approveHostKey], 结果反向。 */
+        fun rejectHostKey(requestId: Long): Boolean = vpnController.hostKeyTrustGate?.reject(requestId) == true
+
+        /**
+         * 断开/销毁路径的取消: 清空待确认请求并让等待组失败。
+         *
+         * 闸门为 null 时同样是安全 no-op。
+         */
+        fun cancelHostKeyTrust() {
+            vpnController.hostKeyTrustGate?.cancelAll()
+        }
+
+        /**
+         * 根级确认框的可见性开关 (由 MainActivity 的 onStart/onStop 维护)。
+         *
+         * 闸门默认**不可见** (fail closed): onStart 之前 (后台/开机自连) 的请求立即失败。
+         * false: 闸门拒绝当前请求, 并让新请求立即失败而不是把 KEX 线程挂到 120s 超时
+         * (后台/开机自连不占线程); true 只恢复后续请求的提示, 不复活已拒绝的请求。
+         * [VpnController.hostKeyTrustGate] 为 null (未接线 / 单测装配) 时是安全 no-op。
+         */
+        fun setHostKeyTrustUiAvailable(available: Boolean) {
+            vpnController.hostKeyTrustGate?.setUiAvailable(available)
         }
 
         val allServers =

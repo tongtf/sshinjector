@@ -40,7 +40,8 @@ class ConnectivityProber(
         ) : Result
     }
 
-    private data class Endpoint(
+    /** 解析后的探测端点; internal 供单测直接断言 scheme → TLS/端口映射。 */
+    internal data class Endpoint(
         val host: String,
         val port: Int,
         val path: String,
@@ -345,7 +346,8 @@ class ConnectivityProber(
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
-    private fun parseEndpoint(url: String): Endpoint {
+    /** URI → Endpoint (http/https 都支持; 端口按 scheme 缺省 80/443, https 走 TLS)。internal 供单测。 */
+    internal fun parseEndpoint(url: String): Endpoint {
         val uri = URI(url)
         val scheme = uri.scheme?.lowercase() ?: throw IllegalArgumentException("no scheme")
         require(scheme == "http" || scheme == "https") { "unsupported scheme: $scheme" }
@@ -364,7 +366,17 @@ class ConnectivityProber(
     }
 
     companion object {
-        /** 默认探测端点: 香港/海外服务器出口可达; 收到任意 HTTP 状态行都算可用 (可配置覆盖)。 */
+        /**
+         * 默认探测端点: NCSI, 香港/海外服务器出口可达; 收到任意 HTTP 状态行都算可用 (可配置覆盖)。
+         *
+         * 2026-12-23 复核过改 HTTPS (`https://www.msftconnecttest.com/connecttest.txt`) 的可行性:
+         * 该主机名解析到 Akamai 边缘, 边缘返回的证书 SAN 只有 `a248.e.akamai.net` /
+         * `*.akamaihd.net` 等, **不含** `www.msftconnecttest.com` (对 4 个不同边缘 IP + SNI 用
+         * openssl s_client 实测), 而 [openHttpStreams] 强制 `endpointIdentificationAlgorithm =
+         * "HTTPS"` 做主机名校验 → 改成 HTTPS 默认会让每次探测都握手失败并归因 REMOTE (UI 常驻
+         * "连接异常")。同一地址明文 HTTP 返回 200, 故默认保持 HTTP。
+         * 用户自定义端点不受影响: [parseEndpoint] 按 scheme 决定端口与 TLS, https 照样可用。
+         */
         const val DEFAULT_ENDPOINT = "http://www.msftconnecttest.com/connecttest.txt"
 
         /**

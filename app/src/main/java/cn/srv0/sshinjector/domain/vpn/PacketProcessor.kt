@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import androidx.annotation.VisibleForTesting
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
@@ -45,6 +46,16 @@ class PacketProcessor
 
         private val stats = PacketStats()
         private val statsScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+
+        /**
+         * 当前线程的**复用解析目标**: 正常路径每包 0 分配 (ParsedPacket 不再每包 new)。
+         *
+         * 用 [ThreadLocal] 而不是普通字段: [processIpv4Packet]/[processIpv6Packet] 的 API 没有线程
+         * 约束, 而 ParsedPacket 是可变目标, 两个线程共享会让一个线程看到另一个线程的包。生产上只有
+         * packetLoop 一条线程在调, 所以实际只有一个实例; 首次调用时建, 之后恒定复用。
+         */
+        private val parseTarget: ThreadLocal<IpPacketParser.ParsedPacket> =
+            ThreadLocal.withInitial { IpPacketParser.newParseTarget() }
 
         @Volatile private var tunSink: TunSink? = null
 
@@ -143,7 +154,7 @@ class PacketProcessor
          * 返回 false = 未处理（解析失败/不支持协议/DNS 拦截失败）→ 已计数，调用方丢弃即可，**不得回注 TUN**。
          */
         fun processIpv4Packet(buffer: ByteBuffer): Boolean {
-            val parsed = IpPacketParser.parseIpv4Header(buffer) ?: return dropUnhandled()
+            val parsed = IpPacketParser.parseIpv4Header(buffer, parseTarget.get()) ?: return dropUnhandled()
             val handled =
                 when (parsed.protocol) {
                     0x06 -> tcpStateMachine.processTcpPacket(buffer, parsed)
@@ -169,7 +180,7 @@ class PacketProcessor
                 droppedIpv6Count.incrementAndGet()
                 return false
             }
-            val parsed = IpPacketParser.parseIpv6Header(buffer) ?: return dropUnhandled()
+            val parsed = IpPacketParser.parseIpv6Header(buffer, parseTarget.get()) ?: return dropUnhandled()
             val handled =
                 when (parsed.protocol) {
                     0x06 -> tcpStateMachine.processTcpPacket(buffer, parsed)
@@ -242,4 +253,15 @@ class PacketProcessor
          * (路由没盖住或应用只发 AAAA), 是"某站点打不开"的一眼线索。
          */
         fun ipv6Diagnostics(): String = "IPv6 丢弃 ${droppedIpv6Count.get()} 个"
+
+        /**
+         * 仅供单测: 本线程的复用解析目标容器 ([parseTarget] 本身, 不是它当前持有的值)。
+         *
+         * `PacketProcessorParseTargetTest` 用它断言线程隔离契约 (同线程复用 / 跨线程互不相同),
+         * 生产代码绝不调用。返回 [ThreadLocal] 而不是 `get()` 的值, 是为了保留"声明类型必须是
+         * ThreadLocal"这条回归线: 一旦 [parseTarget] 退化成共享的普通字段, 本访问器直接编译失败,
+         * 比原先经反射的运行期类型断言更早暴露。
+         */
+        @VisibleForTesting
+        internal fun parseTargetThreadLocalForTest(): ThreadLocal<IpPacketParser.ParsedPacket> = parseTarget
     }

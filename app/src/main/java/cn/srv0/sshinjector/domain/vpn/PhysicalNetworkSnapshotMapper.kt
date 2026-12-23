@@ -56,6 +56,7 @@ internal data class NetworkFacts(
             isCellular = isCellular,
             hasInternet = hasInternet,
             isValidated = isValidated,
-            dnsServers = dnsServers,
+            // 防御性拷贝: 快照一旦发布就不能被调用方后续修改源列表而追溯改变 (只在此边界拷一次)。
+            dnsServers = dnsServers.toList(),
         )
 }

@@ -1,5 +1,7 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.testing.FakeTunnelChannel
+import cn.srv0.sshinjector.testing.awaitUntil
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -8,9 +10,6 @@ import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
-import java.io.ByteArrayInputStream
-import java.io.InputStream
-import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
@@ -22,8 +21,14 @@ import java.nio.channels.SocketChannel
  * `sendReply` 入队, 读到 -1 立刻 `close()` → 队列里剩下的字节被事件环 cancel 丢弃。
  * 现场形态: 无 Content-Length 的响应偶发整段丢失 (CI 上 `fetchExitIp` 读到 null)。
  *
- * 构造确定性: 回程 4MB + 服务端 512KB `SO_SNDBUF` + 客户端先 sleep 不读 → EOF 时
- * 队列必然非空。旧实现只收到内核缓冲里的前 ~0.5MB, 新实现必须收到完整 4MB。
+ * 构造确定性: 回程 4MB + 客户端先不读 → EOF 时回程队列必然非空 (4MB 远大于内核缓冲)。
+ * 旧实现只能收到内核缓冲里的那些字节 (本机实测 0.5~2.9MB, 随内核缓冲浮动), 新实现必须收到完整 4MB。
+ *
+ * "先不读"不用 sleep 赌时序: 有界等到回程已全部从隧道读入 (见 [returnBytesReadFromTunnel]),
+ * 此刻客户端一个字节都没读, 队列必有积压; 旧实现 EOF 即 close 仍会确定性丢尾。
+ *
+ * 隧道替身用共享 harness 的 [FakeTunnelChannel]: `feed(4MB)` + `closeInput()`
+ * 与旧局部替身的 `ByteArrayInputStream(payload)` 读语义一致 (读完即 EOF)。
  */
 class Socks5EofFlushTest {
     private lateinit var server: Socks5ProxyServer
@@ -34,8 +39,12 @@ class Socks5EofFlushTest {
     @Before
     fun setUp() =
         runBlocking {
+            val tunnel = FakeTunnelChannel()
+            // 回程一次性可读, 读完即 EOF (等价于 ByteArrayInputStream(payload))
+            tunnel.feed(payload)
+            tunnel.closeInput()
             val factory = mock<SshChannelFactory>()
-            whenever(factory.createDirectChannel(any(), any())).thenReturn(EofBurstTunnel(payload))
+            whenever(factory.createDirectChannel(any(), any())).thenReturn(tunnel)
             server = Socks5ProxyServer(factory, DnsInterceptor(), SshIoDispatcher())
             server.setExpectedAuth("testUser", "testPass")
             port = server.start(0, "127.0.0.1").getOrThrow()
@@ -55,10 +64,13 @@ class Socks5EofFlushTest {
             sock.connect(InetSocketAddress("127.0.0.1", port))
             try {
                 handshakeAuthConnect(sock)
-                // 请求内容不重要: 假隧道的 outputStream 直接丢弃
+                // 请求内容不重要: 假隧道的 outputStream 只记录
                 sock.write(ByteBuffer.wrap("GET / HTTP/1.1\r\nHost: echo.test\r\n\r\n".toByteArray()))
-                // 先不读: 让服务端回程队列在 EOF 时必然有积压
-                Thread.sleep(300)
+                // 先不读: 有界等待回程已全部从隧道读入 (4MB 远大于内核缓冲,
+                // 所以 EOF 时刻队列必然还有积压 —— 正是旧实现丢尾的触发条件)。
+                awaitUntil(10_000, "回程必须先全部读入 (下行累计 == 4MB) 再让客户端开始读") {
+                    returnBytesReadFromTunnel() >= payload.size.toLong()
+                }
 
                 val got = readUntilEof(sock)
                 assertEquals("远端 clean EOF 前必须把回程队列全部写完", payload.size, got.size)
@@ -70,6 +82,21 @@ class Socks5EofFlushTest {
                 sock.close()
             }
         }
+
+    /**
+     * 已从隧道读回的累计字节 = 活跃连接的「下行累计」([Socks5ProxyServer.diagnostics])
+     * + 已关闭连接的会话下行累计 ([Socks5ProxyServer.totalDownBytes])。
+     *
+     * 加上已关闭的部分: 旧实现 EOF 即 close, 连接会从 diagnostics 里消失, 只看活跃值
+     * 会把"队列被丢"伪装成一次等待超时; 用累计值则旧实现照样越过等待, 由字节数断言
+     * 给出"只收到半截"的明确失败。
+     */
+    private fun returnBytesReadFromTunnel(): Long {
+        val text = server.diagnostics()
+        val match = Regex("下行累计 (\\d+)B").find(text)
+        if (match == null) throw AssertionError("诊断串缺少『下行累计 NB』: $text")
+        return server.totalDownBytes + match.groupValues[1].toLong()
+    }
 
     private fun assertRange(
         got: ByteArray,
@@ -146,30 +173,5 @@ class Socks5EofFlushTest {
             if (r > 0) out.write(buf.array(), 0, r)
         }
         return out.toByteArray()
-    }
-
-    /** 回程一次性可读 (ByteArrayInputStream), 读完即 EOF。 */
-    private class EofBurstTunnel(
-        private val payload: ByteArray,
-    ) : TunnelChannel {
-        private val input: InputStream = ByteArrayInputStream(payload)
-        private val output: OutputStream =
-            object : OutputStream() {
-                override fun write(b: Int) = Unit
-
-                override fun write(
-                    b: ByteArray,
-                    off: Int,
-                    len: Int,
-                ) = Unit
-            }
-
-        override fun connect(timeoutMs: Int): Boolean = true
-
-        override val inputStream: InputStream get() = input
-        override val outputStream: OutputStream get() = output
-        override val isConnected: Boolean get() = true
-
-        override fun disconnect() = Unit
     }
 }

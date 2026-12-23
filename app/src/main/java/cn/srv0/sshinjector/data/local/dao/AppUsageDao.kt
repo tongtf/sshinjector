@@ -2,6 +2,7 @@ package cn.srv0.sshinjector.data.local.dao
 
 import androidx.room.Dao
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Upsert
 import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
 import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
@@ -54,6 +55,32 @@ interface AppUsageDao {
     @Query("DELETE FROM app_usage_daily WHERE day = (SELECT MIN(day) FROM app_usage_daily)")
     suspend fun deleteOldestDay(): Int
 
+    /**
+     * 在**单个事务**里把日用量表淘汰到 [maxRows] 行以内 (整天删除, 最多 [maxDays] 天)。
+     *
+     * 为什么必须是一个 DAO 方法而不是调用方循环: 事务外的 count/delete 交替, 两次调用之间可以
+     * 插进别的写入或另一次淘汰, 表状态在循环中途漂移 (并发下"剩余行数"不可信)。事务内 count 与
+     * 删除看到同一份快照, 返回的 [AppUsageTrimResult.remainingRows] 就是事务结束时的真实行数。
+     *
+     * 语义与旧 `AppUsageStore` 内联循环逐条一致: 只有行数 `> maxRows` 才删 (恰好等于上限不删);
+     * 每删一天重新计数; `deleteOldestDay` 返回 0 (表已空) 立即停止; 最多删 [maxDays] 天。
+     * 任一步抛异常时整个事务回滚 (一行不删), 异常原样抛给调用方。
+     */
+    @Transaction
+    suspend fun trimToMaxRows(
+        maxRows: Int,
+        maxDays: Int,
+    ): AppUsageTrimResult {
+        var rows = countAll()
+        var deletedDays = 0
+        while (rows > maxRows && deletedDays < maxDays) {
+            if (deleteOldestDay() <= 0) break
+            rows = countAll()
+            deletedDays++
+        }
+        return AppUsageTrimResult(deletedDays = deletedDays, remainingRows = rows)
+    }
+
     @Query("SELECT * FROM app_limits")
     suspend fun limits(): List<AppLimitEntity>
 
@@ -63,3 +90,9 @@ interface AppUsageDao {
     @Query("DELETE FROM app_limits WHERE uid IN (:uids)")
     suspend fun deleteLimits(uids: List<Int>)
 }
+
+/** [AppUsageDao.trimToMaxRows] 的结果: 本次事务删掉的整天数与事务结束时的行数。 */
+data class AppUsageTrimResult(
+    val deletedDays: Int,
+    val remainingRows: Int,
+)

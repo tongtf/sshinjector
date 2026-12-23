@@ -177,6 +177,16 @@
     <string name="server_host_fingerprint_label">已信任的主机密钥指纹</string>
     <string name="server_host_fingerprint_none">尚未信任（首次连接时自动记录）</string>
     <string name="server_host_fingerprint_hint">如何核对：登录服务器执行 ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub，比对上方指纹是否一致。</string>
+    <string name="server_host_key_db_label">数据库中的主机密钥指纹</string>
+    <string name="server_host_key_conflict">数据库与 known_hosts 的指纹不一致，已拒绝信任。请先在服务器上核对指纹，再点击重置。</string>
+    <string name="server_host_key_db_only">known_hosts 中没有该主机的记录，当前信任以数据库指纹为准。</string>
+    <string name="host_key_trust_title">首次连接 / 确认主机密钥</string>
+    <string name="host_key_trust_host">服务器: %1$s:%2$d</string>
+    <string name="host_key_trust_key_type">密钥类型: %1$s</string>
+    <string name="host_key_trust_fingerprint_label">SHA256 指纹</string>
+    <string name="host_key_trust_hint">可在服务器执行 ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub 核对</string>
+    <string name="host_key_trust_confirm">信任并继续</string>
+    <string name="host_key_trust_cancel">取消</string>
     <string name="biometric_unavailable_message">无法进行生物识别校验，已取消连接。请在密钥管理中重新生成不带生物识别保护的密钥。</string>
     <string name="server_set_default">设置为默认服务器</string>
     <string name="server_enable_ipv6">启用 IPv6</string>
@@ -235,6 +245,7 @@
     <string name="wizard_require_login_username">请填写登录账户</string>
     <string name="wizard_success_detail" formatted="false">隧道账号 %1$s 已配置，已自动生成密钥 %2$s。保存后即可连接。</string>
     <string name="wizard_local_only_detail" formatted="false">已生成密钥 %1$s，可稍后手动配置服务器端。</string>
+    <string name="wizard_host_key_unavailable">未能记录主机指纹，首次连接时将要求确认。</string>
 
 
     <!-- 密钥管理 -->
@@ -311,6 +322,7 @@
     <string name="log_export_done">已导出到下载: %1$s</string>
     <string name="log_export_failed">导出失败</string>
     <string name="log_cleared">日志已清空</string>
+    <string name="log_redact_on_export">导出时脱敏</string>
 
     <!-- 域名访问统计 (DomainStatsScreen) -->
     <string name="settings_domain_stats">域名访问统计</string>
@@ -580,6 +592,7 @@
     <string name="domain_list_url_help">填写返回域名列表的 URL；保存后从该地址拉取</string>
     <string name="adblock_remote_url_help">填写广告规则文本的 URL；留空则只使用内置/自定义规则</string>
     <string name="adblock_refresh_interval_help">自动拉取间隔（5–1440 分钟）</string>
+    <string name="adblock_save_failed">保存失败，请重试</string>
     <string name="key_content_label">私钥 / 公钥内容</string>
     <string name="key_content_help">粘贴完整内容（含 BEGIN/END 行）；公钥为一行 ssh-... 文本</string>
     <string name="resource_app_max_conns_help">留空 = 跟随分类；填写正整数（最多 3 位）</string>

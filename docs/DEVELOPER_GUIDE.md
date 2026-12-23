@@ -42,7 +42,8 @@ python3 scripts/check_coverage.py
 **脚本引用 APK 一律用 glob**。
 
 签名：根目录 `keystore.properties` + `keystore/release.jks`（gitignored），或 CI 的
-`KEYSTORE_*` / `RELEASE_KEYSTORE_B64`；缺失时回退本机 debug key 并告警。CI Release 会
+`KEYSTORE_*` / `RELEASE_KEYSTORE_B64`。debug 构建在缺失时回退本机 debug key 并告警；
+**release 构建缺配置或 storeFile 不存在时直接失败**（绝不回退 debug key）。CI Release 会
 用 `apksigner` 校验签名指纹。
 
 ## 3. 架构
@@ -107,7 +108,170 @@ JschSshClient (3 会话池) → SSH direct-tcpip
 - 变异冒烟：`python3 scripts/mutation_smoke.py`；
 - 黄金/属性测试：`DataPlaneSnapshotTest`、`PacketChecksumPropertyTest`。
 
+### 门禁自检
+
+三个结构/覆盖率门禁脚本都带 `--self-test`（合成夹具，不读真实仓库、不跑 Gradle）：
+
+```bash
+python3 scripts/check_file_size.py --self-test
+python3 scripts/check_layering.py --self-test
+python3 scripts/check_coverage.py --self-test
+```
+
+- `check_file_size`：临时目录里造超预算/白名单内/白名单过期/陈旧豁免的文件，验证行数预算、
+  有效白名单生效、过期条目不再豁免且被点名、非法白名单 JSON 被拒绝。
+- `check_layering`：合成 `domain/`、`ui/`、`data/` 源码，验证 import 规则正则
+  （domain 引 UI/DAO 报错、注释行忽略、ui 引 Entity/Room 报错、data 不设限）。
+- `check_coverage`：用合成 JaCoCo XML 验证按包 ratchet（含 `--max-drop` 放宽）、关键包绝对下限、
+  `overall_minimum`、缺根 LINE 计数、旧基线兼容与 `--update`（整体下限只升不降、人工下限保留）。
+
+CI 在 `lint-and-test` 里以纯 Python 步骤运行它们（不占 Gradle/runner 内存）：两条结构门禁先自检再
+`--strict`，覆盖率门禁只跑自检。**改门禁脚本必须保持其自检为绿**（自检失败 = 门禁本身回归成静默通过）。
+
 新增测试约定见 [[Testing]]（Wiki）或 `docs/specs/2026-11-30-test-coverage-plan.md`。
+
+### 无 Gradle 的套件验证
+
+Gradle 不可用 (或工作区被并发修改) 时, 用当前工作区源码验证单个套件, **不复用**旧编译产物。
+实例与完整报告见 `docs/specs/next-phase/2026-12-23-pure-suite-verification-N.md`。
+
+- **工具链**全部取自本机 Gradle 缓存与已装 SDK: `kotlin-compiler-embeddable` (入口
+  `org.jetbrains.kotlin.cli.jvm.K2JVMCompiler`)、kotlin-stdlib、`kotlinx-coroutines-core-jvm`、
+  `junit` + `hamcrest-core`、Mockito、`platforms/android-37.0/android.jar`; 测试源加
+  `-Xfriend-paths=<生产 classes>` 才能访问 `internal`。输出目录放仓库外 (系统临时目录)。
+- **先证实产物新鲜度**: `app/build` 里的 `.class` 比 `.kt` 旧时必须从源码重编生产源, 不得静默复用旧 class。
+- **Stub 只允许**给 Android/Hilt/生成类型 (如 `android.util.Log`) 提供最小实现, 且必须在报告里记录;
+  绝不 stub 被测代码本身。
+- **报告契约**: 结果写入 `docs/specs/next-phase/2026-12-23-pure-suite-verification-N.md`, 含
+  toolchain / suites / results / failures / limitations 五节; 同时更新
+  `docs/specs/next-phase/2026-12-23-verification-index.md`。
+- **硬性规则**: 只读流 (不改源码/测试/脚本/CI); 禁止 sleep 赌时序, 运行必须有界; 只覆盖 JVM 可跑的部分;
+  **不能替代** Gradle、覆盖率与变异测试。
+
+## JVM 测试 harness (2026-12-23)
+
+> 纯 JVM 组件测试 + 共享假边界，不引入新框架/新依赖。计划与验收口径见
+> `docs/specs/next-phase/2026-12-23-integration-harness-plan.md`。共享代码全部在 test source set：
+> `app/src/test/java/cn/srv0/sshinjector/testing/`（SOCKS 服务端夹具仍在 `domain/vpn/`）。
+
+### 文件地图
+
+| 文件 | 提供 |
+|---|---|
+| `testing/FakeTunSink.kt` | `TunSink` 替身：按序捕获包（`packets()`/`text()`）、`acceptWrites` 全局切失败、`failBatchWrites`（仅批量）、`failWritesWhen`（仅非阻塞 `write` 的逐包谓词）、`gateBlockingWrites()` 卡住阻塞写；计 `writeAttempts`/`batchAttempts`/`dropped`/`failedWrites`/`failedBatches`/`gateTimeouts` |
+| `testing/FakeTunnelChannel.kt` | `TunnelChannel` 替身：内存双向流 + `sessionId`/`transportAlive`，`feed`/`closeInput`/`loseSession`，`gateConnect`/`releaseConnect`，`connectResult`/`connectThrows`，`failWrites` |
+| `testing/MainDispatcherRule.kt` | JUnit4 规则：用例前 `setMain(StandardTestDispatcher)`、用例后 `resetMain`；`scheduler`/`advanceUntilIdle()`、`runRuleTest(timeout: Duration = 60.seconds)`（= `runTest(testDispatcher, timeout)`）与 companion `unconfined()` |
+| `testing/Wait.kt` | 有界等待：阻塞 `awaitUntil`/`awaitUntilLazy`/`awaitCount`/`awaitLatch`/`awaitNever`，挂起 `awaitValue`/`awaitValueLazy` |
+| `testing/TestScopeWait.kt` | `TestScope.awaitMainQueueUntil`：每次采样先 `runCurrent()` 再判条件 |
+| `testing/ViewModelTestSupport.kt` | `awaitState`/`awaitChannelValue`/`awaitDeferred`/`cancelAndDrain`（内建真实时钟，见下） |
+| `testing/TcpStateMachineFixture.kt` | `TcpStateMachineFixture`/`VpnControllerFixture`：各测试文件重复装配的唯一版本；`newStateMachine(tunWriterProvider = …)` 运行中换 TUN 出口、`stubExit(s)`/`stubExitsState(exits)` 配多出口与可推送的运行态快照、`stubActiveOrFallback(vararg plugins)` 定主出口插件序列，自带幂等 `close()`；交互断言 `verifyActiveOrFallbackReads(n)`、`verifyExitLookups(vararg ids)`、`verifyNoExitLookups()`、`verifyExitStops(vararg ids)`、`verifyNoExitStops()`、`verifyNoTunnelStart()` |
+| `domain/vpn/FakeTunnelFixtures.kt` | 共享 `FakeSocksServer`（真 loopback SOCKS5，多连接）/ `FakeSocksPlugin`（TUN/EOF 回调捕获）：服务端 `stallConnectReply`+`releaseConnectReply`、`beforeConnectReply`、`bannerThenClose`，观测 `awaitConnect`/`received()`；插件 `registerTunCallbackThrows` |
+
+### 用法
+
+```kotlin
+// 1) runTest 与规则共用同一个 scheduler（否则报 "Detected use of different schedulers"）
+@get:Rule val mainRule = MainDispatcherRule()
+
+@Test
+fun `case`() = runTest(mainRule.testDispatcher) { /* ... */ }
+
+@Test
+fun `case 2`() = mainRule.runRuleTest { /* 等价 runTest(testDispatcher)，不依赖 Main 当前状态 */ }
+
+@Test
+fun `short watchdog`() = mainRule.runRuleTest(timeout = 5.seconds) { /* 显式 timeout 覆盖默认 60s */ }
+
+// runRuleTest(timeout: Duration = 60.seconds) { … } = runTest(testDispatcher, timeout)
+//   timeout 是墙钟看门狗，不是虚拟时间预算：
+//   delay(10.seconds) 在 timeout = 50.milliseconds 下照样通过（虚拟时钟瞬间推进）
+//   协作式：只在挂起点抢占；不挂起的死循环/阻塞调用要靠 JUnit Timeout 或 CI 兜底
+//   默认 60s；显式 timeout 覆盖 kotlinx.coroutines.test.default_timeout 系统属性
+//   （runRuleTest 总是把 timeout 显式传给 runTest）
+
+// 2) 有界等待（Wait.kt）
+awaitUntil(5_000, "TUN 收到首包") { sink.packetCount >= 1 }   // 阻塞：真实线程/普通用例
+awaitNever(200, "不得再发关闭包") { sink.packetCount > 1 }     // 反向：窗口内必须始终不成立
+awaitUntilLazy(5_000, description = { "队列深度 ${queue.size}" }) { queue.isEmpty() } // 描述只在超时求值
+awaitValue(description = "上行包", supplier = { sink.packetCount }, predicate = { it > 0 }) // 挂起：TestScope 下走虚拟时间
+awaitValueLazy(description = { "最后观测 ${last.get()}" }, supplier = { last.get() }, predicate = { it > 0 })
+
+// 3) Main 队列上有真实 IO 续体 / 无限轮询时（TestScopeWait.kt）：每次采样先 runCurrent()，绝不 advanceUntilIdle
+awaitMainQueueUntil(timeoutMs = 5_000, description = "列表加载") { vm.items.isNotEmpty() }
+
+// 4) FakeTunSink：捕获 + 失败/阻塞开关
+val sink = FakeTunSink()
+sink.write(controlPacket)          // 控制包：失败只计 dropped，不抛
+sink.writeBlocking(returnPacket)    // 回程：返回真实结果
+assertEquals("ab", sink.text())     // 按写入顺序拼接（UTF-8）
+sink.acceptWrites = false           // 全局：之后写入全部失败且不捕获（断言 dropped）
+sink.failBatchWrites = true         // 只让 writeBlockingBatch 整体失败（测“批量失败 → 锁外关闭”）
+sink.failWritesWhen = { it.isNotEmpty() && it[0] == 0x45.toByte() } // 只让命中的非阻塞 write 失败
+
+// 5) FakeTunnelChannel：喂回程 / EOF / 建连异常
+val channel = FakeTunnelChannel(sessionId = "S1")
+channel.feed("HTTP/1.1 200 OK\r\n\r\n")  // 回程数据（内部复制，调用方可复用缓冲区）
+channel.closeInput()                    // 回程 EOF：之后 read 恒 -1
+val rejected = FakeTunnelChannel(connectThrows = IOException("boom")) // connect 记录后原样抛出
+// 另有 connectResult=false / gateConnect()+releaseConnect() / loseSession()
+
+// 6) ViewModelTestSupport：等状态 / 通道 / Deferred / 收尾（超时按真实毫秒）
+awaitState(vm.state, description = "列表加载") { it.items.isNotEmpty() }
+awaitChannelValue(vm.messages, description = "错误提示")
+awaitDeferred(vm.loadJob, description = "加载任务")
+vm.cancelAndDrain()  // 只 cancel 不 join 会偶发失败（在途 Default 续体漏进下一个用例）
+
+// 7) 夹具：始终在 finally / @After 关闭
+val fixture = TcpStateMachineFixture()
+try {
+    val sm = fixture.newStateMachine(plugin = FakeSocksPlugin(port))
+    // 运行中切换 TUN 出口：provider 在每个写点重新求值
+    val switched = fixture.newStateMachine(tunSink = null, tunWriterProvider = { if (cond) sinkA else sinkB })
+    // 交互断言：stub 调用不计数，stub → 触发被测代码 → verify，例如
+    fixture.stubExit("hk", hk); /* … 触发被测连接 … */ fixture.verifyExitLookups("hk")
+    // 这些 helper 只断言夹具自己的 tunnelManager；给 newStateMachine(tunnelManager = other) 传了别的实例时，
+    // 对 other 直接 Mockito verify。还有 verifyActiveOrFallbackReads(n) / verifyNoExitLookups() /
+    // verifyExitStops(vararg ids) / verifyNoExitStops() / verifyNoTunnelStart()。
+} finally {
+    fixture.close()  // reset 状态机 + 关闭自建 SshIoDispatcher；幂等
+}
+val vpn = VpnControllerFixture()
+try { vpn.newController() } finally { vpn.close() }
+
+// 8) FakeTunnelFixtures：真 loopback SOCKS5 + 可控服务端行为
+val server = FakeSocksServer(beforeConnectReply = { /* 应答写出前注入回程数据 */ })
+// 其它控制点（均可省略，无参 = 原语义）：
+//   FakeSocksServer(bannerThenClose = true)  应答后回 banner 再关闭（clean EOF 用例）
+server.stallConnectReply = true                  // 卡住 CONNECT 应答（必须在 CONNECT 到达之前设置）
+// … 触发被测连接 …
+assertTrue(server.awaitConnect(5, TimeUnit.SECONDS)) // CONNECT 已解析
+server.releaseConnectReply()                     // 放行
+val upstream = server.received()                 // CONNECT 之后实际收到的上行字节
+val plugin = FakeSocksPlugin(port, registerTunCallbackThrows = IllegalStateException("no callback"))
+```
+
+### 规则
+
+1. **只允许有界等待**：用 `Wait.kt` / `ViewModelTestSupport` / latch deadline；禁止 `Thread.sleep`、
+   禁止 `while (...) yield()` 类无界自旋（有 CI 挂死 26 分钟的前例）。
+2. **fake vs mock**：边界需要可观测状态或真实字节流时用手写 `Fake*`（`TunSink`、`TunnelChannel`、
+   真 loopback `FakeSocksServer`）；只关心调用与返回值的协作者用 Mockito `mock()` + `whenever`
+   （`TunnelManager`、Repository、`Context`）。命名：`Fake*` 替身 / `*Fixture` 装配器 / `*Rule` JUnit 规则。
+3. **ViewModel 里的无限轮询不能被虚拟时间推进**：有 `while (true)` 轮询协程时（如 `MainViewModel.init`），
+   不要 `advanceUntilIdle`，也不要在 `runTest` 里用挂起版 `awaitValue`（调度器会把虚拟时间一路推光 → 假超时）；
+   改用 `awaitMainQueueUntil`（每次采样先 `runCurrent()`）或 `ViewModelTestSupport` 的真实时钟等待。
+4. **等真实线程就切真实调度器**：`withContext(Dispatchers.Default) { withTimeout(...) { ... } }`；
+   `ViewModelTestSupport` 已内建这层，`awaitValue` 需自己包（`runTest` 的虚拟时钟推不动 `Dispatchers.IO/Default`）。
+5. **夹具必须关闭**：`TcpStateMachineFixture`/`VpnControllerFixture.close()` 放进 `finally` 或 `@After`，
+   否则自建的 `SshIoDispatcher` 线程与会话/对账 scope 会泄漏到后续用例。
+
+### 采纳策略
+
+**只在本来就要改某个测试文件时迁移**（机会式替换），一次一个文件并跑全量单测；禁止批量重写，
+禁止为了统一风格改动已绿的用例。本地替身引用归零后再删除（grep 计数为证），
+`scripts/check_test_baseline.py` 的用例下限只允许上调。harness 自身也有自测
+（`HarnessSelfTest`/`WaitNegativeTest`/`WaitLazyDescriptionTest`/`TestScopeWaitTest`/`ViewModelTestSupportTest`/
+`TcpStateMachineFixtureSelfTest`）：新增能力先补自测。
 
 ## 6. 发布
 

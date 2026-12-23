@@ -1,13 +1,14 @@
 package cn.srv0.sshinjector.domain.vpn
 
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import cn.srv0.sshinjector.testing.FakeTunSink
+import cn.srv0.sshinjector.testing.TcpStateMachineFixture
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.mockito.kotlin.mock
 import java.net.InetAddress
 import java.nio.ByteBuffer
 
@@ -23,10 +24,16 @@ import java.nio.ByteBuffer
  * 全部是同步纯调用: 不碰 TUN、不起线程、不 sleep。
  */
 class TcpPacketBuilderTest {
+    private val fixture = TcpStateMachineFixture()
     private val clientIp4 = InetAddress.getByName("10.0.0.2")
     private val serverIp4 = InetAddress.getByName("93.184.216.34")
     private val clientIp6 = InetAddress.getByName("fd00::2")
     private val serverIp6 = InetAddress.getByName("2606:4700:4700::1111")
+
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
 
     @Test
     fun `seqIsOlder follows RFC 1982 in both wrap directions`() {
@@ -270,20 +277,20 @@ class TcpPacketBuilderTest {
 
     @Test
     fun `synAckWritten is published only after a successful TUN write`() {
-        val sink = RecordingSink()
+        val sink = FakeTunSink()
         val sm = newStateMachine { sink }
         val c = conn()
         val packet = byteArrayOf(1, 2, 3)
 
-        sink.accept = false
+        sink.acceptWrites = false
         assertFalse("write=false 表示队列满, 包并未送达", sm.writeSynAck(c, packet))
         assertFalse("写失败不得放行回程闸门", c.synAckWritten)
-        assertTrue("失败的包不得计入已写", sink.written.isEmpty())
+        assertTrue("失败的包不得计入已写", sink.packets().isEmpty())
 
-        sink.accept = true
+        sink.acceptWrites = true
         assertTrue(sm.writeSynAck(c, packet))
         assertTrue("写成功才置位", c.synAckWritten)
-        assertEquals(1, sink.written.size)
+        assertEquals(1, sink.packetCount)
 
         val noSink = newStateMachine()
         val other = conn()
@@ -291,8 +298,10 @@ class TcpPacketBuilderTest {
         assertFalse(other.synAckWritten)
     }
 
+    /** 装配统一走 [TcpStateMachineFixture]; `tun` 保留用例里 `newStateMachine { sink }` 的写法。 */
+    @Suppress("ktlint:standard:function-signature") // 单行签名 + 长表达式: 两条规则互斥
     private fun newStateMachine(tun: () -> TunSink? = { null }): TcpStateMachine =
-        TcpStateMachine(mock<TunnelManager>(), tun, PacketStats(), SshIoDispatcher())
+        fixture.newStateMachine(tunSink = tun())
 
     private fun conn(
         srcIp: InetAddress = clientIp4,
@@ -346,19 +355,5 @@ class TcpPacketBuilderTest {
         zeroed[ipHeaderLen + 16] = 0
         zeroed[ipHeaderLen + 17] = 0
         return ChecksumCalculator.tcpChecksum(srcIp, dstIp, zeroed, ipHeaderLen, tcpLen).toInt() and 0xFFFF
-    }
-
-    /** 只记录写入、可切换成功/失败的最小 [TunSink]。 */
-    private class RecordingSink : TunSink {
-        val written = mutableListOf<ByteArray>()
-        var accept = true
-
-        override fun write(data: ByteArray): Boolean {
-            if (!accept) return false
-            written += data
-            return true
-        }
-
-        override fun writeBlocking(data: ByteArray): Boolean = write(data)
     }
 }

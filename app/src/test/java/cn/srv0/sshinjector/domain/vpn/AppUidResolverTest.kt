@@ -2,6 +2,7 @@ package cn.srv0.sshinjector.domain.vpn
 
 import android.content.Context
 import android.net.ConnectivityManager
+import cn.srv0.sshinjector.testing.awaitUntil
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -183,16 +184,17 @@ class AppUidResolverTest {
 
     /**
      * 有界等待异步那一半落账 (查询在单线程池里跑, 计数不是同步的)。
-     * **必须**有 deadline: 无界自旋曾把 CI 挂死 26 分钟, 见 AGENTS「Tests」。
+     * 等待走 harness 的 [awaitUntil] (deadline + 条件驱动, 禁止无界 while / sleep, 见 AGENTS「Tests」);
+     * 超时仍保留原信息里的最终诊断串, 否则只知道"没等到"、不知道当时记了什么。
      */
     private fun awaitDiagnostics(
         resolver: AppUidResolver,
         needle: String,
     ) {
-        val deadline = System.currentTimeMillis() + 5_000
-        while (System.currentTimeMillis() < deadline && !resolver.diagnostics().contains(needle)) {
-            Thread.sleep(10)
+        try {
+            awaitUntil(5_000, "$needle 必须在 5s 内出现") { resolver.diagnostics().contains(needle) }
+        } catch (e: AssertionError) {
+            throw AssertionError("$needle 必须在 5s 内出现: ${resolver.diagnostics()}", e)
         }
-        assertTrue("$needle 必须在 5s 内出现: ${resolver.diagnostics()}", resolver.diagnostics().contains(needle))
     }
 }

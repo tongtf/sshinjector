@@ -9,24 +9,21 @@ import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.ResourceLimits
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingRuleEditor
-import kotlinx.coroutines.Dispatchers
+import cn.srv0.sshinjector.testing.MainDispatcherRule
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
@@ -38,13 +35,17 @@ import org.mockito.kotlin.whenever
 /**
  * 日志页 ViewModel (2026-12-23 N2-03): 环形缓冲 / clear 截止线 / 一键路由结果映射 / 撤销失败恢复。
  *
- * 全部用例跑在 [StandardTestDispatcher] 上: 日志流由 [MutableSharedFlow] 手动灌入 (先
+ * 全部用例跑在 [MainDispatcherRule] 提供的 `StandardTestDispatcher` 上 (`runTest(mainRule.testDispatcher)`
+ * 与之共享同一个 scheduler): 日志流由 [MutableSharedFlow] 手动灌入 (先
  * `advanceUntilIdle()` 让 init 里的 collector 订阅上), 路由写入口是 mock, 没有任何真实线程或等待。
  * 级别筛选在 `LogScreen` 的 Compose `remember` 里, 不在 ViewModel 中 —— 这里只断言 ViewModel
  * 原样保留级别。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class LogViewModelTest {
+    @get:Rule
+    val mainRule = MainDispatcherRule()
+
     private lateinit var vpnController: VpnController
     private lateinit var editor: RoutingRuleEditor
     private lateinit var exits: ProxyExitRepository
@@ -55,7 +56,6 @@ class LogViewModelTest {
 
     @Before
     fun setUp() {
-        Dispatchers.setMain(StandardTestDispatcher())
         vpnController = mock()
         editor = mock()
         exits = mock()
@@ -66,11 +66,6 @@ class LogViewModelTest {
         whenever(vpnController.logFlow).thenReturn(logFlow)
         whenever(exits.allExitsFlow).thenReturn(flowOf(emptyList()))
         whenever(settings.multiExitEnabled).thenReturn(multiExitEnabled)
-    }
-
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
     }
 
     // ---- 工具 ----
@@ -106,8 +101,7 @@ class LogViewModelTest {
 
     @Test
     fun `ring buffer keeps the newest entries in order and evicts from the head at the cap`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = newViewModel(logUiMax = 3)
             try {
                 advanceUntilIdle()
@@ -133,8 +127,7 @@ class LogViewModelTest {
 
     @Test
     fun `clear drops the backlog before the cutoff while newer entries and their levels survive`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = newViewModel()
             try {
                 advanceUntilIdle()
@@ -170,8 +163,7 @@ class LogViewModelTest {
 
     @Test
     fun `applyDomain maps decision outcomes to sentinels and repeated outcomes bump the token`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = newViewModel()
             try {
                 advanceUntilIdle()
@@ -216,8 +208,7 @@ class LogViewModelTest {
 
     @Test
     fun `applyDomain failure reports FAILED and leaves no undo token`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = newViewModel()
             try {
                 advanceUntilIdle()
@@ -238,8 +229,7 @@ class LogViewModelTest {
 
     @Test
     fun `failed undo restores the undo token and a successful undo clears it`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = newViewModel()
             try {
                 advanceUntilIdle()
@@ -276,8 +266,7 @@ class LogViewModelTest {
 
     @Test
     fun `applyDomain delegates once with the trimmed domain and exact exit, blank is a no-op`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = newViewModel()
             try {
                 advanceUntilIdle()

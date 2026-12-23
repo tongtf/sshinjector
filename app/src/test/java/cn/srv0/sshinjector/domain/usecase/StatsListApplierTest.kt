@@ -23,6 +23,7 @@ import org.mockito.kotlin.doSuspendableAnswer
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * 只覆盖 [StatsListApplier] 的接线与串行 (纯变换的语义在 `StatsListOpsTest`):
@@ -59,7 +60,7 @@ class StatsListApplierTest {
 
     @Test
     fun `apply writes all three stats keys and reloads both sides`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val fake = FakeKeys()
             val settings = newSettings(fake)
             val domainList = mock<DomainListManager>()
@@ -85,7 +86,7 @@ class StatsListApplierTest {
 
     @Test
     fun `domain-list-only apply does not recompile the ad matcher`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val fake = FakeKeys()
             val domainList = mock<DomainListManager>()
             val vpn = mock<VpnController>()
@@ -99,7 +100,7 @@ class StatsListApplierTest {
 
     @Test
     fun `restore writes the token back and reloads both sides`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val fake = FakeKeys()
             val domainList = mock<DomainListManager>()
             val vpn = mock<VpnController>()
@@ -116,7 +117,7 @@ class StatsListApplierTest {
 
     @Test
     fun `empty batch is a no-op that still returns the current state as token`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val fake = FakeKeys()
             fake.adRules = "||keep.com^"
             val domainList = mock<DomainListManager>()

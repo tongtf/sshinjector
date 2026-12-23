@@ -8,34 +8,34 @@ import cn.srv0.sshinjector.domain.obs.AppLogHub
 import cn.srv0.sshinjector.domain.obs.AppMetrics
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
+import cn.srv0.sshinjector.domain.vpn.ConnectivityProber
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_DOMAIN_SPLIT
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_REMOTE
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_SYSTEM
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.domain.vpn.DomainStatsStore
+import cn.srv0.sshinjector.domain.vpn.ProbeUrlValidator
 import cn.srv0.sshinjector.domain.vpn.StatsSuggestionStore
 import cn.srv0.sshinjector.domain.vpn.SuggestionDirection
 import cn.srv0.sshinjector.domain.vpn.SuggestionNote
 import cn.srv0.sshinjector.domain.vpn.SuggestionTarget
+import cn.srv0.sshinjector.testing.MainDispatcherRule
 import cn.srv0.sshinjector.ui.viewmodel.dnsModeLabel
 import cn.srv0.sshinjector.ui.viewmodel.nextDnsMode
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.ArgumentMatchers.anyInt
 import org.mockito.kotlin.any
@@ -46,23 +46,27 @@ import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import java.io.File
 
 /**
  * 设置页 ViewModel (测试计划 N2-07, 2026-12-23): 各 StateFlow 镜像 / 存储委托 / DNS 模式副作用 /
  * 域名统计轮询。
  *
  * 基座按计划 §3.1: [SettingsDataStore] 与 [VpnController] 是 mock, [StatsSuggestionStore] 用真实
- * 实例 (纯 JVM), [DomainStatsStore] 只关心 `size()` 所以也是 mock。全程 [StandardTestDispatcher]
- * 虚拟时间, 不 sleep、不无界等待; 每个用例结束取消 `viewModelScope`, 错误分支隔离 [AppLogHub]。
+ * 实例 (纯 JVM), [DomainStatsStore] 只关心 `size()` 所以也是 mock。全程 [MainDispatcherRule]
+ * 提供的 `StandardTestDispatcher` 虚拟时间, 不 sleep、不无界等待; 每个用例结束取消 `viewModelScope`, 错误分支隔离 [AppLogHub]。
  *
- * 边界: probe URL 的合法性校验在 Compose 层 (`SettingsSections.isValidProbeUrl`, private), ViewModel
- * 只做 `ifBlank { null }` 转发 —— 这里锁的是 ViewModel 的真实契约, 不是 UI 的校验。
+ * 边界: probe URL 的校验规则已收敛到 [cn.srv0.sshinjector.domain.vpn.ProbeUrlValidator] (domain 单源),
+ * 输入框与 ViewModel 共用; 这里同时锁 ViewModel 的受理/拒绝契约、输入框不再持有私有副本,
+ * 以及"校验器接受的 URL 探测器必然能解析"的上下游一致性。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SettingsViewModelTest {
+    @get:Rule
+    val mainRule = MainDispatcherRule()
+
     @Before
     fun setUp() {
-        Dispatchers.setMain(StandardTestDispatcher())
         // 进程级 object: 节流表与 replay 缓存会跨用例残留 (照抄 AppLogHubTest 的隔离方式)
         AppLogHub.resetForTest()
         AppLogHub.clearLogs()
@@ -71,7 +75,6 @@ class SettingsViewModelTest {
 
     @After
     fun tearDown() {
-        Dispatchers.resetMain()
         AppLogHub.resetForTest()
         AppLogHub.clearLogs()
         AppMetrics.resetSession()
@@ -81,8 +84,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `state flows start from their documented defaults before collection`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val vm = newVm()
             try {
                 assertTrue("autoConnect 默认开", vm.autoConnect.value)
@@ -104,8 +106,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `state flows mirror the store and the in-memory stores after collection`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store =
                 settings(
                     autoConnectValue = false,
@@ -152,8 +153,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `mtu and keepAlive setters and clears delegate exactly once`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store = settings()
             val vm = newVm(store = store)
             try {
@@ -181,8 +181,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `setProbeUrl forwards the value verbatim and maps blank input to null`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store = settings()
             val vm = newVm(store = store)
             try {
@@ -203,12 +202,121 @@ class SettingsViewModelTest {
             }
         }
 
+    @Test
+    fun `setProbeUrl accepts http and https including port and path`() =
+        runTest(mainRule.testDispatcher) {
+            val store = settings()
+            val vm = newVm(store = store)
+            try {
+                assertTrue(vm.setProbeUrl("http://probe.example"))
+                assertTrue(vm.setProbeUrl("https://probe.example:8443/health?q=1"))
+                runCurrent()
+                verify(store, times(1)).setProbeUrl("http://probe.example")
+                verify(store, times(1)).setProbeUrl("https://probe.example:8443/health?q=1")
+            } finally {
+                vm.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `setProbeUrl rejects invalid input without any store write`() =
+        runTest(mainRule.testDispatcher) {
+            val store = settings()
+            val vm = newVm(store = store)
+            try {
+                val invalid =
+                    listOf(
+                        "ftp://probe.example",
+                        "probe.example/health",
+                        "http://",
+                        "http://probe example.com",
+                        "http://probe.example\nX-Injected: y",
+                    )
+                for (url in invalid) {
+                    assertFalse("必须拒绝: [$url]", vm.setProbeUrl(url))
+                }
+                runCurrent()
+                verify(store, never()).setProbeUrl(anyOrNull())
+            } finally {
+                vm.viewModelScope.cancel()
+            }
+        }
+
+    // ===== 4b. probe URL 校验: domain 单源 =====
+
+    @Test
+    fun `probe url validator accepts http and https shapes`() {
+        val valid =
+            listOf(
+                "http://probe.example",
+                "https://probe.example/health",
+                "http://probe.example:8080/health?q=1",
+                "https://probe.example:443",
+            )
+        for (url in valid) {
+            assertTrue("合法: [$url]", ProbeUrlValidator.isValid(url))
+        }
+    }
+
+    @Test
+    fun `probe url validator rejects blank malformed scheme host and whitespace`() {
+        val invalid =
+            listOf(
+                "",
+                "   ",
+                "probe.example/health",
+                "ftp://probe.example",
+                "http://",
+                "https://",
+                "https:/probe.example",
+                "http://:8080/",
+                "http://probe.example:abc/",
+                "http://probe example.com",
+                "http://probe.example/pa th",
+                "http://probe.example\nX-Injected: y",
+            )
+        for (url in invalid) {
+            assertFalse("非法: [$url]", ProbeUrlValidator.isValid(url))
+        }
+    }
+
+    @Test
+    fun `settings sections uses the domain validator instead of a private duplicate`() {
+        val code =
+            codeOnly(
+                mainSource("cn/srv0/sshinjector/ui/screen/settings/SettingsSections.kt").readText(),
+            )
+        assertTrue("输入框必须调用域校验器", code.contains("ProbeUrlValidator.isValid"))
+        assertFalse("私有的 URI 校验副本必须删除", code.contains("private fun isValidProbeUrl"))
+        assertFalse("校验逻辑不得再自己解析 URI", code.contains("URISyntaxException"))
+    }
+
+    @Test
+    fun `every accepted probe url is parseable by the prober`() {
+        val prober =
+            ConnectivityProber(
+                socksPort = 1080,
+                socksAuth = null,
+                endpointUrl = ConnectivityProber.DEFAULT_ENDPOINT,
+            )
+        val accepted =
+            listOf(
+                "http://probe.example",
+                "https://probe.example/health",
+                "http://probe.example:8080/health?q=1",
+            )
+        for (url in accepted) {
+            assertTrue("前置: 校验器接受 [$url]", ProbeUrlValidator.isValid(url))
+            // 不抛异常 = 下游消费者 (ConnectivityProber) 与校验器结论一致
+            prober.parseEndpoint(url)
+        }
+    }
+
     // ===== 5. 各开关各写各的键 =====
 
     @Test
     fun `each toggle writes exactly its own key once`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store = settings()
             val vm = newVm(store = store)
             try {
@@ -234,8 +342,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `setDnsMode persists the mode and does not touch the service when disconnected`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store = settings()
             val context: Context = mock()
             val vpnController: VpnController = mock { on { isVpnRunning() } doReturn false }
@@ -253,8 +360,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `setDnsMode asks a running service to rebuild exactly once`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store = settings()
             val context: Context = mock()
             val vpnController: VpnController = mock { on { isVpnRunning() } doReturn true }
@@ -272,8 +378,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `a failing service start is logged as a WARNING and the mode is still persisted`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store = settings()
             val context: Context = mock()
             whenever(context.startService(any())).thenThrow(SecurityException("blocked"))
@@ -321,8 +426,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `domain stats count polls every 30 seconds while subscribed and stops after the timeout`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             var sizeCalls = 0
             val domainStats: DomainStatsStore = mock()
             whenever(domainStats.size()).thenAnswer { ++sizeCalls }
@@ -357,6 +461,22 @@ class SettingsViewModelTest {
         }
 
     // ---------------------------------------------------------------- harness
+
+    /** 源码门禁用: 工作目录是 `app/` (Gradle 单测) 或仓库根 (IDE), 两种都接受。 */
+    private fun mainSource(relative: String): File =
+        checkNotNull(
+            listOf(File("src/main/java/$relative"), File("app/src/main/java/$relative"))
+                .firstOrNull { it.isFile },
+        ) { "找不到源码 $relative (cwd=${System.getProperty("user.dir")})" }
+
+    /** 只留代码行: 注释里提到 `URISyntaxException` 不该让守卫误报。 */
+    private fun codeOnly(text: String): String =
+        text
+            .lines()
+            .filterNot { line ->
+                val trimmed = line.trim()
+                trimmed.startsWith("*") || trimmed.startsWith("//") || trimmed.startsWith("/*")
+            }.joinToString("\n")
 
     private fun note() = SuggestionNote(connCount = 1, downBytes = 2, failedConnCount = 0)
 

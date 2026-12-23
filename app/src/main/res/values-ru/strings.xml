@@ -177,6 +177,16 @@
     <string name="server_host_fingerprint_label">Отпечаток доверенного ключа хоста</string>
     <string name="server_host_fingerprint_none">Ещё не доверен (запишется при первом подключении)</string>
     <string name="server_host_fingerprint_hint">Для проверки выполните на сервере ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub и сравните с отпечатком выше.</string>
+    <string name="server_host_key_db_label">Отпечаток ключа хоста в базе данных</string>
+    <string name="server_host_key_conflict">Отпечатки в базе данных и known_hosts не совпадают, доверие отклонено. Сначала проверьте отпечаток на сервере, затем сбросьте.</string>
+    <string name="server_host_key_db_only">Для этого хоста нет записи в known_hosts; доверие основано на отпечатке из базы данных.</string>
+    <string name="host_key_trust_title">Первое подключение / подтверждение ключа хоста</string>
+    <string name="host_key_trust_host">Сервер: %1$s:%2$d</string>
+    <string name="host_key_trust_key_type">Тип ключа: %1$s</string>
+    <string name="host_key_trust_fingerprint_label">Отпечаток SHA256</string>
+    <string name="host_key_trust_hint">Для проверки выполните на сервере ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub</string>
+    <string name="host_key_trust_confirm">Доверять и продолжить</string>
+    <string name="host_key_trust_cancel">Отмена</string>
     <string name="biometric_unavailable_message">Биометрическая проверка недоступна, подключение отменено. Создайте ключ заново без биометрической защиты в разделе управления ключами.</string>
     <string name="server_set_default">Назначить сервером по умолчанию</string>
     <string name="server_enable_ipv6">Включить IPv6</string>
@@ -235,6 +245,7 @@
     <string name="wizard_require_login_username">Введите пользователя</string>
     <string name="wizard_success_detail" formatted="false">Туннельный аккаунт %1$s настроен, ключ %2$s создан. Сохраните для подключения.</string>
     <string name="wizard_local_only_detail" formatted="false">Ключ %1$s создан. Настройте сервер вручную позже.</string>
+    <string name="wizard_host_key_unavailable">Отпечаток ключа хоста не записан; при первом подключении потребуется подтверждение.</string>
 
 
     <!-- Управление ключами -->
@@ -311,6 +322,7 @@
     <string name="log_export_done">Экспортировано: %1$s</string>
     <string name="log_export_failed">Ошибка экспорта</string>
     <string name="log_cleared">Журнал очищен</string>
+    <string name="log_redact_on_export">Маскировать при экспорте</string>
 
     <!-- Статистика доменов (DomainStatsScreen) -->
     <string name="settings_domain_stats">Статистика доменов</string>
@@ -580,6 +592,7 @@
     <string name="domain_list_url_help">URL со списком доменов; сохраняется и загружается оттуда</string>
     <string name="adblock_remote_url_help">URL текста правил блокировки; пусто = только встроенные/свои правила</string>
     <string name="adblock_refresh_interval_help">Интервал автообновления (5–1440 минут)</string>
+    <string name="adblock_save_failed">Не удалось сохранить, повторите</string>
     <string name="key_content_label">Содержимое ключа (приватного/публичного)</string>
     <string name="key_content_help">Вставьте полное содержимое с BEGIN/END; публичный ключ — одна строка ssh-...</string>
     <string name="resource_app_max_conns_help">Пусто = по квоте категории; введите целое число (до 3 цифр)</string>

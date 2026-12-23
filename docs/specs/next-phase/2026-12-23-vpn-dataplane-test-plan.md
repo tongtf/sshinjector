@@ -251,3 +251,35 @@ python3 scripts/mutation_smoke.py
 | **`scripts/test-baseline.json`** | 全仓共享数字 | 只由统一实跑后的 `--update` 修改, 本计划不写死用例数 |
 | **`TestHygieneTest`** | 全局断言面棘轮 | 新用例自动抬高总量; 不允许删除既有断言来平衡 |
 | **`docs/specs/next-phase/`** | 同目录并行写 | 本文件是 N1 流唯一 owned 文件; 不触碰同目录其它计划 |
+
+## Implementation status (2026-12-23)
+
+> 静态盘点: 按文件名 + `@Test` 注解 grep, 未跑 Gradle. 括号内是**注解计数, 不是执行结果**.
+
+**已落地 (10/15)**
+
+- N1-01 `vpn/VpnReconnectSchedulerTest` (9)
+- N1-02 `domain/usecase/VpnTunIoFramingTest` (12) -- S-A 已落地 (`drainPackets`/`processPacket` 现为 `internal`)
+- N1-03 `domain/usecase/VpnTunWriterWiringTest` (6)
+- N1-04 `domain/vpn/Socks5TargetConnectorRejectTest` (6)
+- N1-05 `domain/vpn/TcpConnectionLifecycleTest` (5)
+- N1-06 `domain/vpn/PacketProcessorDispatchTest` (5)
+- N1-07 `domain/vpn/AppCategoryClassifierTest` (8)
+- N1-08 `domain/usecase/VpnRoutePlannerTest` (8)
+- N1-09 `domain/usecase/VpnSnapshotForceEmitTest` (7) + `ForcedSnapshotOrderingTest` (9) -- 文件名与计划不同
+- N1-11 `vpn/VpnNetworkMonitorStateTest` (7) -- S-C 已落地 (`networkIdOf`/`capsOf` 可注入)
+- S-D 已落地 (`fetchExitIpGuarded` 为 `internal`), 由 `vpn/VpnHealthProbeRunnerTest` (5) 覆盖
+
+**未落地 / 需接缝 (5)**
+
+- N1-10 `TcpHandshakeBudgetTest` -- 仍缺 S-B (`HandshakeBudgets` 不在源码里)
+- N1-12 `ConnectivityProberExitIpTest` -- `ConnectivityProberTest` (18) 已覆盖 fetchExitIp 文本/JSON/空 body, 但 `EXIT_IP_ENDPOINTS` 顺序未锁
+- N1-13 `VpnInterfaceFactoryMergeTest` -- 仅 `WhitelistFilterTest` (3) 覆盖纯过滤
+- N1-14 `VpnHealthProbeAttributionTest` -- `mapConnectFailureToStep` 无测试
+- N1-15 `VpnExitReclaimTest` -- `reclaimDisabledExit` 无测试
+
+**夹具采用**: `TcpStateMachineFixture` 11 个测试类 + 自测; `VpnControllerFixture` (同文件 `testing/TcpStateMachineFixture.kt`) 5 个测试类 + 自测.
+
+**静态 @Test 合计**: N1 相关文件 78 条 (上列 11 个文件之和; 非执行结果, `min_tests=1668` 未更新).
+
+**下 3 条建议**: ① N1-14 归因表 (纯函数, 无接缝); ② N1-15 出口回收 (`markRunningForTest` 已可用); ③ N1-13 合并/白名单 (可复用 `WhitelistFilterTest`). N1-10 等 S-B 批准后再动.

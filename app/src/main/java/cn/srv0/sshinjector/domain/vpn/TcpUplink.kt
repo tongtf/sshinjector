@@ -50,7 +50,8 @@ private fun TcpStateMachine.bufferPendingUpstream(
  */
 internal fun TcpStateMachine.flushPendingUpstream(conn: TcpConnection): Boolean {
     val channel = conn.socksChannel ?: return false
-    val result = UplinkDrain.drain(conn) { buf -> channel.write(buf) }
+    // write 必须是最后一个形参 (既有测试按位置绑定 drain(conn, write)), 计数放它后面
+    val result = UplinkDrain.drain(conn, { buf -> channel.write(buf) }, lockWaits)
     if (result.written > 0) {
         // 只按**真实写入**的字节补 ACK: 未写部分没有推进 forwardedBytes, 客户端会重传
         sendAckToBrowser(conn)
@@ -143,7 +144,9 @@ internal fun TcpStateMachine.forwardToSocks(
         }
     if (queuedOrFlushing && !flushPendingUpstream(conn)) return 0
 
+    val uplinkLockStartNs = System.nanoTime()
     synchronized(conn.uplinkWriteLock) {
+        lockWaits.recordUplink(uplinkLockStartNs)
         // 排空可能刚刚推进了 forwardedBytes (本轮自己, 或建连协程的并发 flush): 此时手里的包
         // 就是被排空并 ACK 覆盖的那段重传, 再写一遍会在隧道侧产生重复字节。丢给 ACK/重传即可。
         val expectedNow = (conn.browserSeq + 1 + conn.forwardedBytes) and TcpStateMachine.UINT32_MASK
@@ -227,10 +230,21 @@ internal data class UplinkDrainResult(
  * 3. 任何失败都**结束本轮**: 未写部分放回队首 / 由调用方关连接, 绝不在原地重试。
  */
 internal object UplinkDrain {
+    /**
+     * 两参重载: 既有调用 `drain(conn, write)` 与 `drain(conn) { … }` 两种形态都必须继续成立
+     * (write 既是第 2 个位置参数, 又是尾 lambda 的目标), 加不了第三个带默认值的形参 —— 见 [drain]。
+     */
+    fun drain(
+        conn: TcpConnection,
+        write: (ByteBuffer) -> Int,
+    ): UplinkDrainResult = drain(conn, write, null)
+
     @Suppress("ReturnCount") // 排空 / 让路 / 写不动 / 通道坏各有明确出口, 合并反而绕
     fun drain(
         conn: TcpConnection,
         write: (ByteBuffer) -> Int,
+        // 锁等待计数 (流 9): null = 不计数 (单测直接注入脚本化 write 时不需要状态机)
+        lockWaits: LockWaits?,
     ): UplinkDrainResult {
         synchronized(conn.pendingUpstreamLock) {
             if (conn.uplinkFlushing) return UplinkDrainResult(drained = false, written = 0, busy = true)
@@ -249,7 +263,9 @@ internal object UplinkDrain {
                 var chunkWritten = 0
                 var failure: IOException? = null
                 // 写 + 记账同锁: 与 forwardToSocks 的 seq 复核互斥, 避免"检查后被并发排空插队"
+                val lockStartNs = System.nanoTime()
                 synchronized(conn.uplinkWriteLock) {
+                    lockWaits?.recordUplink(lockStartNs)
                     try {
                         val buf = ByteBuffer.wrap(data)
                         while (buf.hasRemaining()) {

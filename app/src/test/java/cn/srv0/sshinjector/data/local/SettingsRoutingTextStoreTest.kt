@@ -10,6 +10,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyBlocking
 import org.mockito.kotlin.verifyNoMoreInteractions
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * B2 适配器 [SettingsRoutingTextStore] 的委托契约。
@@ -45,7 +46,7 @@ class SettingsRoutingTextStoreTest {
 
     @Test
     fun `setMultiExitRules forwards non blank text unchanged`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsRoutingTextStore(settings)
 
@@ -57,7 +58,7 @@ class SettingsRoutingTextStoreTest {
 
     @Test
     fun `setMultiExitRules forwards null unchanged so settings can delete the key`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsRoutingTextStore(settings)
 
@@ -69,7 +70,7 @@ class SettingsRoutingTextStoreTest {
 
     @Test
     fun `setMultiExitRules forwards empty string unchanged`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsRoutingTextStore(settings)
 

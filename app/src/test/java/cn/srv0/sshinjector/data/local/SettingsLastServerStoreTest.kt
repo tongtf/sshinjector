@@ -15,6 +15,7 @@ import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyBlocking
 import org.mockito.kotlin.verifyNoMoreInteractions
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * B2 适配器 [SettingsLastServerStore] 的委托契约。
@@ -26,7 +27,7 @@ import org.mockito.kotlin.verifyNoMoreInteractions
 class SettingsLastServerStoreTest {
     @Test
     fun `lastServerId is the exact settings flow`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val flow = flowOf(42L)
             val settings = mock<SettingsDataStore> { on { lastServerId } doReturn flow }
             val store = SettingsLastServerStore(settings)
@@ -42,7 +43,7 @@ class SettingsLastServerStoreTest {
 
     @Test
     fun `lastServerId preserves the null of a missing key`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore> { on { lastServerId } doReturn flowOf(null) }
             val store = SettingsLastServerStore(settings)
 
@@ -54,7 +55,7 @@ class SettingsLastServerStoreTest {
 
     @Test
     fun `lastServerId forwards later updates without mapping null to zero`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val flow = MutableStateFlow<Long?>(7L)
             val settings = mock<SettingsDataStore> { on { lastServerId } doReturn flow }
             val store = SettingsLastServerStore(settings)
@@ -70,7 +71,7 @@ class SettingsLastServerStoreTest {
 
     @Test
     fun `clearLastServerId delegates exactly once`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsLastServerStore(settings)
 
@@ -82,7 +83,7 @@ class SettingsLastServerStoreTest {
 
     @Test
     fun `setLastServerId delegates exactly once with the same value`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsLastServerStore(settings)
 
@@ -94,7 +95,7 @@ class SettingsLastServerStoreTest {
 
     @Test
     fun `write then read then clear keeps the key semantics`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             // mock 不执行真实的 DataStore edit: 手动推进 Flow 的值来代表"写键 / 删键"。
             val stored = MutableStateFlow<Long?>(null)
             val settings = mock<SettingsDataStore> { on { lastServerId } doReturn stored }
@@ -118,7 +119,7 @@ class SettingsLastServerStoreTest {
 
     @Test
     fun `setLastServerId forwards boundary values unchanged`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsLastServerStore(settings)
 

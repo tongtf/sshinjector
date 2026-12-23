@@ -4,8 +4,8 @@
 > 本阶段只做 JVM 单测, 不做 Compose 屏幕渲染测试 (裁决与理由见 §5)。
 > 已锁定决策: 不新增 `Manager`/`Utils` 层; 不引入 Robolectric (除非 §5 决策矩阵翻案);
 > 测试里禁止 `Thread.sleep` 与无界等待 (允许的等待词汇见 §3.2)。
-> 现状口径 (`scripts/coverage-baseline.json`): `ui.viewmodel` **4.98%** · `ui.screen.server` 15.38% ·
-> `ui.screen.settings` 3.28% · `ui.screen.routing` 1.85% · `ui.screen.whitelist` 2.78% · `ui.screen.keymanager` **0%**。
+> 现状口径 (`scripts/coverage-baseline.json`, 覆盖率流 2026-12-23 回写): `ui.viewmodel` **81.87%** · `ui.screen.server` 19.64% ·
+> `ui.screen.settings` 13.52% · `ui.screen.routing` 24.89% · `ui.screen.whitelist` 15.60% · `ui.screen.keymanager` **11.69%**。
 
 ## 1. 现状盘点
 
@@ -14,25 +14,25 @@
 
 | # | ViewModel | 所在包 | 构造依赖 (缩写) | 现有测试 |
 |---|---|---|---|---|
-| 1 | `MainViewModel` (+Network/Session) | `ui.viewmodel` | `Context`, `VpnController`, `ServerRepository`, `ServerDeleter`, `SettingsDataStore` | `MainViewModelFormatTest` (仅 companion/状态映射), `ConnectingStatusTest` (helper) |
-| 2 | `HintSettingsViewModel` | `ui.viewmodel` | `SettingsDataStore` | 无 |
-| 3 | `ResourceProfileViewModel` | `ui.viewmodel` | `SettingsDataStore`, `ResourceLimits`, `AppUsageStore`, `AppUidLabels`, `AppCategoryClassifier`, `Context` | 无 |
-| 4 | `SettingsViewModel` | `ui.screen.settings` | `Context`, `SettingsDataStore`, `StatsSuggestionStore`, `DomainStatsStore`, `VpnController` | 无 |
-| 5 | `DomainStatsViewModel` | `ui.screen.settings` | 11 个: `DomainStatsStore`, `StatsSuggestionStore`, `DomainListManager`, `VpnController`, `DomainIpResolver`, `SettingsDataStore`, `AppUidProbe`, `AppUidLabels`, `ProxyExitRepository`, `RoutingTableStore`, `RoutingRuleEditor` | `DomainStatsViewTest` (仅纯函数 `matchesFilter`/`sortRows`) |
-| 6 | `LogViewModel` | `ui.screen.settings` | `VpnController`, `RoutingRuleEditor`, `ProxyExitRepository`, `SettingsDataStore`, `ResourceLimits` | 无 |
+| 1 | `MainViewModel` (+Network/Session) | `ui.viewmodel` | `Context`, `VpnController`, `ServerRepository`, `ServerDeleter`, `SettingsDataStore` | `MainViewModelFormatTest` (17, companion/状态映射), `ConnectingStatusTest` (3, helper), `MainViewModel{State,Network,Actions,HostKeyTrust}Test` (8/6/12/7), `PeakRateWindowTest` (10), `ConnectedDurationTest` (9) |
+| 2 | `HintSettingsViewModel` | `ui.viewmodel` | `SettingsDataStore` | 无 (无测试文件) |
+| 3 | `ResourceProfileViewModel` | `ui.viewmodel` | `SettingsDataStore`, `ResourceLimits`, `AppUsageStore`, `AppUidLabels`, `AppCategoryClassifier`, `Context` | `ResourceProfileViewModelTest` (12) |
+| 4 | `SettingsViewModel` | `ui.screen.settings` | `Context`, `SettingsDataStore`, `StatsSuggestionStore`, `DomainStatsStore`, `VpnController` | `SettingsViewModelTest` (16) |
+| 5 | `DomainStatsViewModel` | `ui.screen.settings` | 11 个: `DomainStatsStore`, `StatsSuggestionStore`, `DomainListManager`, `VpnController`, `DomainIpResolver`, `SettingsDataStore`, `AppUidProbe`, `AppUidLabels`, `ProxyExitRepository`, `RoutingTableStore`, `RoutingRuleEditor` | `DomainStatsViewModelTest` (24), `DomainStatsViewTest` (10, 仅纯函数 `matchesFilter`/`sortRows`) |
+| 6 | `LogViewModel` | `ui.screen.settings` | `VpnController`, `RoutingRuleEditor`, `ProxyExitRepository`, `SettingsDataStore`, `ResourceLimits` | `LogViewModelTest` (6) |
 | 7 | `SuggestionReviewViewModel` | `ui.screen.settings` | `StatsSuggestionStore`, `StatsListApplier` | `SuggestionReviewViewModelTest` (5) |
-| 8 | `AdBlockSettingsViewModel` | `ui.screen.settings` | `SettingsDataStore`, `AdBlockManager` | 无 |
-| 9 | `DomainListSettingsViewModel` | `ui.screen.settings` | `DomainListManager`, `SettingsDataStore` | 无 |
-| 10 | `ServerListViewModel` (AndroidViewModel) | `ui.screen.server` | `Application`, `ServerRepository`, `ServerDeleter`, `VpnController` | 无 |
-| 11 | `ServerEditViewModel` | `ui.screen.server` | `ServerRepository`, `ServerDeleter`, `SshKeyManager`, `KnownHostsManager`, `SettingsDataStore` | `ServerEditViewModelTest` (5) |
-| 12 | `ServerWizardViewModel` | `ui.screen.server` | `ServerRepository`, `SshKeyManager`, `ServerProvisionerContract`, `SettingsDataStore` | `ServerWizardViewModelTest` (6) |
-| 13 | `KeyManagerViewModel` | `ui.screen.keymanager` | `SshKeyManager`, `Context`, `SettingsDataStore` | 无 |
-| 14 | `WhitelistViewModel` | `ui.screen.whitelist` | `ServerRepository`, `InstalledAppsSource`, `SettingsDataStore` | `WhitelistFilterTest` (仅纯过滤函数) |
-| 15 | `MultiExitViewModel` | `ui.screen.routing` | `SettingsDataStore`, `ProxyExitRepository`, `ServerRepository`, `RoutingTableStore`, `VpnController`, `TunnelManager`, `RoutingRuleEditor` | 无 |
-| 16 | `MultiExitRulesViewModel` | `ui.screen.routing` | `SettingsDataStore`, `ProxyExitRepository`, `RoutingRuleEditor`, `InstalledAppsSource` | `MultiExitRulesSaveTest` (仅 `afterSave`) |
+| 8 | `AdBlockSettingsViewModel` | `ui.screen.settings` | `SettingsDataStore`, `AdBlockManager` | `AdBlockSettingsViewModelTest` (24) |
+| 9 | `DomainListSettingsViewModel` | `ui.screen.settings` | `DomainListManager`, `SettingsDataStore` | `DomainListSettingsViewModelTest` (10) |
+| 10 | `ServerListViewModel` (AndroidViewModel) | `ui.screen.server` | `Application`, `ServerRepository`, `ServerDeleter`, `VpnController` | `ServerListViewModelTest` (7) |
+| 11 | `ServerEditViewModel` | `ui.screen.server` | `ServerRepository`, `ServerDeleter`, `SshKeyManager`, `KnownHostsManager`, `SettingsDataStore` | `ServerEditViewModelTest` (11) |
+| 12 | `ServerWizardViewModel` | `ui.screen.server` | `ServerRepository`, `SshKeyManager`, `ServerProvisionerContract`, `SettingsDataStore` | `ServerWizardViewModelTest` (12) |
+| 13 | `KeyManagerViewModel` | `ui.screen.keymanager` | `SshKeyManager`, `Context`, `SettingsDataStore` | `KeyManagerViewModelTest` (8) |
+| 14 | `WhitelistViewModel` | `ui.screen.whitelist` | `ServerRepository`, `InstalledAppsSource`, `SettingsDataStore` | `WhitelistViewModelTest` (6), `WhitelistFilterTest` (7, 仅纯过滤函数) |
+| 15 | `MultiExitViewModel` | `ui.screen.routing` | `SettingsDataStore`, `ProxyExitRepository`, `ServerRepository`, `RoutingTableStore`, `VpnController`, `TunnelManager`, `RoutingRuleEditor` | `MultiExitViewModelTest` (7) |
+| 16 | `MultiExitRulesViewModel` | `ui.screen.routing` | `SettingsDataStore`, `ProxyExitRepository`, `RoutingRuleEditor`, `InstalledAppsSource` | `MultiExitRulesViewModelTest` (6), `MultiExitRulesSaveTest` (2, 仅 `afterSave`) |
 
-判读: 直接测到 ViewModel **实例**的只有 #7/#11/#12, 其余都是"只测了从 ViewModel 里抽出来的纯函数";
-低覆盖的主因不是难测, 而是 `SettingsDataStore`/`VpnController` 这类重依赖没有统一的测试替身。
+判读: 直接测到 ViewModel **实例**的现有 #1/#3/#4/#5/#6/#7/#8/#9/#10/#11/#12/#13/#14/#15/#16 (仅 #2 `HintSettingsViewModel` 仍无测试; 旧盘点只有 #7/#11/#12);
+低覆盖的主因不是难测, 而是 `SettingsDataStore`/`VpnController` 这类重依赖没有统一的测试替身 (本波次已建 `testing/MainDispatcherRule`、`ViewModelTestSupport`、`Wait`)。
 
 ## 2. 纯 JVM 可测面 (逐 ViewModel 的精确用例)
 
@@ -100,12 +100,12 @@
     - `[实例]` `connect`: 未知 id → 错误; 乐观 Connecting → 基线终态不收起; 见到 Connecting 后再终态才收起;
       Connected 需 id 匹配; Failed/Disconnecting 收起; 30s 超时收起; 旧 watchdog 不得清掉后续连接。
     - `[实例]` `toggleDefault` 读-改-写串行 (连点两次: 第二次看到第一次的结果)。
-11. **ServerEditViewModel** (在现有 5 例上补)
+11. **ServerEditViewModel** (在现有 11 例上补)
     - `[实例]` 指纹读取"最新请求胜出": 第一次阻塞在闩锁, 第二次立即返回新值, 放行第一次后仍是新值;
       `resetHostKey` 使在途读取作废; 全局设置 combine 的每次发射映射成 `GlobalNetworkSettings`。
     - `[实例]` `refreshKeys` 失败 → error; `generateAndAssociate` 成功回调 alias / 失败 error;
       `load(-1)` no-op 且读不到配置时不回调。
-12. **ServerWizardViewModel** (在现有 6 例上补)
+12. **ServerWizardViewModel** (在现有 12 例上补)
     - `[实例]` `submitServerInfo` 会 trim name/host; 用户名非法 → 对应资源且不进入 provisioning;
       `retry` 只在 Failed/Tampered 时回收别名, Success 后重试复用同一别名。
     - `[实例]` `save` 幂等 (双调用只写一次, IN_FLIGHT 守卫); LocalOnly 用隧道账号保存;
@@ -269,7 +269,7 @@ undo 失败恢复 `routingCanUndo`; 同 outcome 连续两次 token 不同。
 
 ## 6. 验收标准与命令
 
-- 全部新增用例通过, 且 `python3 scripts/check_test_baseline.py` 通过 (全绿后 `--update` 上调 `min_tests`, 当前下限 1258)。
+- 全部新增用例通过, 且 `python3 scripts/check_test_baseline.py` 通过 (全绿后 `--update` 上调 `min_tests`, 当前下限 1668)。
 - `TestHygieneTest` 通过: 新测试无 `@Ignore`/`Assume.`/`assertTrue(true)`/裸 `assert(`/`runCatching{}.isSuccess`;
   断言面棘轮只升不降。
 - 每个用例: 有界等待 (§3.2 词汇表), ViewModel 作用域被取消, `AppLogHub` 被复位;
@@ -298,3 +298,44 @@ python3 scripts/check_coverage.py                 # 只升不降; --update 由�
 - **测试基座 (harness) 计划**: `MainDispatcherRule` 与 `testing/Fake{Server,ProxyExit}Store` 只实现一次 (harness 流已建则复用, 否则本计划建在 `app/src/test/java/cn/srv0/sshinjector/testing/`)。
 - **复用收口计划**: `formatBytes` 合并成 `ByteSizeText` 后, `MainViewModelFormatTest` 是既有守卫, 必须保持绿;
   本计划不重复它的 golden。
+
+## Implementation status (2026-12-23)
+
+静态盘点 (`grep -c '@Test'`, 本波次未跑 Gradle); 基座 `testing/{MainDispatcherRule,ViewModelTestSupport,Wait}.kt` 已被复用。
+
+| 文件 | @Test | 对应计划项 |
+|---|---|---|
+| `ui/screen/server/ServerListViewModelTest.kt` | 7 | P0-1 |
+| `ui/screen/settings/DomainStatsViewModelTest.kt` | 24 | P0-2 + P1-4 + P1-5 + MAX_APP_LABELS 预算 |
+| `ui/screen/settings/LogViewModelTest.kt` | 6 | P0-3 |
+| `ui/screen/whitelist/WhitelistViewModelTest.kt` | 6 | P0-4 |
+| `ui/screen/routing/MultiExitRulesViewModelTest.kt` | 6 | P0-5 |
+| `ui/viewmodel/MainViewModelStateTest.kt` | 8 | P1-1 |
+| `ui/screen/server/ServerEditViewModelTest.kt` | 11 | P1-2 (部分: 指纹映射/reset, 缺"最新请求胜出"竞态) |
+| `ui/screen/server/ServerWizardViewModelTest.kt` | 12 | P1-3 (部分: 新增主机指纹钉扎, 缺 save 幂等/密钥回收) |
+| `ui/screen/routing/MultiExitViewModelTest.kt` | 7 | P1-6 |
+| `ui/screen/settings/SettingsViewModelTest.kt` | 16 | P1-7 |
+| `ui/screen/keymanager/KeyManagerViewModelTest.kt` | 8 | P2-1 |
+| `ui/viewmodel/ResourceProfileViewModelTest.kt` | 12 | P2-2 |
+| `ui/screen/settings/AdBlockSettingsViewModelTest.kt` | 24 | P2-3 |
+| `ui/screen/settings/DomainListSettingsViewModelTest.kt` | 10 | P2-4 |
+| `ui/viewmodel/{MainViewModelNetwork,MainViewModelActions}Test.kt` | 6+12 | §2-1 [实例] connect/disconnect/toggleDefault |
+| `ui/viewmodel/{PeakRateWindow,ConnectedDuration}Test.kt` | 10+9 | §2-1 [需 seam] S1/S2 |
+| `ui/screen/settings/SuggestionReviewViewModelTest.kt` | 5 | §2-7 (断言增强, 用例数未变) |
+
+### 覆盖情况 (Top backlog 16 条)
+- 完成 **14**: P0-1..P0-5、P1-1、P1-4、P1-5、P1-6、P1-7、P2-1..P2-4。
+- 部分 **2** (未完成 **0**): P1-2 (指纹映射/reset, 缺"最新请求胜出"竞态)、P1-3 (缺 save 幂等/密钥回收)。
+- §2 非 backlog 项: `HintSettingsViewModel` 仍无测试。
+
+### 已知 harness 缺口 (各流反馈)
+
+- **真实线程等待**: `Dispatchers.Default/IO` 段不随虚拟时钟走, 只能靠 `ViewModelTestSupport` 的 `withTimeout` (必须在真实调度器上计时); 带轮询的 ViewModel 禁止 `advanceUntilIdle`。
+- **无 JUnit `@Rule Timeout`**: 防挂死只靠每处有界 `withTimeout` / Mockito `timeout(ms)` / 有界闩锁的约定, 漏一处就会挂 CI。
+- **scheduler 共享靠约定**: 裸 `runTest` 只在 Main 是 TestDispatcher 时复用其 scheduler, 否则报 "Detected use of different schedulers" (故有 `MainDispatcherRule.runRuleTest`)。
+- **Mockito 不能 mock 扩展函数/`object`**: 生产保留成员入口 (如 `SshKeyManager.getPublicKey`), `AppLogHub` 只能 `resetForTest()`, `mockStatic` 仅 `VpnService.prepare` 一处。
+
+### 下一步建议 (3)
+1. P1-2: `ServerEditViewModel` 指纹读取"最新请求胜出"竞态 + `resetHostKey` 作废在途读取。
+2. P1-3: `ServerWizardViewModel` 的 `save` 幂等 (IN_FLIGHT 守卫) 与密钥生成失败回收。
+3. §2 非 backlog: `HintSettingsViewModel` 2 例 (初值来自 flow / `setEnabled` 写库)。

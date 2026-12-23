@@ -33,13 +33,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.srv0.sshinjector.R
+import cn.srv0.sshinjector.domain.vpn.ProbeUrlValidator
 import cn.srv0.sshinjector.ui.component.SettingsRow
 import cn.srv0.sshinjector.ui.component.SettingsSection
 import cn.srv0.sshinjector.ui.component.SettingsTextButton
 import cn.srv0.sshinjector.ui.locale.LocaleManager
 import cn.srv0.sshinjector.ui.viewmodel.dnsModeLabel
-import java.net.URI
-import java.net.URISyntaxException
 
 /** 设置页 · 管理分组: 服务器/密钥/白名单/资源档位/日志/语言/提示开关。 */
 @Composable
@@ -140,7 +139,7 @@ internal fun SettingsNetworkSection(
     showHints: Boolean,
     onProbeDraftChange: (String) -> Unit,
     onProbeErrorChange: (Boolean) -> Unit,
-    onSetProbeUrl: (String) -> Unit,
+    onSetProbeUrl: (String) -> Boolean,
     enableIPv6: Boolean?,
     onSetEnableIPv6: (Boolean) -> Unit,
     dnsMode: Int,
@@ -269,7 +268,7 @@ private fun ProbeUrlField(
     showHints: Boolean,
     onProbeDraftChange: (String) -> Unit,
     onProbeErrorChange: (Boolean) -> Unit,
-    onSetProbeUrl: (String) -> Unit,
+    onSetProbeUrl: (String) -> Boolean,
 ) {
     // 焦点只是本地 UI 状态 (不需跨旋转保留), 与草稿/错误状态分开记。
     var probeFocused by remember { mutableStateOf(false) }
@@ -299,9 +298,8 @@ private fun ProbeUrlField(
                 IconButton(
                     onClick = {
                         val cleaned = probeDraft.trim()
-                        if (cleaned.isEmpty() || isValidProbeUrl(cleaned)) {
-                            onSetProbeUrl(cleaned)
-                            onProbeErrorChange(false)
+                        if (cleaned.isEmpty() || ProbeUrlValidator.isValid(cleaned)) {
+                            onProbeErrorChange(!onSetProbeUrl(cleaned))
                         } else {
                             onProbeErrorChange(true)
                         }
@@ -328,10 +326,9 @@ private fun ProbeUrlField(
                                 onProbeDraftChange(stored)
                                 onProbeErrorChange(false)
                             }
-                            cleaned.isEmpty() || isValidProbeUrl(cleaned) -> {
+                            cleaned.isEmpty() || ProbeUrlValidator.isValid(cleaned) -> {
                                 onProbeDraftChange(cleaned)
-                                onProbeErrorChange(false)
-                                onSetProbeUrl(cleaned)
+                                onProbeErrorChange(!onSetProbeUrl(cleaned))
                             }
                             else -> {
                                 // 非法草稿不落库: 丢弃并回到已保存值, 亮出既有错误提示
@@ -534,12 +531,3 @@ private fun SettingsArrowIcon() {
         tint = MaterialTheme.colorScheme.primary,
     )
 }
-
-/** 探测地址校验: http/https + 可解析 host (保存时一次性校验, 不在按键路径上)。 */
-private fun isValidProbeUrl(raw: String): Boolean =
-    try {
-        val uri = URI(raw)
-        (uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrBlank()
-    } catch (_: URISyntaxException) {
-        false
-    }

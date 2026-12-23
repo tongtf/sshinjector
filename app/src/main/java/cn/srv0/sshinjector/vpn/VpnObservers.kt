@@ -259,3 +259,20 @@ internal class VpnObservers(
         whitelistObserverJob = null
     }
 }
+
+/**
+ * 网络切换能否触发重连。
+ *
+ * @param allowFailed true = Failed 也允许 (新网络出现是"失败后唯一的自动恢复机会";
+ *   否则快速重连失败一次就永久停在 Failed, 审计 P1)
+ */
+internal fun SshVpnService.canReconnectOnNetworkChange(allowFailed: Boolean = false): Boolean {
+    if (reconnectScheduler.isReconnecting) return false
+    if (currentServer == null) return false
+    val status = serviceVpnState.value.status
+    return when {
+        vpnController.isVpnRunning() && status == VpnState.VpnStatus.Connected -> true
+        allowFailed && status == VpnState.VpnStatus.Failed -> true
+        else -> false
+    }
+}

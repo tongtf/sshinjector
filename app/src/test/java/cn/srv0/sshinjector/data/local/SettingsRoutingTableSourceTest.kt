@@ -13,6 +13,7 @@ import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyNoMoreInteractions
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * B2 适配器 [SettingsRoutingTableSource] 的委托契约。
@@ -24,7 +25,7 @@ import org.mockito.kotlin.verifyNoMoreInteractions
 class SettingsRoutingTableSourceTest {
     @Test
     fun `multiExitEnabled is the exact settings flow with its false default`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val flow = flowOf(false)
             val settings = mock<SettingsDataStore> { on { multiExitEnabled } doReturn flow }
             val source = SettingsRoutingTableSource(settings)
@@ -40,7 +41,7 @@ class SettingsRoutingTableSourceTest {
 
     @Test
     fun `multiExitFailoverEnabled is the exact settings flow with its true default`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val flow = flowOf(true)
             val settings = mock<SettingsDataStore> { on { multiExitFailoverEnabled } doReturn flow }
             val source = SettingsRoutingTableSource(settings)
@@ -56,7 +57,7 @@ class SettingsRoutingTableSourceTest {
 
     @Test
     fun `multiExitRules is the exact settings flow with its empty default`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val flow = flowOf("")
             val settings = mock<SettingsDataStore> { on { multiExitRules } doReturn flow }
             val source = SettingsRoutingTableSource(settings)
@@ -72,7 +73,7 @@ class SettingsRoutingTableSourceTest {
 
     @Test
     fun `multiExitRules passes non empty text through unchanged`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val text = "a.com -> hk\nb.com -> jp\n"
             val settings = mock<SettingsDataStore> { on { multiExitRules } doReturn flowOf(text) }
             val source = SettingsRoutingTableSource(settings)
@@ -85,7 +86,7 @@ class SettingsRoutingTableSourceTest {
 
     @Test
     fun `reading all three members touches exactly those three settings properties`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings =
                 mock<SettingsDataStore> {
                     on { multiExitEnabled } doReturn flowOf(true)

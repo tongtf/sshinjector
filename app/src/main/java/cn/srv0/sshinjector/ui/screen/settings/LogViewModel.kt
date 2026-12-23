@@ -106,6 +106,13 @@ class LogViewModel
         private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
         val entries = _entries.asStateFlow()
 
+        // 导出/剪贴板脱敏开关, 默认开。只影响离开本机的文本: 列表永远显示原文。
+        // 不持久化 (页面重进恢复默认), 安全默认优先。
+        private val _redactOnExport = MutableStateFlow(true)
+
+        /** 「导出时脱敏」的当前状态 (UI 开关 + 导出动作共用)。 */
+        val redactOnExport: StateFlow<Boolean> = _redactOnExport.asStateFlow()
+
         // default 恒在首位 (UI 显示为"主出口"); 其余只取**启用**的附加出口
         private val _exits = MutableStateFlow(listOf(ExitId.DEFAULT))
         val exits: StateFlow<List<String>> = _exits.asStateFlow()
@@ -268,6 +275,21 @@ class LogViewModel
             entries.joinToString(separator = "\n") { entry ->
                 "${timeFormat.format(Date(entry.timestamp))} [${entry.level.name}] ${entry.message}"
             }
+
+        /** 切换导出/剪贴板脱敏; 只影响之后的导出文本, 已显示的日志行不变。 */
+        fun setRedactOnExport(enabled: Boolean) {
+            _redactOnExport.value = enabled
+        }
+
+        /**
+         * 导出/剪贴板文本: [redact] (默认取当前开关) 为 true 时走 [redactForExport],
+         * 否则与 [formatEntries] 完全一致。原文路径在开关关闭时保留。
+         */
+        fun formatForExport(
+            entries: List<LogEntry>,
+            timeFormat: SimpleDateFormat,
+            redact: Boolean = _redactOnExport.value,
+        ): String = exportText(formatEntries(entries, timeFormat), redact)
 
         private fun emitRoutingMessage(
             outcome: LogRoutingOutcome,

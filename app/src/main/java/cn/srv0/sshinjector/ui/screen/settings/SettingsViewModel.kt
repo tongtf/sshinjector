@@ -8,6 +8,7 @@ import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.DomainStatsStore
+import cn.srv0.sshinjector.domain.vpn.ProbeUrlValidator
 import cn.srv0.sshinjector.domain.vpn.StatsSuggestionStore
 import cn.srv0.sshinjector.vpn.SshVpnService
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -106,7 +107,23 @@ class SettingsViewModel
         /** 清除全局 keepAlive 覆盖 (回退当前服务器的 keepAliveInterval)。 */
         fun clearKeepAlive() = viewModelScope.launch { settingsDataStore.clearKeepAlive() }
 
-        fun setProbeUrl(url: String) = viewModelScope.launch { settingsDataStore.setProbeUrl(url.ifBlank { null }) }
+        /**
+         * 探测地址落库: blank 之外的输入必须先过 [ProbeUrlValidator] 才写入。
+         *
+         * blank 仍写 null (= 恢复默认端点), 与旧行为一致; 合法 URL 原样转发 (存储层 trim)。
+         *
+         * @return true = 已受理并排队写入 (合法 URL 或 blank);
+         *         false = 非法, **没有**写库, 调用方应亮出既有错误提示
+         *         (`R.string.settings_probe_url_invalid`)。
+         */
+        fun setProbeUrl(url: String): Boolean {
+            val candidate = url.trim()
+            val accepted = candidate.isEmpty() || ProbeUrlValidator.isValid(candidate)
+            if (accepted) {
+                viewModelScope.launch { settingsDataStore.setProbeUrl(url.ifBlank { null }) }
+            }
+            return accepted
+        }
 
         fun setEnableIPv6(enabled: Boolean) = viewModelScope.launch { settingsDataStore.setEnableIPv6(enabled) }
 

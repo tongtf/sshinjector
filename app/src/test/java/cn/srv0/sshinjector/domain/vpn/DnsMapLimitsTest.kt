@@ -14,11 +14,13 @@ import org.xbill.DNS.Type
  *
  * 契约 (见 DnsFakeIp.kt 的 KDoc): 只在会话边界调用; 映射表容量**只要变化**
  * (增大或缩小都算) 就整表重建, 所以"缩到新容量"实际是"清空 + 换新上限", 不是逐条淘汰。
- * DNS 应答缓存是唯一按容量逐条淘汰的表, 且淘汰只看 ConcurrentHashMap 的迭代顺序。
+ * DNS 应答缓存是唯一按容量逐条淘汰的表, 且淘汰与 `cacheDns` 同一套语义:
+ * 过期条目优先, 其余按 LRU (最近读过的最后淘汰), 精确压到容量。
  *
- * 所有用例都用真实 [DnsInterceptor]: 映射表与容量都是 companion 上的共享状态,
- * 因此每个用例先由 [baseline] 整体归零, 结束后由 [restoreDefaults] 还原,
- * 不依赖执行顺序。不发 DNS 报文、不建 socket、不 sleep。
+ * 所有用例都用真实 [DnsInterceptor]: 映射表与容量都是 `DnsInterceptor` 的实例字段
+ * (不是 companion 共享状态), 每个用例先由 [baseline] 新建自己的实例并从固定容量与空表开始,
+ * 因此不依赖执行顺序; 结束后由 [restoreDefaults] 对新实例还原默认容量。
+ * 不发 DNS 报文、不建 socket、不 sleep。
  */
 class DnsMapLimitsTest {
     @After
@@ -92,23 +94,23 @@ class DnsMapLimitsTest {
     }
 
     @Test
-    fun `dns cache is trimmed by iteration order down to the exact capacity`() {
+    fun `dns cache is trimmed by lru order down to the exact capacity`() {
         val dns = baseline(cache = 64)
         val seeded = (1..10).map { "t|e$it.example.${Type.A}" }
         seeded.forEach { dns.cacheDns(it, freshEntry()) }
         val fakeTable = dns.ipToDomain
-        val iterationOrder = dns.dnsCache.keys.toList()
+        val insertionOrder = dns.dnsCache.keys.toList()
 
         dns.applyMapLimits(fake = 16, real = 8, cache = 4)
 
         assertEquals(4, dns.dnsCacheCapacity)
         assertSame("只回收缓存时不得重建映射表", fakeTable, dns.ipToDomain)
-        // 超出量在循环前一次算出 (`toRemove = size - cache`), 不随每轮 remove 减半:
+        // 超出量在淘汰前一次算出 (`toRemove = size - cache`), 不随每轮 remove 减半:
         assertEquals("必须精确压到新容量 (10 → 4)", 4, dns.dnsCache.size)
         assertEquals(6, seeded.count { !dns.dnsCache.containsKey(it) })
         assertEquals(
-            "淘汰的是迭代序最前的条目, 保留的恰是迭代序最后的 4 条",
-            iterationOrder.takeLast(4).toSet(),
+            "无访问时 LRU 序 = 插入序: 保留的恰是最后插入的 4 条",
+            insertionOrder.takeLast(4).toSet(),
             dns.dnsCache.keys.toSet(),
         )
         assertTrue("淘汰只能发生在已播种的键上", dns.dnsCache.keys.all { it in seeded })
@@ -127,18 +129,30 @@ class DnsMapLimitsTest {
     }
 
     @Test
-    fun `cache trim gives expired entries no priority`() {
+    fun `cache trim purges expired entries before lru eviction`() {
         val dns = baseline(cache = 8)
+        // 过期条目即使插入更晚 (更"热") 也必须先被清掉。
         listOf("e1", "e2", "e3").forEach { dns.cacheDns(it, expiredEntry()) }
+        dns.cacheDns("f1", freshEntry())
+        dns.cacheDns("f2", freshEntry())
 
         dns.applyMapLimits(fake = 16, real = 8, cache = 2)
 
-        // n=3, c=2 → 只淘汰 ceil(1/2)=1 条; 与 cacheDns 不同, 这里不清过期条目。
         assertEquals(2, dns.dnsCache.size)
-        assertTrue(
-            "applyMapLimits 只按迭代顺序淘汰, 不区分过期与否",
-            dns.dnsCache.values.all { it.expireAt < System.currentTimeMillis() },
-        )
+        assertEquals("过期条目必须先清, 新鲜条目恰好压到容量", setOf("f1", "f2"), dns.dnsCache.keys)
+        assertTrue(dns.dnsCache.values.all { it.expireAt > System.currentTimeMillis() })
+
+        // 清完过期仍超容量: 再按 LRU 淘汰最旧的新鲜条目。
+        dns.applyMapLimits(fake = 16, real = 8, cache = 8)
+        dns.dnsCache.clear()
+        dns.cacheDns("e1", expiredEntry())
+        dns.cacheDns("g1", freshEntry())
+        dns.cacheDns("g2", freshEntry())
+        dns.cacheDns("g3", freshEntry())
+        dns.applyMapLimits(fake = 16, real = 8, cache = 2)
+
+        assertEquals("1 条过期清掉后 3 条新鲜仍超容量, 精确压到 2", 2, dns.dnsCache.size)
+        assertEquals(setOf("g2", "g3"), dns.dnsCache.keys)
     }
 
     @Test
@@ -184,7 +198,7 @@ class DnsMapLimitsTest {
 
     // ---- helpers ----
 
-    /** 共享状态归零: 每个用例从固定容量与空表开始, 不依赖执行顺序。 */
+    /** 每个用例新建自己的实例: 从固定容量与空表开始, 不依赖执行顺序。 */
     private fun baseline(
         fake: Int = 16,
         real: Int = 8,

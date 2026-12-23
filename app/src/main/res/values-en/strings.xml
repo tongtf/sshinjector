@@ -177,6 +177,16 @@
     <string name="server_host_fingerprint_label">Trusted host key fingerprint</string>
     <string name="server_host_fingerprint_none">Not trusted yet (recorded on first connect)</string>
     <string name="server_host_fingerprint_hint">To verify: run ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub on the server and compare it with the fingerprint above.</string>
+    <string name="server_host_key_db_label">Host key fingerprint in database</string>
+    <string name="server_host_key_conflict">The database and known_hosts fingerprints do not match, so trust is refused. Verify the fingerprint on the server first, then reset.</string>
+    <string name="server_host_key_db_only">There is no known_hosts record for this host; trust currently relies on the database fingerprint.</string>
+    <string name="host_key_trust_title">First connection / Confirm host key</string>
+    <string name="host_key_trust_host">Server: %1$s:%2$d</string>
+    <string name="host_key_trust_key_type">Key type: %1$s</string>
+    <string name="host_key_trust_fingerprint_label">SHA256 fingerprint</string>
+    <string name="host_key_trust_hint">To verify, run ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub on the server</string>
+    <string name="host_key_trust_confirm">Trust and continue</string>
+    <string name="host_key_trust_cancel">Cancel</string>
     <string name="biometric_unavailable_message">Biometric verification is unavailable, so the connection was cancelled. Regenerate the key without biometric protection in Key Management.</string>
     <string name="server_set_default">Set as default server</string>
     <string name="server_enable_ipv6">Enable IPv6</string>
@@ -235,6 +245,7 @@
     <string name="wizard_require_login_username">Please enter a login username</string>
     <string name="wizard_success_detail" formatted="false">Tunnel account %1$s configured, key %2$s generated. Save to connect.</string>
     <string name="wizard_local_only_detail" formatted="false">Key %1$s generated. Configure the server manually later.</string>
+    <string name="wizard_host_key_unavailable">Host key fingerprint not recorded; you\'ll be asked to confirm it on first connect.</string>
 
 
     <!-- Key Management -->
@@ -311,6 +322,7 @@
     <string name="log_export_done">Exported: %1$s</string>
     <string name="log_export_failed">Export failed</string>
     <string name="log_cleared">Logs cleared</string>
+    <string name="log_redact_on_export">Redact on export</string>
 
     <!-- Domain access stats (DomainStatsScreen) -->
     <string name="settings_domain_stats">Domain access stats</string>
@@ -580,6 +592,7 @@
     <string name="domain_list_url_help">URL returning the domain list; saved and fetched from there</string>
     <string name="adblock_remote_url_help">URL of the ad-block rules text; empty = built-in/custom rules only</string>
     <string name="adblock_refresh_interval_help">Auto-refresh interval (5–1440 minutes)</string>
+    <string name="adblock_save_failed">Save failed, please retry</string>
     <string name="key_content_label">Private / public key content</string>
     <string name="key_content_help">Paste the full content including BEGIN/END lines; a public key is one ssh-... line</string>
     <string name="resource_app_max_conns_help">Empty = follow category; enter a positive integer (max 3 digits)</string>

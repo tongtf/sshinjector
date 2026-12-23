@@ -5,9 +5,11 @@
 # 背景: app/build.gradle.kts 的签名加载顺序是
 #   1) 仓库根 keystore.properties (+ 其 storeFile 指向的 keystore 文件)
 #   2) KEYSTORE_* 环境变量
-#   3) 都没有 → 回退到「本机 ~/.android/debug.keystore」并打 WARNING
-# 前两者都是 gitignored, 换台机器打包就会静默落到第 3 步, 签出另一把 key。
-# v1.1.0 / v1.1.1 / v1.1.2 三次发布因此用了三把不同的 debug key。
+# 两者都不可用时 (未配置或 storeFile 不存在):
+#   - debug 构建回退到「本机 ~/.android/debug.keystore」并打 WARNING
+#   - release 构建直接失败 (fail closed, 绝不回退 debug key)
+# 前两者都是 gitignored, 换台机器时 debug 会静默落到 debug key、release 会拒绝构建。
+# v1.1.0 / v1.1.1 / v1.1.2 三次发布曾因此用了三把不同的 debug key。
 #
 # 本脚本把「导出 → 搭到另一台机器 → 落地 → 断言指纹一致」串成一条命令。
 #
@@ -156,8 +158,9 @@ cmd_status() {
 
 warn_missing() {
   cat >&2 <<EOF
-  keystore.properties / KEYSTORE_* 未配置 — 打包会回退到本机 debug key,
-  签出来的包与已发布版本签名不同 (v1.1.0/1.1.1/1.1.2 就是三把不同的 key)。
+  keystore.properties / KEYSTORE_* 未配置或 storeFile 不存在 —
+  debug 构建会回退到本机 debug key (签出来的包与已发布版本不同: v1.1.0/1.1.1/1.1.2 就是三把不同的 key),
+  release 构建会直接失败 (fail closed, 绝不回退 debug key)。
 
   在已配好的机器上执行:
     scripts/keystore.sh export -o /tmp/ks.tar.gz

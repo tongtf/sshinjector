@@ -391,6 +391,8 @@ class DnsInterceptorTest {
                 dstIp = clientIp,
                 dstPort = 40000,
                 data = ByteArray(0),
+                // 队列语义不依赖代际: 用当前会话代际, 确保 offer 不被 stale 闸门拒绝。
+                generation = dns.sessionGenerationForTest(),
             )
 
         // 不写死容量: 一直塞到拒绝为止 (上界 4096 只用于避免死循环)。

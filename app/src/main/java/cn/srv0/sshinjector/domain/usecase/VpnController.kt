@@ -2,8 +2,11 @@ package cn.srv0.sshinjector.domain.usecase
 
 import android.content.Context
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import cn.srv0.sshinjector.data.local.AdBlockManager
 import cn.srv0.sshinjector.data.local.DomainListManager
+import cn.srv0.sshinjector.data.remote.ssh.HostKeyTrustGate
+import cn.srv0.sshinjector.data.remote.ssh.PendingHostKeyTrust
 import cn.srv0.sshinjector.domain.model.ConnectStage
 import cn.srv0.sshinjector.domain.model.ConnectionStats
 import cn.srv0.sshinjector.domain.model.HealthStep
@@ -85,6 +88,11 @@ class VpnController
         internal val appIdentity: AppIdentity,
         @ApplicationContext internal val context: Context,
         internal val resource: ResourceContext,
+        /**
+         * 首次信任确认闸门 (UI 端口)。null 只出现在单测/未接线装配里: 此时未知主机 fail closed。
+         * 默认值让测试夹具无需改动即可构造 (生产由 Hilt 注入 `HostKeyTrustModule` 的单例)。
+         */
+        internal val hostKeyTrustGate: HostKeyTrustGate? = null,
     ) : CoroutineScope by CoroutineScope(Dispatchers.IO + SupervisorJob()) {
         @Volatile internal var vpnInterface: FileDescriptor? = null
 
@@ -201,6 +209,31 @@ class VpnController
         val vpnState: StateFlow<VpnState> = _vpnState.asStateFlow()
         internal val mutableConnectionStats = MutableStateFlow<ConnectionStats>(ConnectionStats())
         val connectionStats: StateFlow<ConnectionStats> = mutableConnectionStats.asStateFlow()
+
+        /**
+         * 等待用户确认的主机密钥 (首次信任); 没有请求时为 null。
+         *
+         * 直接委托 [HostKeyTrustGate.pending]: 状态活在进程级单例里, Activity 重建后对话框
+         * 仍然能拿到同一个请求 (requestId 不变, 迟到答案由闸门丢弃)。
+         */
+        val pendingHostKeyTrust: StateFlow<PendingHostKeyTrust?> =
+            hostKeyTrustGate?.pending ?: MutableStateFlow<PendingHostKeyTrust?>(null).asStateFlow()
+
+        /** 「信任并连接」: 只接受当前请求 id, 迟到/重复答案返回 false。 */
+        fun approveHostKeyTrust(requestId: Long): Boolean = hostKeyTrustGate?.approve(requestId) == true
+
+        /** 「取消连接」: 语义同 [approveHostKeyTrust], 结果反向。 */
+        fun rejectHostKeyTrust(requestId: Long): Boolean = hostKeyTrustGate?.reject(requestId) == true
+
+        /**
+         * 取消所有等待中的主机密钥确认 (断开 / 强制断开 / 服务销毁路径)。
+         *
+         * **必须在等 `connectMutex` 之前调用**: 正在等确认的 connect 正持有那把锁, 先等锁
+         * 再取消就是互相等待 (只能等 120s 超时)。取消后 `check()` 立即返回非 OK, KEX 中止。
+         */
+        fun cancelPendingHostKeyTrust() {
+            hostKeyTrustGate?.cancelAll()
+        }
 
         /**
          * 应用内日志流 (replay=500: 日志界面未打开时保留最近 500 条, 打开即回放)。
@@ -340,6 +373,12 @@ class VpnController
                 return (at + windowMs - System.currentTimeMillis()).coerceAtLeast(0)
             }
 
+            /** 仅供单测: 清空切换窗口 (复位 [networkSwitchAtMs]; 生产代码绝不调用)。 */
+            @VisibleForTesting
+            internal fun resetNetworkSwitchWindowForTest() {
+                networkSwitchAtMs = 0
+            }
+
             /** 假 IP 的字符串形式 (是假 IP 才返回, 否则 null); 供引用计数表做 key。 */
             internal fun fakeIpOrNull(ip: InetAddress): String? = ip.hostAddress?.takeIf { isFakeIp(ip) }
         }
@@ -435,6 +474,9 @@ class VpnController
             setProtectFunction(null)
             setProtectTcpFunction(null)
             dnsInterceptor.setProtectFunction(null)
+            // 兜底断开绕过 connectMutex: 等待中的主机密钥确认必须在这里一并取消,
+            // 否则被拆掉的 connect 仍会挂在确认上直到 120s 超时。
+            hostKeyTrustGate?.cancelAll()
             isRunning = false
             try {
                 coroutineContext.cancelChildren()

@@ -1,12 +1,25 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.CoroutineContext
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * [DomainStatsStore] 的聚合语义 + 热路径纪律。
@@ -15,6 +28,7 @@ import java.util.concurrent.TimeUnit
  * [DomainStatsStore.size] 会一直 > MAX_DOMAINS 直到 trim 被显式调用 —— CI 曾因无界自旋挂死,
  * 所以并发验证用 daemon 线程 + 有界 await。
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class DomainStatsStoreTest {
     private val windowMs = DomainStatsStore.WINDOW_MS
 
@@ -211,17 +225,19 @@ class DomainStatsStoreTest {
     }
 
     @Test
-    fun `maybeTrim drops entries outside the retention window`() {
-        val store = DomainStatsStore()
-        val old = 1_000L
-        val now = old + windowMs + 1
-        store.recordClose("stale.com", false, 443, 1L, 1L, old, CloseKind.REMOTE_EOF, old)
-        store.recordClose("fresh.com", false, 443, 1L, 1L, now, CloseKind.REMOTE_EOF, now)
+    fun `maybeTrim drops entries outside the retention window`() =
+        runTest(timeout = 30.seconds) {
+            val store = DomainStatsStore(CoroutineScope(StandardTestDispatcher(testScheduler)))
+            val old = 1_000L
+            val now = old + windowMs + 1
+            store.recordClose("stale.com", false, 443, 1L, 1L, old, CloseKind.REMOTE_EOF, old)
+            store.recordClose("fresh.com", false, 443, 1L, 1L, now, CloseKind.REMOTE_EOF, now)
 
-        assertEquals(1, store.maybeTrim(now))
-        assertEquals(1, store.size())
-        assertEquals("fresh.com", store.snapshot().single().domain)
-    }
+            assertTrue(store.maybeTrim(now))
+            advanceUntilIdle()
+            assertEquals(1, store.size())
+            assertEquals("fresh.com", store.snapshot().single().domain)
+        }
 
     @Test
     fun `diagnostics format matches`() {
@@ -260,21 +276,419 @@ class DomainStatsStoreTest {
     }
 
     @Test
-    fun `maybeTrim is a no-op within the trim interval`() {
-        val store = DomainStatsStore()
-        val t0 = 1_000_000L
-        assertEquals(0, store.maybeTrim(t0)) // 首次: 消费本窗口
+    fun `maybeTrim is a no-op within the trim interval`() =
+        runTest(timeout = 30.seconds) {
+            val store = DomainStatsStore(CoroutineScope(StandardTestDispatcher(testScheduler)))
+            val t0 = 1_000_000L
+            assertTrue(store.maybeTrim(t0)) // 首次: 消费本窗口
+            advanceUntilIdle()
 
-        repeat(DomainStatsStore.MAX_DOMAINS + 1) { i ->
-            store.recordClose("e$i.com", false, 443, 1L, 1L, t0, CloseKind.REMOTE_EOF, t0)
+            repeat(DomainStatsStore.MAX_DOMAINS + 1) { i ->
+                store.recordClose("e$i.com", false, 443, 1L, 1L, t0, CloseKind.REMOTE_EOF, t0)
+            }
+            val oversized = store.size()
+
+            // 窗口内二次调用: 直接返回 false, 且不做任何淘汰 (size 不变)
+            assertFalse(store.maybeTrim(t0 + DomainStatsStore.TRIM_INTERVAL_MS - 1))
+            advanceUntilIdle()
+            assertEquals(oversized, store.size())
+
+            // 越过窗口后才真正淘汰
+            assertTrue(store.maybeTrim(t0 + DomainStatsStore.TRIM_INTERVAL_MS))
+            advanceUntilIdle()
+            assertTrue(store.size() < oversized)
         }
-        val oversized = store.size()
 
-        // 窗口内二次调用: 直接返回 0, 且不做任何淘汰 (size 不变)
-        assertEquals(0, store.maybeTrim(t0 + DomainStatsStore.TRIM_INTERVAL_MS - 1))
-        assertEquals(oversized, store.size())
+    /**
+     * 流 7: 淘汰从 packetLoop 移到后台作用域。
+     *
+     * 下面两条用 [StandardTestDispatcher] 的**虚拟时间**钉住"maybeTrim 只排队、不推进时间、不淘汰";
+     * 需要断言"排了几个任务"(合并/门控/取消) 的用例用 [ManualDispatcher] 逐条执行 —— 虚拟时间
+     * 调度器不暴露队列长度, 而 sleep 会让"是否合并"变成时序赌博。
+     */
+    @Test
+    fun `maybeTrim schedules the sweep instead of running it inline`() =
+        runTest(timeout = 30.seconds) {
+            val store = DomainStatsStore(CoroutineScope(StandardTestDispatcher(testScheduler)))
+            val old = 1_000L
+            val now = old + windowMs + 1
+            store.recordClose("stale.com", false, 443, 1L, 1L, old, CloseKind.REMOTE_EOF, old)
 
-        // 越过窗口后才真正淘汰
-        assertTrue(store.maybeTrim(t0 + DomainStatsStore.TRIM_INTERVAL_MS) > 0)
+            assertTrue(store.maybeTrim(now))
+            assertEquals("不得推进虚拟时间", 0L, testScheduler.currentTime)
+            assertEquals("任务还没被调度器执行", 1, store.size())
+            assertEquals("淘汰计数只在 sweep 之后更新", 0L, store.trimmedTotal())
+
+            advanceUntilIdle()
+            assertEquals(0, store.size())
+            assertEquals(1L, store.trimmedTotal())
+        }
+
+    @Test
+    fun `the sweep runs on the injected dispatcher`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        val old = 1_000L
+        val now = old + windowMs + 1
+        store.recordClose("stale.com", false, 443, 1L, 1L, old, CloseKind.REMOTE_EOF, old)
+
+        assertTrue(store.maybeTrim(now))
+        assertEquals("热路径只排队", 1, dispatcher.pending())
+        assertEquals("排队期间不得淘汰", 1, store.size())
+
+        assertTrue(dispatcher.runNext())
+        assertEquals(0, store.size())
+        assertEquals(1L, store.trimmedTotal())
+    }
+
+    @Test
+    fun `default stores share one process-level trim scope while an injected scope is kept`() {
+        val first = DomainStatsStore()
+        val second = DomainStatsStore()
+        assertSame("默认实例不得各建一个 scope (进程级共享)", first.trimScopeForTest(), second.trimScopeForTest())
+
+        val injected = CoroutineScope(ManualDispatcher())
+        try {
+            val store = DomainStatsStore(injected)
+            assertSame("注入的 scope 必须原样使用", injected, store.trimScopeForTest())
+            assertNotSame("注入不得被共享 scope 替换", first.trimScopeForTest(), store.trimScopeForTest())
+        } finally {
+            // 注入的 scope 归调用方所有: 本类从不取消它, 由用例收尾。
+            injected.cancel()
+        }
+    }
+
+    @Test
+    fun `concurrent maybeTrim requests coalesce into one queued sweep`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        val t0 = 1_000_000L
+
+        assertTrue(store.maybeTrim(t0))
+        assertFalse("在途时必须合并", store.maybeTrim(t0 + 1))
+        assertFalse("force 也不能绕过合并", store.maybeTrim(t0 + 2, force = true))
+        assertEquals("同一时刻最多一个任务", 1, dispatcher.pending())
+
+        assertTrue(dispatcher.runNext())
+
+        // 被合并的请求不消费门控: 窗口仍从第一次算起 (若被 t0+2 推后, 下一条会返回 false)。
+        assertFalse(store.maybeTrim(t0 + DomainStatsStore.TRIM_INTERVAL_MS - 1))
+        assertTrue(store.maybeTrim(t0 + DomainStatsStore.TRIM_INTERVAL_MS))
+        assertEquals(1, dispatcher.pending())
+    }
+
+    @Test
+    fun `a request during an in-flight sweep re-arms and runs a second sweep promptly`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        store.maxDomains = 4
+        val t0 = 1_000_000L
+        repeat(6) { i -> store.recordClose("a$i.com", false, 443, 1L, 1L, t0, CloseKind.REMOTE_EOF, t0) }
+
+        assertTrue(store.maybeTrim(t0))
+        assertEquals(1, dispatcher.pending())
+
+        // 扫描还没跑时又来一次请求: 被合并, 但不能被丢掉。
+        assertFalse("在途请求被合并", store.maybeTrim(t0 + 1))
+
+        assertTrue(dispatcher.runNext())
+        assertEquals("第一轮淘汰到 90%", 4 * 9 / 10, store.size())
+        assertEquals(3L, store.trimmedTotal())
+        assertEquals("被合并的请求必须在完成时补排, 而不是等满 30s", 1, dispatcher.pending())
+
+        // 补排的扫描还没跑时再来 6 条: 第二轮必须真的淘汰它们, 不是空转。
+        repeat(6) { i -> store.recordClose("b$i.com", false, 443, 1L, 1L, t0, CloseKind.REMOTE_EOF, t0) }
+        assertTrue(dispatcher.runNext())
+        assertEquals(4 * 9 / 10, store.size())
+        assertEquals(9L, store.trimmedTotal())
+        assertEquals("表回到 90% 后不得继续自旋", 0, dispatcher.pending())
+    }
+
+    @Test
+    fun `a sweep under the limit does not schedule a follow-up`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        val t0 = 1_000_000L
+        store.recordClose("a.com", false, 443, 1L, 1L, t0, CloseKind.REMOTE_EOF, t0)
+
+        assertTrue(store.maybeTrim(t0))
+        assertFalse("在途请求被合并", store.maybeTrim(t0 + 1, force = true))
+        assertTrue(dispatcher.runNext())
+
+        assertEquals("未超限时补排就是自旋", 0, dispatcher.pending())
+        // 门控保持原窗口: 合并的请求既不消费也不重置它。
+        assertFalse(store.maybeTrim(t0 + DomainStatsStore.TRIM_INTERVAL_MS - 1))
+        assertTrue(store.maybeTrim(t0 + DomainStatsStore.TRIM_INTERVAL_MS))
+        assertTrue(dispatcher.runNext())
+        assertEquals(0, dispatcher.pending())
+    }
+
+    @Test
+    fun `hard overflow bypasses the interval gate and trims to ninety percent`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        store.maxDomains = 4
+        val t0 = 1_000_000L
+        assertTrue(store.maybeTrim(t0))
+        dispatcher.runNext()
+
+        // 6 > 4 + 4/4 → 即使门控窗口未过也必须排队。
+        repeat(6) { i -> store.recordClose("h$i.com", false, 443, 1L, 1L, t0, CloseKind.REMOTE_EOF, t0) }
+        assertTrue(store.maybeTrim(t0 + 1))
+        dispatcher.runNext()
+
+        assertEquals("淘汰到容量的 90%", 4 * 9 / 10, store.size())
+    }
+
+    @Test
+    fun `trimNowForTest still sweeps synchronously without queueing`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        val old = 1_000L
+        val now = old + windowMs + 1
+        store.recordClose("stale.com", false, 443, 1L, 1L, old, CloseKind.REMOTE_EOF, old)
+
+        assertEquals(1, store.trimNowForTest(now))
+        assertEquals(0, store.size())
+        assertEquals("同步钩子不得排队", 0, dispatcher.pending())
+    }
+
+    @Test
+    fun `cancelling a queued trim restores the gate and the in-flight marker`() {
+        val dispatcher = ManualDispatcher()
+        val scope = CoroutineScope(dispatcher)
+        val store = DomainStatsStore(scope)
+        val stale = 1_000L
+        val t0 = stale + windowMs + 1
+        store.recordClose("stale.com", false, 443, 1L, 1L, stale, CloseKind.REMOTE_EOF, stale)
+
+        assertTrue(store.maybeTrim(t0))
+        assertEquals(1, dispatcher.pending())
+        scope.cancel()
+
+        // 取消的收尾发生在被取消的任务执行之后 (真实调度器上就是下一拍): 处理掉它。
+        assertTrue("已排队的任务必须还在队列里", dispatcher.runNext())
+
+        // 门控未被消费 + 在途标记已清: 同一时刻可以立刻重新排队 (任一残留都会返回 false)。
+        assertTrue(store.maybeTrim(t0))
+
+        // 已取消的任务即使被调度器执行也不得跑 sweep / 更新计数。
+        while (dispatcher.runNext()) {
+            // drain: 只剩已取消的任务
+        }
+        assertEquals("超窗条目仍在 (sweep 没跑)", 1, store.size())
+        assertEquals(0L, store.trimmedTotal())
+    }
+
+    /**
+     * 流 7 (2026-12-23): `clear()` 与在途 trim 的代际协议。
+     *
+     * 旧 sweep 在排队时捕获会话代际, 落地前在 `gate` 内复核; `clear()` 自增代际并复位
+     * 门控/在途标记/补排请求。下面三条分别锁: 旧 sweep 不碰新表; 新 sweep 照常淘汰;
+     * 旧完成回调不清掉新 sweep 的在途标记 (否则新会话的请求会被永久"合并")。
+     */
+    @Test
+    fun `a sweep queued before clear aborts without touching the new session`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        store.maxDomains = 4
+        val stale = 1_000L
+        val now = stale + windowMs + 1
+        store.recordClose("stale1.com", false, 443, 1L, 1L, stale, CloseKind.REMOTE_EOF, stale)
+        store.recordClose("stale2.com", false, 443, 1L, 1L, stale, CloseKind.REMOTE_EOF, stale)
+        assertTrue(store.maybeTrim(now))
+        assertEquals(1, dispatcher.pending())
+
+        // 会话重建: 旧 sweep 仍排在队列里, 还没落地。
+        store.clear()
+        assertEquals(0, store.size())
+        // 新条目按旧 sweep 的时钟同样"已超窗", 且超过容量 → 没有代际保护必被淘汰。
+        repeat(6) { i ->
+            store.recordClose("new$i.com", false, 443, 1L, 1L, stale, CloseKind.REMOTE_EOF, stale)
+        }
+
+        assertTrue(dispatcher.runNext())
+        assertEquals("旧 sweep 不得淘汰 clear 之后的条目", 6, store.size())
+        assertEquals("旧 sweep 不得把淘汰数记到新会话", 0L, store.trimmedTotal())
+        assertEquals("旧完成回调不得补排", 0, dispatcher.pending())
+    }
+
+    @Test
+    fun `a sweep requested after clear still trims the new session`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        store.maxDomains = 4
+        val t0 = 1_000_000L
+        assertTrue(store.maybeTrim(t0))
+        store.clear()
+        repeat(6) { i ->
+            store.recordClose("n$i.com", false, 443, 1L, 1L, t0, CloseKind.REMOTE_EOF, t0)
+        }
+
+        assertTrue("clear 必须放开在途标记与门控", store.maybeTrim(t0 + 1))
+        assertEquals(2, dispatcher.pending()) // 旧 sweep + 新 sweep
+
+        assertTrue(dispatcher.runNext()) // 旧 sweep: 代际不符, 整轮放弃
+        assertEquals(6, store.size())
+        assertTrue(dispatcher.runNext()) // 新 sweep: 正常淘汰
+        assertEquals(4 * 9 / 10, store.size())
+        assertEquals((6 - 4 * 9 / 10).toLong(), store.trimmedTotal())
+        assertEquals("回到 90% 后不得自旋", 0, dispatcher.pending())
+    }
+
+    @Test
+    fun `counters reset by clear stay zero for the old sweep and keep a later sweep's total`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        store.maxDomains = 4
+        val stale = 1_000L
+        val now = stale + windowMs + 1
+        repeat(6) { i ->
+            store.recordClose("old$i.com", false, 443, 1L, 1L, stale, CloseKind.REMOTE_EOF, stale)
+        }
+        assertTrue(store.maybeTrim(now)) // 旧会话的 sweep 排队 (代际在排队时捕获)
+        assertEquals(1, dispatcher.pending())
+
+        store.clear()
+        assertEquals(0L, store.trimmedTotal())
+        assertEquals(0L, store.appUidOverflow())
+
+        // 旧 sweep 落地: 代际不符 → 整轮放弃, 计数保持 0, 也不得补排。
+        assertTrue(dispatcher.runNext())
+        assertEquals(0L, store.trimmedTotal())
+        assertEquals(0L, store.appUidOverflow())
+        assertEquals(0, store.size())
+        assertEquals(0, dispatcher.pending())
+
+        // 新会话的 sweep 提交必须完整保留: clear 的复位已经发生, 不得再抹掉它。
+        repeat(6) { i ->
+            store.recordClose("new$i.com", false, 443, 1L, 1L, now, CloseKind.REMOTE_EOF, now)
+        }
+        assertTrue(store.maybeTrim(now + 1))
+        assertTrue(dispatcher.runNext())
+        assertEquals(4 * 9 / 10, store.size())
+        assertEquals((6 - 4 * 9 / 10).toLong(), store.trimmedTotal())
+    }
+
+    @Test
+    fun `an old completion does not clear the in-flight marker of a newer sweep`() {
+        val dispatcher = ManualDispatcher()
+        val store = DomainStatsStore(CoroutineScope(dispatcher))
+        val t0 = 1_000_000L
+        assertTrue(store.maybeTrim(t0)) // 旧 sweep 排队
+        store.clear()
+        assertTrue(store.maybeTrim(t0)) // 新 sweep 排队 (clear 已复位在途标记与门控)
+        assertEquals(2, dispatcher.pending())
+
+        assertTrue(dispatcher.runNext()) // 旧 sweep 完成
+        // 新 sweep 仍在途: force 绕过门控, 所以这里只能因在途被合并 (不得排第三个任务)。
+        assertFalse(store.maybeTrim(t0 + 1, force = true))
+        assertEquals(1, dispatcher.pending())
+        assertTrue(dispatcher.runNext())
+        assertEquals(0, dispatcher.pending())
+    }
+
+    @Test
+    fun `async sweep produces the same result and counters as the synchronous hook`() {
+        val dispatcher = ManualDispatcher()
+        val async = DomainStatsStore(CoroutineScope(dispatcher))
+        val sync = DomainStatsStore()
+        val now = 1_000_000L
+        repeat(120) { i ->
+            val seen = i.toLong()
+            sync.recordClose("d$i.com", false, 443, 1L, 1L, seen, CloseKind.REMOTE_EOF, seen)
+            async.recordClose("d$i.com", false, 443, 1L, 1L, seen, CloseKind.REMOTE_EOF, seen)
+        }
+        sync.maxDomains = 100
+        async.maxDomains = 100
+
+        val syncRemoved = sync.trimNowForTest(now)
+        assertTrue(async.maybeTrim(now))
+        dispatcher.runNext()
+
+        assertTrue(syncRemoved > 0)
+        assertEquals(syncRemoved.toLong(), async.trimmedTotal())
+        assertEquals(sync.size(), async.size())
+        assertEquals(sync.diagnostics(), async.diagnostics())
+    }
+
+    /**
+     * 并发复核 4.3 的结构守卫 (行为面见 `counters reset by clear stay zero for the old sweep
+     * and keep a later sweep's total`): `clear()` 的计数复位必须与代际推进同在一个 `gate` 块内,
+     * `attachAppUid` 的溢出累加也必须在 `gate` 内 —— 否则新会话的累加可以插进"代际已推进、
+     * 计数还没复位"的窗口被清零。
+     */
+    @Test
+    fun `the diagnostic counters are reset and incremented under the gate`() {
+        val source = readDomainStatsStoreSource()
+
+        val clear = source.substringAfter("fun clear()")
+        val clearGate = braceBlockAfter(clear, "synchronized(gate) {")
+        listOf("trimmedTotalCount.set(0L)", "appUidOverflowCount.set(0L)").forEach { reset ->
+            val at = indexesOf(clear, reset)
+            assertTrue("clear() 必须复位 $reset", at.isNotEmpty())
+            assertTrue(
+                "$reset 必须在 clear 的 gate 块内 (与代际同一临界区): $at vs $clearGate",
+                at.all { it in clearGate },
+            )
+        }
+
+        val attach = source.substringAfter("fun attachAppUid(")
+        val attachGate = braceBlockAfter(attach, "synchronized(gate) {")
+        val increments = indexesOf(attach, "appUidOverflowCount.incrementAndGet()")
+        assertTrue("attachAppUid 必须累加溢出计数", increments.isNotEmpty())
+        assertTrue(
+            "溢出累加必须在 gate 块内 (复位原子性): $increments vs $attachGate",
+            increments.all { it in attachGate },
+        )
+    }
+
+    /** [marker] (以 `{` 结尾) 之后第一个配对 `}` 的区间; 被检查的块内没有嵌套花括号。 */
+    private fun braceBlockAfter(
+        text: String,
+        marker: String,
+    ): IntRange {
+        val open = text.indexOf(marker)
+        assertTrue("缺少标记 `$marker`", open >= 0)
+        val close = text.indexOf('}', startIndex = open)
+        assertTrue("`$marker` 的块必须闭合", close > open)
+        return open..close
+    }
+
+    private fun indexesOf(
+        text: String,
+        marker: String,
+    ): List<Int> = Regex(Regex.escape(marker)).findAll(text).map { it.range.first }.toList()
+
+    /** 兼容 cwd = `app/` (Gradle) 与仓库根; 找不到就带绝对路径失败, 绝不静默跳过。 */
+    private fun readDomainStatsStoreSource(): String {
+        val relative = "src/main/java/cn/srv0/sshinjector/domain/vpn/DomainStatsStore.kt"
+        val file =
+            listOf(File(relative), File("app/$relative")).firstOrNull { it.isFile }
+                ?: error("缺少源码 $relative (cwd=${File(".").absolutePath})")
+        return file.readText()
+    }
+
+    /**
+     * 手动驱动的 [CoroutineDispatcher]: 任务只排队, 由用例逐条执行。
+     * 用它才能确定性断言"排了几个任务"(合并/门控/取消), 不需要虚拟时间或 sleep。
+     */
+    private class ManualDispatcher : CoroutineDispatcher() {
+        private val tasks = ArrayDeque<Runnable>()
+
+        override fun dispatch(
+            context: CoroutineContext,
+            block: Runnable,
+        ) {
+            tasks.addLast(block)
+        }
+
+        fun pending(): Int = tasks.size
+
+        fun runNext(): Boolean {
+            val next = tasks.removeFirstOrNull() ?: return false
+            next.run()
+            return true
+        }
     }
 }

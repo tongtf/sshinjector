@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.data.local.AdBlockManager
 import cn.srv0.sshinjector.data.local.AdBlockRemoteState
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
+import cn.srv0.sshinjector.domain.obs.LogLevel
+import cn.srv0.sshinjector.domain.usecase.VpnController
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,6 +69,11 @@ class AdBlockSettingsViewModel
         val remoteState: StateFlow<AdBlockRemoteState> =
             adBlockManager.state.stateIn(viewModelScope, SharingStarted.Eagerly, AdBlockRemoteState.Idle)
 
+        // 最近一次写操作是否失败: 任一写入口抛异常即置位, 之后任一次写成功清除。
+        // 写失败不会再从 viewModelScope 逃逸 (见 launchWrite), UI 可据此提示重试。
+        private val _saveFailed = MutableStateFlow(false)
+        val saveFailed: StateFlow<Boolean> = _saveFailed.asStateFlow()
+
         init {
             // 手动编辑的规则仅来自 adBlockRules, 与远程刷新互不影响; 远程规则在连接时作为基础清单静默生效, UI 不展示其内容。
             viewModelScope.launch { loadInitialRules() }
@@ -103,40 +110,47 @@ class AdBlockSettingsViewModel
         /** 保存用户编辑; 空串 = 清空运行时覆盖, 界面回退内置清单以保持可见可继续编辑。 */
         fun setRules(text: String) {
             val trimmed = text.trimEnd('\n')
-            viewModelScope.launch {
+            launchWrite {
                 if (initialLoadFailed && trimmed.isBlank()) {
                     // 初始加载失败时空草案是"没读到"而不是"用户清空": 落库 null 会抹掉磁盘上未知的规则。
                     // 保持草案 (仍可见可编辑), 等用户写入非空规则或点"恢复内置默认"再解除保护。
                     _rulesText.value = trimmed
-                    return@launch
+                    return@launchWrite false
                 }
                 settingsDataStore.setAdBlockRules(trimmed.ifBlank { null })
                 initialLoadFailed = false
                 _rulesText.value = trimmed
+                true
             }
         }
 
         /** 恢复内置默认并清除运行时覆盖标记。 */
         fun resetToDefault() {
             // 清空自定义查漏补缺规则, 回退到远程/内置基础清单 (显式重置, 允许抹掉未知内容)。
-            viewModelScope.launch {
+            launchWrite {
                 settingsDataStore.setAdBlockRules(null)
                 initialLoadFailed = false
                 _rulesText.value = ""
+                true
             }
         }
 
         /** 保存远程规则源 URL (空串 = 关闭远程加载) 并立即拉取一次。 */
-        fun saveRemoteUrlAndRefresh(url: String) =
-            viewModelScope.launch {
+        fun saveRemoteUrlAndRefresh(url: String) {
+            launchWrite {
                 settingsDataStore.setAdBlockRemoteUrl(url.trim())
                 adBlockManager.update()
+                true
             }
+        }
 
         /** 把远程源重置为内置默认 URL (jsDelivr); 而非清空成空串导致输入框只剩 example.com 占位提示。 */
         fun resetRemoteUrlToDefault() {
             val url = SettingsDataStore.DEFAULT_ADBLOCK_REMOTE_URL
-            viewModelScope.launch { settingsDataStore.setAdBlockRemoteUrl(url) }
+            launchWrite {
+                settingsDataStore.setAdBlockRemoteUrl(url)
+                true
+            }
         }
 
         /** 自动刷新间隔(分钟); 约束在允许范围内。 */
@@ -148,11 +162,47 @@ class AdBlockSettingsViewModel
                         SettingsDataStore.MIN_ADBLOCK_REFRESH_MINUTES,
                         SettingsDataStore.MAX_ADBLOCK_REFRESH_MINUTES,
                     ).toInt()
-            viewModelScope.launch { settingsDataStore.setAdBlockRefreshInterval(safe) }
+            launchWrite {
+                settingsDataStore.setAdBlockRefreshInterval(safe)
+                true
+            }
         }
 
         /** 立即从配置的 URL 拉取一次。 */
-        fun refreshNow() = viewModelScope.launch { adBlockManager.update() }
+        fun refreshNow() {
+            launchWrite {
+                adBlockManager.update()
+                true
+            }
+        }
+
+        /**
+         * 执行一次写操作并兜住所有异常。
+         *
+         * 不兜的后果: 异常从 `viewModelScope.launch` 逃逸 (单测里直接判失败; 真机上该协程以异常结束,
+         * 用户只看到"点了没反应")。失败只置位 [saveFailed] 并记一条节流 WARNING (无 adb 现场,
+         * 应用内日志是唯一诊断面); 取消不是失败, 原样上抛。
+         *
+         * @param block 返回 true = 确实写入成功 (清除 [saveFailed]); 返回 false = 没有写
+         *   (如初始读取失败时的空白保存), 不改变失败标志。
+         */
+        private fun launchWrite(block: suspend () -> Boolean) {
+            viewModelScope.launch {
+                try {
+                    if (block()) _saveFailed.value = false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _saveFailed.value = true
+                    VpnController.appLogThrottled(
+                        "广告过滤设置保存失败 · ${e.message ?: e::class.simpleName ?: "unknown"}",
+                        level = LogLevel.WARNING,
+                        // 动态细节不能进节流键: 否则每次失败都是新键, 节流失效且刷穿日志缓存。
+                        throttleKey = "广告过滤设置保存失败",
+                    )
+                }
+            }
+        }
 
         private fun countRules(
             text: String,

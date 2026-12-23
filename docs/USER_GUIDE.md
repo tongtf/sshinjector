@@ -29,7 +29,7 @@
 
 从 [GitHub Releases](https://github.com/tongtf/sshinjector/releases) 下载最新 APK 并安装。
 
-> Release 与 Debug 统一使用共享 keystore 签名（CI 构建强制校验签名指纹）；本地未配置 `keystore.properties` / `KEYSTORE_*` 时会回退到本机 debug key 并打印告警，此时跨机器签名不一致，覆盖安装可能失败，需先卸载旧版。
+> Release 与 Debug 统一使用共享 keystore 签名（CI 构建强制校验签名指纹）。本地未配置 `keystore.properties` / `KEYSTORE_*`（或 storeFile 不存在）时：**Release 构建直接失败**（绝不回退 debug key）；Debug 构建回退到本机 debug key 并打印告警，此时跨机器签名不一致，覆盖安装可能失败，需先卸载旧版。
 
 ### 从源码编译
 
@@ -260,7 +260,10 @@ A: **手机不需要 root**，使用 Android 官方 VpnService API。但 App 内
 A: 首页「+」是手动添加。向导在「设置 → 服务器管理 → 右上角「+」→「一键服务器配置」」。
 
 **Q: Release APK 为什么有时提示签名不一致？**
-A: 项目统一用仓库根 `keystore.properties`（或 `KEYSTORE_*` 环境变量）签名；本地未配置时会回退到本机 debug key 并告警，跨机器签名不同，覆盖安装失败需先卸载。CI 的 Release 构建强制共享 keystore 并校验签名指纹。
+A: 项目统一用仓库根 `keystore.properties`（或 `KEYSTORE_*` 环境变量）签名。本地未配置（或 storeFile 不存在）时：Release 构建直接失败，不会回退 debug key；只有 Debug 构建会回退到本机 debug key 并告警，跨机器签名不同，覆盖安装失败需先卸载。若仍提示签名不一致，说明旧 APK 是用另一份 key 签的（如早期的本机 debug key）。CI 的 Release 构建强制共享 keystore 并校验签名指纹。
+
+**Q: 为什么截屏、录屏失败，最近任务里的预览也是空白？**
+A: 应用主窗口默认启用了 `FLAG_SECURE`：系统截屏、录屏与最近任务缩略图会被阻止或置空，这是保护服务器信息、主机指纹、日志与密钥的默认行为。排查问题请用「设置 → 日志 → 导出」而不是截图；导出文件同样可能含敏感信息，分享前请注意。该标志只拦系统的截屏通道，挡不住 adb（可调试构建）或 root，也挡不住用另一台设备拍照。对话框等独立窗口是否继承该标志不保证，需按真机场景（验收清单 S53）逐窗口确认。当前没有关闭该保护的开关；若将来提供，那会是用户显式选择的 opt-out。
 
 ---
 

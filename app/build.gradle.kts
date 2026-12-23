@@ -1,3 +1,6 @@
+import org.gradle.api.Action
+import org.gradle.api.GradleException
+import org.gradle.api.execution.TaskExecutionGraph
 import java.util.Properties
 
 plugins {
@@ -16,6 +19,27 @@ val appVersionName = "1.3.8"
 
 base {
     archivesName.set("sshinjector-$appVersionName")
+}
+
+// 统一签名 (跨机器/CI 一致): 仓库根 keystore.properties + keystore 文件 (均 gitignored, 各环境放同一份)
+// → 其次 KEYSTORE_* 环境变量。debug 构建在缺失时回退本机 debug key (仅本机调试用);
+// release 构建绝不回退 —— 缺配置时由下方 release 产物任务图检查直接失败 (fail closed)。
+val unifiedProps =
+    rootProject.file("keystore.properties").takeIf { it.exists() }?.let { propFile ->
+        Properties().apply { propFile.inputStream().use { load(it) } }
+    }
+val unifiedStorePath = (unifiedProps?.getProperty("storeFile") ?: System.getenv("KEYSTORE_PATH"))?.takeIf { it.isNotBlank() }
+val unifiedStorePass = (unifiedProps?.getProperty("storePassword") ?: System.getenv("KEYSTORE_PASSWORD"))?.takeIf { it.isNotBlank() }
+val unifiedKeyAlias = (unifiedProps?.getProperty("keyAlias") ?: System.getenv("KEY_ALIAS"))?.takeIf { it.isNotBlank() }
+val unifiedKeyPass = (unifiedProps?.getProperty("keyPassword") ?: System.getenv("KEY_PASSWORD"))?.takeIf { it.isNotBlank() }
+val unifiedStoreFile = unifiedStorePath?.let { rootProject.file(it) }
+val unifiedSigningReady =
+    unifiedStoreFile?.isFile == true && unifiedStorePass != null && unifiedKeyAlias != null
+if (!unifiedSigningReady) {
+    logger.warn(
+        "[signing] 统一签名不可用 (keystore.properties / KEYSTORE_* 未配置或 storeFile 不存在) — " +
+            "debug 构建回退本机 debug key (不可发布), release 构建将直接失败!",
+    )
 }
 
 android {
@@ -46,25 +70,10 @@ android {
         vectorDrawables.useSupportLibrary = true
     }
 
-    // 统一签名 (跨机器/CI 一致): 仓库根 keystore.properties + keystore 文件 (均 gitignored, 各环境放同一份)
-    // → 其次 KEYSTORE_* 环境变量 → 都没有则回退本机 debug key 并告警 (防止误以为已统一)。
-    val unifiedProps =
-        rootProject.file("keystore.properties").takeIf { it.exists() }?.let { propFile ->
-            Properties().apply { propFile.inputStream().use { load(it) } }
-        }
-    val unifiedStorePath = (unifiedProps?.getProperty("storeFile") ?: System.getenv("KEYSTORE_PATH"))?.takeIf { it.isNotBlank() }
-    val unifiedStorePass = (unifiedProps?.getProperty("storePassword") ?: System.getenv("KEYSTORE_PASSWORD"))?.takeIf { it.isNotBlank() }
-    val unifiedKeyAlias = (unifiedProps?.getProperty("keyAlias") ?: System.getenv("KEY_ALIAS"))?.takeIf { it.isNotBlank() }
-    val unifiedKeyPass = (unifiedProps?.getProperty("keyPassword") ?: System.getenv("KEY_PASSWORD"))?.takeIf { it.isNotBlank() }
-    val unifiedSigningReady = unifiedStorePath != null && unifiedStorePass != null && unifiedKeyAlias != null
-    if (!unifiedSigningReady) {
-        logger.warn("[signing] keystore.properties / KEYSTORE_* 未配置 — 将使用本机各自生成的 debug key, 跨机器签名不一致!")
-    }
-
     signingConfigs {
         create("release") {
             if (unifiedSigningReady) {
-                storeFile = rootProject.file(requireNotNull(unifiedStorePath))
+                storeFile = requireNotNull(unifiedStoreFile)
                 storePassword = requireNotNull(unifiedStorePass)
                 keyAlias = requireNotNull(unifiedKeyAlias)
                 keyPassword = unifiedKeyPass ?: requireNotNull(unifiedStorePass)
@@ -80,7 +89,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = signingConfigs.getByName(if (unifiedSigningReady) "release" else "debug")
+            // 绝不回退 debug key: 缺统一签名时不设 signingConfig,
+            // release 产物任务由下方的任务图检查以 GradleException 失败。
+            if (unifiedSigningReady) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
             isMinifyEnabled = false
@@ -89,7 +102,7 @@ android {
             enableUnitTestCoverage = providers.gradleProperty("coverage").isPresent
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
-            // 统一签名: .debug 包同样使用共享 key, 跨机器一致
+            // 统一签名已配置时 .debug 包同样使用共享 key, 跨机器一致; 否则用本机 debug key
             if (unifiedSigningReady) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -144,6 +157,36 @@ android {
             useLegacyPackaging = true
         }
     }
+}
+
+// release 产物任务必须使用统一签名: 缺少 keystore.properties / KEYSTORE_* 时直接失败, 绝不回退
+// 本机 debug key (否则各机器会构建出"看起来正常"但签名不一致的 release)。debug 与单测
+// 任务不在此列, 仍可用 debug key。任务名覆盖 AGP 的 release 打包/签名/安装/发布任务。
+if (!unifiedSigningReady) {
+    val releaseArtifactTasks =
+        setOf(
+            "assembleRelease",
+            "bundleRelease",
+            "packageRelease",
+            "packageReleaseBundle",
+            "signReleaseBundle",
+            "installRelease",
+            "publishReleaseBundle",
+        )
+    gradle.taskGraph.whenReady(
+        Action<TaskExecutionGraph> {
+            val requested = allTasks.map { it.name }.filter { it in releaseArtifactTasks }.distinct()
+            if (requested.isNotEmpty()) {
+                throw GradleException(
+                    "release 构建缺少统一签名配置 (${requested.joinToString()}), 拒绝回退到 debug key。\n" +
+                        "任选其一后重试:\n" +
+                        "  1) 仓库根创建 keystore.properties: storeFile / storePassword / keyAlias / keyPassword\n" +
+                        "  2) 设置环境变量: KEYSTORE_PATH / KEYSTORE_PASSWORD / KEY_ALIAS (可选 KEY_PASSWORD)\n" +
+                        "共享 keystore 的导出/安装/校验见 scripts/keystore.sh (status/export/install/verify)",
+                )
+            }
+        },
+    )
 }
 
 kotlin {

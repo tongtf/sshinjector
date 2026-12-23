@@ -1,9 +1,12 @@
 package cn.srv0.sshinjector.domain.vpn
 
 import cn.srv0.sshinjector.domain.model.HealthStep
+import cn.srv0.sshinjector.testing.FakeTunnelChannel
+import cn.srv0.sshinjector.testing.awaitUntil
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -12,22 +15,24 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 import java.io.InputStream
-import java.io.OutputStream
 import java.net.ServerSocket
 
 /**
  * 探测失败的阶段归因 (spec): 代理握手阶段 -> PROXY; CONNECT 回复等待超时 -> TUNNEL;
  * CONNECT 回复 rep!=0 / HTTP 无状态行 -> REMOTE。成功 = 收到任意 HTTP 状态行。
+ *
+ * 隧道替身用共享 harness 的 [FakeTunnelChannel]: 回程响应由 [respondWith] 在请求头写进隧道后
+ * `feed` + `closeInput`, 与旧局部替身"见到请求头结束标记才注入响应, 送完即 EOF"同语义。
  */
 class ConnectivityProberTest {
-    private lateinit var fakeTunnel: HttpFakeTunnelChannel
+    private lateinit var fakeTunnel: FakeTunnelChannel
     private lateinit var server: Socks5ProxyServer
     private var port = 0
 
     @Before
     fun setUp() =
         runBlocking {
-            fakeTunnel = HttpFakeTunnelChannel(HTTP_204)
+            fakeTunnel = FakeTunnelChannel()
             val factory = mock<SshChannelFactory>()
             whenever(factory.createDirectChannel(any(), any())).thenReturn(fakeTunnel)
             server = Socks5ProxyServer(factory, DnsInterceptor(), SshIoDispatcher())
@@ -44,6 +49,7 @@ class ConnectivityProberTest {
 
     @Test
     fun `probe succeeds when remote returns any http status line`() {
+        respondWith(HTTP_204)
         val result = newProber().probe()
         assertEquals(ConnectivityProber.Result.Ok, result)
     }
@@ -85,6 +91,7 @@ class ConnectivityProberTest {
         // 原始 SOCKS 服务端: 完成 greet/auth 后对 CONNECT 永不应答 -> 读超时
         ServerSocket(0).use { ss ->
             val ready = java.util.concurrent.CountDownLatch(1)
+            val hold = java.util.concurrent.CountDownLatch(1)
             val t =
                 Thread {
                     try {
@@ -99,8 +106,8 @@ class ConnectivityProberTest {
                             readExact(input, plen)
                             s.getOutputStream().write(byteArrayOf(0x01, 0x00))
                             ready.countDown()
-                            // 不读也不关 CONNECT, 挂住直到测试结束
-                            Thread.sleep(10_000)
+                            // 不读也不关 CONNECT: 持有连接直到测试结束 (有界等待, 不 sleep)
+                            hold.await(HOLD_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
                         }
                     } catch (_: Exception) {
                     }
@@ -109,17 +116,21 @@ class ConnectivityProberTest {
                     start()
                 }
 
-            val result = newProber(socksPort = ss.localPort, timeoutMs = 800).probe()
-            assertTrue("greet/auth must complete before silent phase", ready.count == 0L)
-            assertStep(HealthStep.TUNNEL, result)
-            assertTrue((result as ConnectivityProber.Result.Failed).reason.contains("socks-connect"))
-            t.interrupt()
+            try {
+                val result = newProber(socksPort = ss.localPort, timeoutMs = 800).probe()
+                assertTrue("greet/auth must complete before silent phase", ready.count == 0L)
+                assertStep(HealthStep.TUNNEL, result)
+                assertTrue((result as ConnectivityProber.Result.Failed).reason.contains("socks-connect"))
+            } finally {
+                hold.countDown()
+                t.interrupt()
+            }
         }
     }
 
     @Test
     fun `garbage response body attributed to REMOTE`() {
-        fakeTunnel.response = "NO-HTTP-STATUS-LINE".toByteArray()
+        respondWith("NO-HTTP-STATUS-LINE".toByteArray())
         val result = newProber().probe()
         assertStep(HealthStep.REMOTE, result)
         assertTrue((result as ConnectivityProber.Result.Failed).reason.contains("no http status line"))
@@ -133,7 +144,7 @@ class ConnectivityProberTest {
      */
     @Test
     fun `zero byte eof at http phase attributed to TUNNEL not REMOTE`() {
-        fakeTunnel.response = ByteArray(0)
+        respondWith(ByteArray(0))
         val result = newProber().probe()
         assertStep(HealthStep.TUNNEL, result)
         assertTrue((result as ConnectivityProber.Result.Failed).reason.contains("0B"))
@@ -150,26 +161,84 @@ class ConnectivityProberTest {
         assertStep(HealthStep.REMOTE, prober.probe())
     }
 
+    // ---- 端点解析 / TLS ------------------------------------------------------
+
+    /**
+     * 默认端点: 2026-12-23 实测 `https://www.msftconnecttest.com/connecttest.txt` 不可用作默认值
+     * (Akamai 边缘证书 SAN 不含该主机名, 而 openHttpStreams 强制 HTTPS 主机名校验 → 每次探测都会
+     * 归因 REMOTE), 同一地址明文 HTTP 返回 200。改成证书匹配的 HTTPS 端点时连同
+     * [ConnectivityProber.DEFAULT_ENDPOINT] 一起更新本用例。
+     */
+    @Test
+    fun `default endpoint stays plain http ncsi until its https certificate matches`() {
+        assertEquals(
+            "http://www.msftconnecttest.com/connecttest.txt",
+            ConnectivityProber.DEFAULT_ENDPOINT,
+        )
+        val endpoint = newProber().parseEndpoint(ConnectivityProber.DEFAULT_ENDPOINT)
+        assertFalse(endpoint.tls)
+        assertEquals(80, endpoint.port)
+        assertEquals("www.msftconnecttest.com", endpoint.host)
+        assertEquals("/connecttest.txt", endpoint.path)
+    }
+
+    @Test
+    fun `https endpoint parses to tls with 443 default port`() {
+        val endpoint = newProber().parseEndpoint("https://probe.test/health")
+        assertTrue(endpoint.tls)
+        assertEquals("probe.test", endpoint.host)
+        assertEquals(443, endpoint.port)
+        assertEquals("/health", endpoint.path)
+    }
+
+    @Test
+    fun `https endpoint keeps explicit port and query`() {
+        val endpoint = newProber().parseEndpoint("https://probe.test:8443/health?probe=1")
+        assertTrue(endpoint.tls)
+        assertEquals(8443, endpoint.port)
+        assertEquals("/health?probe=1", endpoint.path)
+    }
+
+    @Test
+    fun `http custom endpoint parses without tls`() {
+        val endpoint = newProber().parseEndpoint("http://probe.test:8080/generate_204")
+        assertFalse(endpoint.tls)
+        assertEquals(8080, endpoint.port)
+        assertEquals("/generate_204", endpoint.path)
+    }
+
+    /**
+     * https 端点必须先做 TLS 握手: 同一假隧道回明文 HTTP 204 时 http 端点成功 (见首条用例),
+     * https 端点必须失败。若 openHttpStreams 忽略 tls 标志直接发明文请求, 这条会拿到 Ok。
+     */
+    @Test
+    fun `https endpoint performs a tls handshake before the http request`() {
+        respondAfterFirstWrittenBytes(HTTP_204)
+        val result = newProber(endpointUrl = "https://probe.test/generate_204").probe()
+        assertStep(HealthStep.REMOTE, result)
+    }
+
     @Test
     fun `fetchExitIp parses json ip body`() {
-        fakeTunnel.response = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ip\":\"203.0.113.7\"}".toByteArray()
+        respondWith("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ip\":\"203.0.113.7\"}".toByteArray())
         assertEquals("203.0.113.7", newProber().fetchExitIp("http://echo.test/"))
     }
 
     @Test
     fun `fetchExitIp reads plain body until eof when no content-length`() {
-        fakeTunnel.response = "HTTP/1.1 200 OK\r\n\r\n198.51.100.23".toByteArray()
+        respondWith("HTTP/1.1 200 OK\r\n\r\n198.51.100.23".toByteArray())
         assertEquals("198.51.100.23", newProber().fetchExitIp("http://echo.test/"))
     }
 
     @Test
     fun `fetchExitIp returns null on non-ip body`() {
-        fakeTunnel.response = "HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n<html>oops</html>".toByteArray()
+        respondWith("HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n<html>oops</html>".toByteArray())
         assertNull(newProber().fetchExitIp("http://echo.test/"))
     }
 
     @Test
     fun `fetchExitIp returns null on empty body`() {
+        respondWith(HTTP_204)
         assertNull(newProber().fetchExitIp("http://echo.test/"))
     }
 
@@ -181,11 +250,40 @@ class ConnectivityProberTest {
 
     // ---- helpers ------------------------------------------------------------
 
+    /**
+     * 回程注入: 有界等到 prober 的请求头真的写进隧道, 再灌 canned 响应并 EOF
+     * (与旧局部替身"见到 `\r\n\r\n` 才响应"同一语义)。
+     *
+     * 不能改成"探测前预先 feed + closeInput": 回程 EOF 会让代理在客户端写出请求前就关闭连接,
+     * 这个时序竞速在慢 runner 上会把探测打成 IOException (归 REMOTE), 而不是断言想要的阶段。
+     */
+    private fun respondWith(bytes: ByteArray) {
+        Thread {
+            awaitUntil(5_000, "prober 请求头已写进隧道") {
+                fakeTunnel.writtenText().contains("\r\n\r\n")
+            }
+            if (bytes.isNotEmpty()) fakeTunnel.feed(bytes)
+            fakeTunnel.closeInput()
+        }.apply { isDaemon = true }.start()
+    }
+
+    /** TLS 用: 隧道一出现出向字节 (ClientHello) 就灌 canned 响应并 EOF。 */
+    private fun respondAfterFirstWrittenBytes(bytes: ByteArray) {
+        Thread {
+            awaitUntil(5_000, "prober 已向隧道写出字节 (TLS ClientHello)") {
+                fakeTunnel.writtenSize > 0
+            }
+            fakeTunnel.feed(bytes)
+            fakeTunnel.closeInput()
+        }.apply { isDaemon = true }.start()
+    }
+
     private fun newProber(
         socksPort: Int = port,
         auth: Pair<String, String>? = "testUser" to "testPass",
         timeoutMs: Int = 4000,
-    ) = ConnectivityProber(socksPort, auth, "http://probe.test/generate_204", timeoutMs, timeoutMs)
+        endpointUrl: String = "http://probe.test/generate_204",
+    ) = ConnectivityProber(socksPort, auth, endpointUrl, timeoutMs, timeoutMs)
 
     private fun assertStep(
         expected: HealthStep,
@@ -211,66 +309,8 @@ class ConnectivityProberTest {
 
     companion object {
         private val HTTP_204 = "HTTP/1.1 204 No Content\r\n\r\n".toByteArray()
-    }
-}
 
-/**
- * 假隧道: 捕获出向写入 (HTTP 请求), 见到请求头结束标记后向回程注入 canned 响应;
- * 响应字节送完即 EOF (prober 只读状态行)。
- */
-private class HttpFakeTunnelChannel(
-    @Volatile var response: ByteArray,
-) : TunnelChannel {
-    @Volatile private var open = true
-    private val lock = java.lang.Object()
-    private val outBuf = java.io.ByteArrayOutputStream()
-    private var responded = false
-    private var delivered = 0
-
-    override fun connect(timeoutMs: Int): Boolean = true
-
-    override val inputStream: InputStream =
-        object : InputStream() {
-            override fun read(): Int {
-                synchronized(lock) {
-                    val deadline = System.currentTimeMillis() + 5000
-                    while (open && !responded && System.currentTimeMillis() < deadline) {
-                        lock.wait(50)
-                    }
-                    if (!responded) return -1
-                    if (delivered >= response.size) return -1
-                    return response[delivered++].toInt() and 0xFF
-                }
-            }
-        }
-
-    override val outputStream: OutputStream =
-        object : OutputStream() {
-            override fun write(b: Int) = onWrite(byteArrayOf(b.toByte()))
-
-            override fun write(
-                b: ByteArray,
-                off: Int,
-                len: Int,
-            ) = onWrite(b.copyOfRange(off, off + len))
-        }
-
-    private fun onWrite(bytes: ByteArray) {
-        synchronized(lock) {
-            outBuf.write(bytes)
-            if (!responded && outBuf.toByteArray().toString(Charsets.ISO_8859_1).contains("\r\n\r\n")) {
-                responded = true
-                lock.notifyAll()
-            }
-        }
-    }
-
-    override val isConnected: Boolean get() = open
-
-    override fun disconnect() {
-        synchronized(lock) {
-            open = false
-            lock.notifyAll()
-        }
+        /** 静默 SOCKS 服务端线程持有连接的等待上界 (测试结束由 latch 立即放开)。 */
+        private const val HOLD_TIMEOUT_MS = 10_000L
     }
 }

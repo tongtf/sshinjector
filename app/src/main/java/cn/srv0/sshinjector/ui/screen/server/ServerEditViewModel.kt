@@ -6,6 +6,7 @@ import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.data.remote.ssh.KnownHostsManager
 import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
+import cn.srv0.sshinjector.data.remote.ssh.StoredFingerprint
 import cn.srv0.sshinjector.data.remote.ssh.listKeyAliases
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.usecase.ServerDeleter
@@ -14,6 +15,7 @@ import cn.srv0.sshinjector.ui.component.UiMessage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -54,8 +56,8 @@ class ServerEditViewModel
         private val _globalSettings = MutableStateFlow(GlobalNetworkSettings(null, null, null))
         val globalSettings = _globalSettings.asStateFlow()
 
-        /** 当前 known_hosts 中已信任的主机指纹 (T-11 可见化; null = 尚未信任)。 */
-        private val _storedFingerprint = MutableStateFlow<String?>(null)
+        /** 当前 known_hosts 与 DB 的主机指纹状态 (T-11 可见化; trustStatus = NONE 才是尚未信任)。 */
+        private val _storedFingerprint = MutableStateFlow(StoredFingerprintUi())
         val storedFingerprint = _storedFingerprint.asStateFlow()
 
         /**
@@ -67,6 +69,17 @@ class ServerEditViewModel
          * 否则重置后旧读取返回会把刚清掉的指纹"复活"。
          */
         private var fingerprintRequestId = 0
+
+        /**
+         * 当前服务器行在 DB 中固定的主机密钥指纹 (`servers.hostKeyFingerprint`)。
+         *
+         * 由 [load] 读到配置时写入、[resetHostKey] 成功后清空; 只用于展示 DB 与 known_hosts
+         * 两份记录的组合状态 ([TrustRecordStatus]), 不参与任何信任判定。只在主线程读写。
+         */
+        private var dbHostKeyFingerprint: String? = null
+
+        /** [dbHostKeyFingerprint] 是否已有结论 (含"确实没有"); 防止每次刷新都查一次 DB。 */
+        private var dbFingerprintLoaded = false
 
         init {
             // 不在 init 里异步加载密钥: 页面进入时会显式 refreshKeys() (LaunchedEffect/下拉),
@@ -102,21 +115,29 @@ class ServerEditViewModel
             }
         }
 
-        /** 刷新已信任指纹 (服务器编辑页展示; host 为空/端口非法时视为未信任)。 */
+        /**
+         * 刷新指纹展示 (服务器编辑页; host 为空/端口非法时 known_hosts 侧视为没有记录)。
+         *
+         * 结果会与 [load] 记下的 DB 指纹合并成 [TrustRecordStatus]; 只读, 不写任何存储。
+         * [serverId] 只用于补读 DB 快照 (进程死亡恢复时 [load] 被页面守卫跳过, 见
+         * [ensureDbFingerprintLoaded]); 每个页面实例至多读一次。
+         * 返回 [Job] 只为让单测能确定性等待真实 [Dispatchers.IO] 读取完成; UI 侧忽略返回值。
+         */
         fun refreshStoredFingerprint(
             host: String,
             port: Int,
-        ) {
+            serverId: Long = -1,
+        ): Job {
             val h = host.trim()
             val requestId = ++fingerprintRequestId
-            viewModelScope.launch {
-                val fingerprint =
+            return viewModelScope.launch {
+                val stored =
                     try {
                         withContext(Dispatchers.IO) {
                             if (h.isEmpty() || port <= 0) {
-                                null
+                                StoredFingerprint.Absent
                             } else {
-                                knownHostsManager.getStoredFingerprint(h, port)
+                                knownHostsManager.getStoredFingerprintState(h, port)
                             }
                         }
                     } catch (e: CancellationException) {
@@ -132,14 +153,58 @@ class ServerEditViewModel
                                     listOf(e.message.orEmpty()),
                                 ),
                             )
-                            _storedFingerprint.value = null
+                            _storedFingerprint.value = StoredFingerprintUi()
                         }
                         return@launch
                     }
                 // 只有仍是最新一次请求才落值: 重叠读取 / 重置后的在途读取都不能覆盖当前状态
                 if (requestId != fingerprintRequestId) return@launch
-                _storedFingerprint.value = fingerprint
+                ensureDbFingerprintLoaded(serverId)
+                // 补读 DB 期间 resetHostKey/新的刷新可能已发生: 再查一次代号再落值
+                if (requestId != fingerprintRequestId) return@launch
+                _storedFingerprint.value = stored.toUiState(dbHostKeyFingerprint)
             }
+        }
+
+        /**
+         * 进程死亡恢复时页面用 rememberSaveable 还原了表单与 detailLoaded 守卫, [load] 不会重跑,
+         * DB 快照就会是空的 —— 此时冲突记录会被错误地显示成 [TrustRecordStatus.FILE_ONLY]。
+         * 首次刷新补读一次 (成功即置 [dbFingerprintLoaded], 后续刷新直接用快照; 读失败留待下次重试)。
+         */
+        private suspend fun ensureDbFingerprintLoaded(serverId: Long) {
+            if (dbFingerprintLoaded || serverId <= 0) return
+            val db =
+                try {
+                    serverRepository.getServerById(serverId)?.hostKeyFingerprint
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 读失败只影响这一列展示; known_hosts 侧照常, 不误报成"已信任"
+                    return
+                }
+            // 读取期间 load/resetHostKey 可能已给出更新的结论 (它们会置 loaded): 不得覆盖
+            if (dbFingerprintLoaded) return
+            dbHostKeyFingerprint = db
+            dbFingerprintLoaded = true
+        }
+
+        /**
+         * 数据层存储状态 → 展示状态: Present 保留指纹原文, Malformed 保留原因供 UI 套错误文案;
+         * 同时带上 DB 指纹与两份记录的组合状态 ([trustRecordStatus])。
+         */
+        private fun StoredFingerprint.toUiState(dbFingerprint: String?): StoredFingerprintUi {
+            val fileState =
+                when (this) {
+                    StoredFingerprint.Absent -> StoredFingerprintUi()
+                    is StoredFingerprint.Present ->
+                        StoredFingerprintUi(FingerprintStatus.PRESENT, fingerprint = fingerprint)
+                    is StoredFingerprint.Malformed ->
+                        StoredFingerprintUi(FingerprintStatus.MALFORMED, malformedReason = reason)
+                }
+            return fileState.copy(
+                dbFingerprint = normalizedFingerprint(dbFingerprint),
+                trustStatus = trustRecordStatus(dbFingerprint, this),
+            )
         }
 
         fun resetHostKey(
@@ -156,8 +221,11 @@ class ServerEditViewModel
                     // 原 dispatcher 以免测试/调用方需要额外的 IO 同步点。
                     knownHostsManager.removeHostKey(host.trim(), port)
                     serverRepository.resetHostKeyFingerprint(serverId)
+                    // 两处都清完后, VM 里的 DB 快照也必须同步清空, 否则下一次刷新会从旧值复活 DB_ONLY
+                    dbHostKeyFingerprint = null
+                    dbFingerprintLoaded = true
                     // T-11: 重置后 UI 立即回到「尚未信任」, 无需等下次进页
-                    _storedFingerprint.value = null
+                    _storedFingerprint.value = StoredFingerprintUi()
                     _message.tryEmit(UiMessage.Res(R.string.server_edit_fingerprint_reset))
                 } catch (e: CancellationException) {
                     throw e
@@ -200,7 +268,12 @@ class ServerEditViewModel
             viewModelScope.launch {
                 try {
                     val config = serverRepository.getServerById(serverId)
-                    config?.let { onLoaded(it) }
+                    config?.let {
+                        // DB 指纹是 check() 的权威源, 先记进 VM 再回调页面 (刷新指纹时要用到它)
+                        dbHostKeyFingerprint = it.hostKeyFingerprint
+                        dbFingerprintLoaded = true
+                        onLoaded(it)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -259,3 +332,101 @@ class ServerEditViewModel
             }
         }
     }
+
+/** 已信任主机指纹的展示状态。 */
+enum class FingerprintStatus {
+    /** 没有记录: 首次连接会自动记录并信任。 */
+    NONE,
+
+    /** 有合法指纹。 */
+    PRESENT,
+
+    /** 记录存在但指纹字段损坏: fail closed, 只能由用户显式重置。 */
+    MALFORMED,
+}
+
+/**
+ * DB 指纹 (`servers.hostKeyFingerprint`) 与 known_hosts 记录的组合状态 (纯展示, 不参与信任判定)。
+ *
+ * 与 [cn.srv0.sshinjector.domain.vpn.decideHostKeyTrust] 同口径: 任一来源有记录就不再是"未知";
+ * 两份记录不一致、或文件记录损坏而 DB 仍有钉时一律 [CONFLICT] (fail closed, UI 绝不显示成"已信任")。
+ */
+enum class TrustRecordStatus {
+    /** 两处都没有记录: 首次连接会走 TOFU 确认。 */
+    NONE,
+
+    /** 只有 known_hosts 有记录。 */
+    FILE_ONLY,
+
+    /** 只有 DB 有指纹 (known_hosts 行缺失): 信任以 DB 为准。 */
+    DB_ONLY,
+
+    /** 两处都有且指向同一指纹 (兼容旧版带填充 token)。 */
+    BOTH_MATCH,
+
+    /** 两处都有但不同, 或文件记录损坏而 DB 仍有钉: 必须人工核对后重置。 */
+    CONFLICT,
+
+    /** 只有文件记录且损坏 (无 DB 钉): fail closed, 只能显式重置。 */
+    MALFORMED,
+}
+
+/** 指纹规范化: 去首尾空白, 空白串视为"没有记录"。比较时另去 base64 填充, 见 [sameFingerprint]。 */
+internal fun normalizedFingerprint(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() }
+
+/** 同一 digest 的 OpenSSH 标准 token (无填充) 与旧版非标 token (带 '=' 填充) 视为相等。 */
+private fun sameFingerprint(
+    a: String,
+    b: String,
+): Boolean = a.trimEnd('=') == b.trimEnd('=')
+
+/**
+ * DB 指纹 + known_hosts 记录 → 组合状态。判定矩阵 (行 = 文件记录, 列 = DB):
+ *
+ * | 文件 \ DB | 无 | 有 |
+ * |---|---|---|
+ * | Absent | [TrustRecordStatus.NONE] | [TrustRecordStatus.DB_ONLY] |
+ * | Present 且相等 | [TrustRecordStatus.FILE_ONLY] | [TrustRecordStatus.BOTH_MATCH] |
+ * | Present 但不等 | [TrustRecordStatus.FILE_ONLY] | [TrustRecordStatus.CONFLICT] |
+ * | Malformed | [TrustRecordStatus.MALFORMED] | [TrustRecordStatus.CONFLICT] |
+ *
+ * 空/空白指纹按"没有记录"处理 (与 [cn.srv0.sshinjector.domain.vpn.decideHostKeyTrust] 一致),
+ * 比较区分大小写 (base64 载荷大小写敏感), 只兼容旧版 token 的 '=' 填充。
+ */
+internal fun trustRecordStatus(
+    dbFingerprint: String?,
+    file: StoredFingerprint,
+): TrustRecordStatus {
+    val db = normalizedFingerprint(dbFingerprint)
+    return when (file) {
+        StoredFingerprint.Absent ->
+            if (db == null) TrustRecordStatus.NONE else TrustRecordStatus.DB_ONLY
+        is StoredFingerprint.Present -> {
+            val fileFingerprint = normalizedFingerprint(file.fingerprint)
+            when {
+                // 防御: Present 却带不出合法 token 等同于损坏行, fail closed 而不是当成"已信任"
+                fileFingerprint == null ->
+                    if (db == null) TrustRecordStatus.MALFORMED else TrustRecordStatus.CONFLICT
+                db == null -> TrustRecordStatus.FILE_ONLY
+                sameFingerprint(db, fileFingerprint) -> TrustRecordStatus.BOTH_MATCH
+                else -> TrustRecordStatus.CONFLICT
+            }
+        }
+        is StoredFingerprint.Malformed ->
+            if (db == null) TrustRecordStatus.MALFORMED else TrustRecordStatus.CONFLICT
+    }
+}
+
+/**
+ * 指纹区块的 UiState: [FingerprintStatus.PRESENT] 保留原始指纹串, [FingerprintStatus.MALFORMED] 带解析失败原因;
+ * [dbFingerprint] / [trustStatus] 是 DB 与 known_hosts 两份记录的组合视图。
+ */
+data class StoredFingerprintUi(
+    val status: FingerprintStatus = FingerprintStatus.NONE,
+    val fingerprint: String? = null,
+    val malformedReason: String? = null,
+    /** DB 中固定的指纹原文 (已 trim); null = DB 没有记录。 */
+    val dbFingerprint: String? = null,
+    /** 两份记录的组合状态; 只有它等于 [TrustRecordStatus.NONE] 才表示"尚未信任"。 */
+    val trustStatus: TrustRecordStatus = TrustRecordStatus.NONE,
+)

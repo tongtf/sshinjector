@@ -10,6 +10,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.kotlin.any
@@ -17,7 +18,12 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
+import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * [AppUidLabels] 的展示纪律: 任何一步拿不到名字都必须**退化**而不是崩 —— 它在 Compose 列表里
@@ -29,6 +35,9 @@ import org.mockito.kotlin.whenever
  * `MAX_APP_LABELS` 预算**不在这里测**: 它属于展示层的每次刷新预算, 由
  * `DomainStatsViewModel.collectAppLabel` (`DomainStatsPublishing.kt`) 执行, 不在本类内部
  * (AGENTS.md 里"AppUidLabels 带 MAX_APP_LABELS 预算"的描述已过时)。
+ *
+ * 缓存**有界**由 [LabelLruCache] 保证: 单元用例锁 LRU 顺序, 集成用例用真实 uid 数压过容量,
+ * 断言"最旧的被淘汰、最近用过的还在"。
  */
 class AppUidLabelsTest {
     @Test
@@ -137,7 +146,7 @@ class AppUidLabelsTest {
 
     @Test
     fun `concurrent resolves of the same uid agree on one label`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val pm = mock<PackageManager>()
             whenever(pm.getPackagesForUid(10090)).thenReturn(arrayOf("com.example.concurrent"))
             whenever(pm.getApplicationInfo("com.example.concurrent", 0)).thenReturn(mock<ApplicationInfo>())
@@ -158,7 +167,159 @@ class AppUidLabelsTest {
             assertTrue("缓存竞争不得产生不同结果: ${results.toSet()}", results.all { it == "并发应用" })
         }
 
+    @Test
+    fun `a negative uid short circuits before touching the context`() {
+        val context = mock<Context>()
+        assertEquals("", AppUidLabels(context).label(-42))
+        verifyNoInteractions(context)
+    }
+
+    @Test
+    fun `the label cache is bounded and evicts the least recently used uid`() {
+        val capacity = AppUidLabels.MAX_CACHED_LABELS
+        val pm = packageManagerFor(1..(capacity + 1))
+        val labels = AppUidLabels(contextOf(pm))
+
+        for (uid in 1..(capacity + 1)) assertEquals("应用", labels.label(uid))
+
+        // 第 capacity+1 个 uid 把最旧的 uid 1 挤出去 → 再问必须重新查 PackageManager
+        assertEquals("应用", labels.label(1))
+        verify(pm, times(2)).getPackagesForUid(1)
+        // 最新的 uid 仍在缓存 → 不再查
+        assertEquals("应用", labels.label(capacity + 1))
+        verify(pm, times(1)).getPackagesForUid(capacity + 1)
+    }
+
+    @Test
+    fun `a recently used uid survives eviction pressure`() {
+        val capacity = AppUidLabels.MAX_CACHED_LABELS
+        val pm = packageManagerFor(1..(capacity + 1))
+        val labels = AppUidLabels(contextOf(pm))
+
+        for (uid in 1..capacity) assertEquals("应用", labels.label(uid))
+        // 重新访问 uid 1 → 提升为 MRU, 不再是淘汰候选
+        assertEquals("应用", labels.label(1))
+
+        // 新 uid 进来 → 被淘汰的是最久未用的 uid 2, 而不是刚访问过的 uid 1
+        assertEquals("应用", labels.label(capacity + 1))
+
+        assertEquals("应用", labels.label(1))
+        verify(pm, times(1)).getPackagesForUid(1)
+        assertEquals("应用", labels.label(2))
+        verify(pm, times(2)).getPackagesForUid(2)
+    }
+
+    @Test
+    fun `lru evicts the oldest entry when the capacity is exceeded`() {
+        val cache = LabelLruCache(2)
+        cache.put(1, "a")
+        cache.put(2, "b")
+        cache.put(3, "c")
+
+        assertEquals("容量是硬上限", 2, cache.size)
+        assertNull("最旧的条目先走", cache[1])
+        assertEquals("b", cache[2])
+        assertEquals("c", cache[3])
+    }
+
+    @Test
+    fun `reading an entry makes it the most recently used`() {
+        val cache = LabelLruCache(2)
+        cache.put(1, "a")
+        cache.put(2, "b")
+        assertEquals("a", cache[1]) // 读 = 访问, 1 变 MRU
+
+        cache.put(3, "c") // 淘汰 2
+
+        assertEquals("a", cache[1])
+        assertNull(cache[2])
+        assertEquals("c", cache[3])
+    }
+
+    @Test
+    fun `re-inserting an existing key moves it to the most recently used position`() {
+        val cache = LabelLruCache(2)
+        cache.put(1, "a")
+        cache.put(2, "b")
+        cache.put(1, "a2") // 重复 put: 更新值并变 MRU, 不增加容量
+
+        assertEquals(2, cache.size)
+        cache.put(3, "c") // 现在最旧的是 2
+
+        assertEquals("a2", cache[1])
+        assertNull(cache[2])
+        assertEquals("c", cache[3])
+    }
+
+    @Test
+    fun `concurrent reads and writes keep the cache bounded and never return a wrong value`() {
+        val cache = LabelLruCache(LRU_CAPACITY)
+        runConcurrently(LRU_THREADS) { worker ->
+            for (i in 0 until LRU_OPS_PER_THREAD) {
+                val key = (worker * LRU_OPS_PER_THREAD + i) % LRU_DISTINCT_KEYS
+                cache.put(key, "v$key")
+                val got = cache[key]
+                // 并发淘汰只可能让条目消失, 命中时值必须就是该 key 的值 (绝不错配)
+                if (got != null) assertEquals("命中必须是该 key 的值", "v$key", got)
+            }
+        }
+        assertTrue("并发下容量仍是硬上限: ${cache.size}", cache.size <= LRU_CAPACITY)
+    }
+
+    /** 为 [uids] 每个 uid 配一个唯一包名 (同一个 [ApplicationInfo] 实例足够, 只关心查询次数)。 */
+    private fun packageManagerFor(uids: IntRange): PackageManager {
+        val pm = mock<PackageManager>()
+        val info = mock<ApplicationInfo>()
+        for (uid in uids) {
+            whenever(pm.getPackagesForUid(uid)).thenReturn(arrayOf("com.example.app$uid"))
+            whenever(pm.getApplicationInfo("com.example.app$uid", 0)).thenReturn(info)
+        }
+        whenever(pm.getApplicationLabel(any())).thenReturn("应用")
+        return pm
+    }
+
+    private fun contextOf(pm: PackageManager): Context {
+        val context = mock<Context>()
+        whenever(context.packageManager).thenReturn(pm)
+        return context
+    }
+
+    /**
+     * 固定线程池 + 起跑门: 所有线程就位后同时开跑, 再逐个**有界** join。
+     *
+     * `Future.get` 把工作线程里的断言失败包成 `ExecutionException` 抛回测试线程, 超时抛
+     * `TimeoutException` —— 两种情况用例都失败, 不会挂住; 线程池在 finally 里 `shutdownNow`。
+     */
+    private fun runConcurrently(
+        threads: Int,
+        task: (Int) -> Unit,
+    ) {
+        val pool = Executors.newFixedThreadPool(threads)
+        val start = CountDownLatch(1)
+        try {
+            val futures =
+                (0 until threads).map { index ->
+                    pool.submit(
+                        Runnable {
+                            start.await()
+                            task(index)
+                        },
+                    )
+                }
+            start.countDown()
+            for (future in futures) future.get(CONCURRENCY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
     private companion object {
         const val CONCURRENCY_TIMEOUT_MS = 5_000L
+
+        /** LRU 并发用例的参数: 64 个 key 挤 16 的容量, 保证全程都在淘汰。 */
+        const val LRU_THREADS = 8
+        const val LRU_OPS_PER_THREAD = 500
+        const val LRU_DISTINCT_KEYS = 64
+        const val LRU_CAPACITY = 16
     }
 }

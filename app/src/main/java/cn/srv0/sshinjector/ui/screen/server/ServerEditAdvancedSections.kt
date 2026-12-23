@@ -117,7 +117,7 @@ internal fun ServerNetworkCard(
             )
             if (showHints && globalSettings.mtu != null) {
                 GlobalOverrideHint(
-                    stringResource(R.string.server_global_mtu, globalSettings.mtu ?: 0),
+                    stringResource(R.string.server_global_mtu, globalSettings.mtu),
                 )
             }
             OutlinedTextFieldRow(
@@ -135,7 +135,7 @@ internal fun ServerNetworkCard(
             )
             if (showHints && globalSettings.keepAlive != null) {
                 GlobalOverrideHint(
-                    stringResource(R.string.server_global_keepalive, globalSettings.keepAlive ?: 0),
+                    stringResource(R.string.server_global_keepalive, globalSettings.keepAlive),
                 )
             }
         }

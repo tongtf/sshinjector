@@ -53,3 +53,6 @@ coverage/
 # Proguard
 proguard/
 __pycache__/
+
+# Refactor stream backups (local scratch: .backup/stream<N>/<file>)
+.backup/

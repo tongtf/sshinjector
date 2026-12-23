@@ -11,26 +11,23 @@ import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTextStore
 import cn.srv0.sshinjector.domain.vpn.routing.RuleIssue
 import cn.srv0.sshinjector.domain.vpn.routing.SimplePolicyUnsupported
+import cn.srv0.sshinjector.testing.MainDispatcherRule
 import cn.srv0.sshinjector.ui.screen.whitelist.InstalledApp
 import cn.srv0.sshinjector.ui.screen.whitelist.InstalledAppsSource
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
@@ -50,12 +47,10 @@ import org.mockito.kotlin.whenever
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class MultiExitRulesViewModelTest {
-    private val createdViewModels = mutableListOf<MultiExitRulesViewModel>()
+    @get:Rule
+    val mainRule = MainDispatcherRule()
 
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
+    private val createdViewModels = mutableListOf<MultiExitRulesViewModel>()
 
     @Test
     fun `updateText recomputes issues, unresolved exits and network flag`() =
@@ -190,8 +185,7 @@ class MultiExitRulesViewModelTest {
     // ---------------------------------------------------------------- harness
 
     private fun runVmTest(block: suspend TestScope.() -> Unit) =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             try {
                 block()
             } finally {

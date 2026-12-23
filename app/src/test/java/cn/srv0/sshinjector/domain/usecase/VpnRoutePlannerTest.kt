@@ -1,34 +1,19 @@
 package cn.srv0.sshinjector.domain.usecase
 
 import android.content.Context
-import cn.srv0.sshinjector.data.local.AdBlockManager
-import cn.srv0.sshinjector.data.local.DomainListManager
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.obs.AppLogHub
 import cn.srv0.sshinjector.domain.obs.AppMetrics
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.obs.LogLine
-import cn.srv0.sshinjector.domain.vpn.AdBlocker
-import cn.srv0.sshinjector.domain.vpn.AppCategoryClassifier
-import cn.srv0.sshinjector.domain.vpn.AppIdentity
-import cn.srv0.sshinjector.domain.vpn.AppUsageStore
 import cn.srv0.sshinjector.domain.vpn.CidrRoute
-import cn.srv0.sshinjector.domain.vpn.ConnectionBudgetHolder
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_REMOTE
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_SYSTEM
 import cn.srv0.sshinjector.domain.vpn.DNS_MODE_WHITELIST
 import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
-import cn.srv0.sshinjector.domain.vpn.DomainStatsStore
-import cn.srv0.sshinjector.domain.vpn.PacketProcessor
-import cn.srv0.sshinjector.domain.vpn.ResourceArbiter
-import cn.srv0.sshinjector.domain.vpn.ResourceContext
-import cn.srv0.sshinjector.domain.vpn.ResourceLimits
-import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
-import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshot
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
-import kotlinx.coroutines.flow.MutableStateFlow
+import cn.srv0.sshinjector.testing.VpnControllerFixture
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -52,12 +37,14 @@ import java.net.InetAddress
  * - 模式切换 (REMOTE ↔ SYSTEM ↔ WHITELIST) 后不重建排除路由 →
  *   切回 SYSTEM 直到重连才能解析。
  *
- * 装置: 照 `VpnControllerLifecycleTest.newController` 的最小 mock 构造。`Context` 是 mock,
+ * 装置: 统一走 `testing/VpnControllerFixture` 的 [VpnControllerFixture.newController] (取代手抄的
+ * 16 参构造; 本文件只额外钉 `dnsMode` 的读取源与路由表的空快照)。`Context` 是 mock,
  * `getSystemService` 返回 null → `getSystemDnsServers` 走异常兜底 (这正是"平台不可用"分支,
  * 也是 `updateDnsMode` 在单测里必然走"系统 DNS 为空 → 三条回退"的原因)。
  * 应用内日志经 [AppLogHub] 的真实出口观察 (replay 缓存), 全是同步调用, 无线程、无 sleep。
  */
 class VpnRoutePlannerTest {
+    private val controllerFixture = VpnControllerFixture()
     private lateinit var settingsDataStore: VpnSettingsStore
 
     @Before
@@ -71,6 +58,7 @@ class VpnRoutePlannerTest {
 
     @After
     fun tearDown() {
+        controllerFixture.close()
         AppMetrics.resetSession()
         AppLogHub.resetForTest()
     }
@@ -277,52 +265,23 @@ class VpnRoutePlannerTest {
         )
 
     /**
-     * 最小 [VpnController] 构造 (照 `VpnControllerLifecycleTest.newController`):
-     * 只把边界换成 mock, 数据面/隧道都不会被真正触碰。
+     * 最小 [VpnController] 构造, 装配统一走 [VpnControllerFixture] (`testing/` 共享夹具):
+     * 只把边界换成 mock, 数据面/隧道都不会被真正触碰。本文件在夹具默认值之上只钉两处:
+     * `dnsMode` 的读取源 (用例会改写它) 与路由表的空快照。
      */
     private fun newController(): VpnController {
         settingsDataStore =
             mock<VpnSettingsStore>().also {
                 whenever(it.dnsMode).thenReturn(flowOf(DNS_MODE_REMOTE))
             }
-        val resource =
-            ResourceContext(
-                limits = ResourceLimits(),
-                arbiter = mock<ResourceArbiter>(),
-                usage = mock<AppUsageStore>(),
-                classifier = mock<AppCategoryClassifier>(),
-            )
-        val tunnelManager =
-            mock<TunnelManager>().also {
-                whenever(it.getActiveOrFallback()).thenReturn(null)
-                whenever(it.exitsSnapshot()).thenReturn(emptyList())
-            }
-        val proxyExitRepository =
-            mock<ProxyExitRepository>().also {
-                // init 里的出口对账 collector 会订阅它 (独立 scope, 不随会话取消)
-                whenever(it.allExitsFlow).thenReturn(MutableStateFlow<List<ProxyExit>>(emptyList()))
-            }
         val routingTableStore =
             mock<RoutingTableStore>().also {
                 whenever(it.current()).thenReturn(RoutingSnapshot.DISABLED)
             }
-        return VpnController(
-            tunnelManager = tunnelManager,
-            packetProcessor = mock<PacketProcessor>(),
-            dnsInterceptor = DnsInterceptor(),
-            adBlocker = mock<AdBlocker>(),
+        return controllerFixture.newController(
             settingsDataStore = settingsDataStore,
-            domainListManager = mock<DomainListManager>(),
-            adBlockManager = mock<AdBlockManager>(),
-            connectionBudgetHolder = mock<ConnectionBudgetHolder>(),
-            serverRepository = mock<ServerRepository>(),
             routingTableStore = routingTableStore,
-            proxyExitRepository = proxyExitRepository,
-            domainStats = mock<DomainStatsStore>(),
-            sshIoDispatcher = mock<SshIoDispatcher>(),
-            appIdentity = mock<AppIdentity>(),
             context = mock<Context>(),
-            resource = resource,
         )
     }
 }

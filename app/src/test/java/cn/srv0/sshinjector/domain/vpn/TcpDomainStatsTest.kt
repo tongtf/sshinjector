@@ -1,19 +1,17 @@
 package cn.srv0.sshinjector.domain.vpn
 
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelConfig
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
+import cn.srv0.sshinjector.testing.FakeTunSink
+import cn.srv0.sshinjector.testing.TcpStateMachineFixture
+import cn.srv0.sshinjector.testing.awaitUntil
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.mockito.kotlin.mock
-import org.mockito.kotlin.whenever
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 /**
  * T-02: 数据面接线 —— `TcpStateMachine.closeTcpConnection` 必须把每条连接**恰好一次**记录到
@@ -21,16 +19,22 @@ import java.util.concurrent.TimeUnit
  *
  * 路线 (a): 复用 `TcpCloseBannerTest` 的最小假件姿势。把插件指向一个**已关闭**的端口,
  * `awaitLoopbackConnect` 秒被拒 → 连接立刻走到收尾分支 → `closeTcpConnection(...)`。
- * 全程无真网络、无轮询自旋, 确定性且 <5s。
+ * 全程无真网络, 等待只按条件有界轮询, 确定性且 <5s。
  *
- * 等待用**有界** `CountDownLatch.await(5s)`: `recordClose` 在关闭包写出**之前**执行,
- * 所以"看到 RST"就意味着 store 已经写完 —— 不需要 sleep 去赌时序。
+ * 等待用 harness 的**有界** `awaitUntil(5s)` 轮询 [FakeTunSink] 捕获的包: `recordClose` 在关闭包
+ * 写出**之前**执行, 所以"看到 RST"就意味着 store 已经写完 —— 不需要 sleep 去赌时序。
  */
 class TcpDomainStatsTest {
+    private val fixture = TcpStateMachineFixture()
     private val clientIp = InetAddress.getByName("10.0.0.2")
     private val serverIp = InetAddress.getByName("93.184.216.34")
     private val srcPort = 41000
     private val dstPort = 443
+
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
 
     @Test
     fun `a closed connection is recorded exactly once in the injected store`() {
@@ -39,15 +43,15 @@ class TcpDomainStatsTest {
         val plugin = FakeSocksPlugin(closedPort)
         val store = DomainStatsStore()
         // recordClose 先于关闭包写出, 因此 RST 到达 TUN 时 store 必然已就绪。
-        val rstLatch = CountDownLatch(1)
-        val sm = newStateMachine(plugin, store) { p -> if (isRst(p)) rstLatch.countDown() }
+        val sink = FakeTunSink()
+        val sm = newStateMachine(plugin, store, sink = sink)
 
         sendSyn(sm)
 
-        assertTrue(
-            "连接必须在 5s 内关闭并发出 RST (recordClose 先于关闭包, 故 store 此时已写完)",
-            rstLatch.await(5, TimeUnit.SECONDS),
-        )
+        awaitUntil(
+            timeoutMs = 5_000,
+            description = "连接必须在 5s 内关闭并发出 RST (recordClose 先于关闭包, 故 store 此时已写完)",
+        ) { sink.packets().any(::isRst) }
         assertEquals("关闭后恰好一条域名记录", 1, store.size())
         val row = store.snapshot().single()
         assertEquals("这条连接只被记录一次", 1L, row.connCount)
@@ -62,16 +66,13 @@ class TcpDomainStatsTest {
     fun `the resolved owner uid is attached to the recorded row`() {
         val closedPort = ServerSocket(0).use { it.localPort }
         val store = DomainStatsStore()
-        val rstLatch = CountDownLatch(1)
+        val sink = FakeTunSink()
         val resolver = FakeUidResolver(uid = 10086)
-        val sm =
-            newStateMachine(FakeSocksPlugin(closedPort), store, resolver) { p ->
-                if (isRst(p)) rstLatch.countDown()
-            }
+        val sm = newStateMachine(FakeSocksPlugin(closedPort), store, resolver, sink)
 
         sendSyn(sm)
 
-        assertTrue("连接必须在 5s 内关闭", rstLatch.await(5, TimeUnit.SECONDS))
+        awaitUntil(description = "连接必须在 5s 内关闭") { sink.packets().any(::isRst) }
         assertEquals("④ 反查到的 uid 必须回写到统计条目", 10086, store.snapshot().single().appUid1)
         assertEquals("查询用的必须是本连接的五元组 (客户端 srcPort)", srcPort, resolver.srcPort)
         assertEquals("查询用的必须是本连接的五元组 (目的端口)", dstPort, resolver.dstPort)
@@ -83,17 +84,14 @@ class TcpDomainStatsTest {
     fun `a negative uid from the resolver never lands in the row`() {
         val closedPort = ServerSocket(0).use { it.localPort }
         val store = DomainStatsStore()
-        val rstLatch = CountDownLatch(1)
+        val sink = FakeTunSink()
         // 平台返回 -1 = 无归属; 契约是"不回调", 这里故意回调以锁死 store 侧的哨兵守卫
         val resolver = FakeUidResolver(uid = DomainStatsStore.NO_UID)
-        val sm =
-            newStateMachine(FakeSocksPlugin(closedPort), store, resolver) { p ->
-                if (isRst(p)) rstLatch.countDown()
-            }
+        val sm = newStateMachine(FakeSocksPlugin(closedPort), store, resolver, sink)
 
         sendSyn(sm)
 
-        assertTrue("连接必须在 5s 内关闭", rstLatch.await(5, TimeUnit.SECONDS))
+        awaitUntil(description = "连接必须在 5s 内关闭") { sink.packets().any(::isRst) }
         assertEquals(
             "无归属不得写进任何 uid 槽",
             DomainStatsStore.NO_UID,
@@ -105,18 +103,15 @@ class TcpDomainStatsTest {
     fun `a late uid callback arriving after close is still recorded`() {
         val closedPort = ServerSocket(0).use { it.localPort }
         val store = DomainStatsStore()
-        val rstLatch = CountDownLatch(1)
+        val sink = FakeTunSink()
         // 真实现是"单线程池里排队", 短命连接上回调往往在**关闭之后**才回来; 契约是回调里补写一次
         // (否则 0s 短连接永远拿不到归属 —— 真机命中率只有 7/105 的根因就是这种时序)。
         val resolver = DeferredUidResolver(uid = 10010)
-        val sm =
-            newStateMachine(FakeSocksPlugin(closedPort), store, resolver) { p ->
-                if (isRst(p)) rstLatch.countDown()
-            }
+        val sm = newStateMachine(FakeSocksPlugin(closedPort), store, resolver, sink)
 
         sendSyn(sm)
 
-        assertTrue("连接必须在 5s 内关闭", rstLatch.await(5, TimeUnit.SECONDS))
+        awaitUntil(description = "连接必须在 5s 内关闭") { sink.packets().any(::isRst) }
         assertEquals(
             "关闭那一刻还没拿到 uid, 条目先按无归属记账",
             DomainStatsStore.NO_UID,
@@ -132,23 +127,19 @@ class TcpDomainStatsTest {
         )
     }
 
+    /** 装配统一走 [TcpStateMachineFixture]; dispatcher 由夹具自建并随 tearDown 关闭。 */
     private fun newStateMachine(
         plugin: TunnelPlugin,
         store: DomainStatsStore,
         appUidResolver: AppUidResolver = AppUidResolver.NONE,
-        onTunPacket: (ByteArray) -> Unit,
-    ): TcpStateMachine {
-        val tunnelManager = mock<TunnelManager>()
-        whenever(tunnelManager.getActiveOrFallback()).thenReturn(plugin)
-        return TcpStateMachine(
-            tunnelManager,
-            { tunSinkOf(onTunPacket) },
-            PacketStats(),
-            SshIoDispatcher(),
-            store,
-            appUidResolver,
+        sink: FakeTunSink = FakeTunSink(),
+    ): TcpStateMachine =
+        fixture.newStateMachine(
+            plugin = plugin,
+            tunSink = sink,
+            domainStats = store,
+            appUidResolver = appUidResolver,
         )
-    }
 
     private fun sendSyn(sm: TcpStateMachine) {
         val pkt = buildTcpPacket(0x02, 12345, 0)
@@ -230,17 +221,5 @@ class TcpDomainStatsTest {
         }
 
         override fun diagnostics(): String = "deferred"
-    }
-
-    /** 最小 SOCKS 插件: 只需要能返回一个指向已关闭端口的 localSocksPort。 */
-    private class FakeSocksPlugin(
-        override val localSocksPort: Int,
-    ) : TunnelPlugin {
-        override val id = "fake-socks"
-        override val socksAuth: Pair<String, String> = "user" to "pass"
-
-        override suspend fun connect(config: TunnelConfig): Result<Unit> = Result.success(Unit)
-
-        override suspend fun disconnect() = Unit
     }
 }

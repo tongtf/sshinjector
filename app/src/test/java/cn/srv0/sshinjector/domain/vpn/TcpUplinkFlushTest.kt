@@ -1,11 +1,12 @@
 package cn.srv0.sshinjector.domain.vpn
 
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import cn.srv0.sshinjector.testing.FakeTunSink
+import cn.srv0.sshinjector.testing.TcpStateMachineFixture
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.mockito.kotlin.mock
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -14,7 +15,6 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -37,10 +37,16 @@ import java.util.concurrent.atomic.AtomicReference
  * 所有等待都有界: 只有 `latch.await(500ms)` 与带 deadline 的 socket 读, 没有无界 while/sleep。
  */
 class TcpUplinkFlushTest {
+    private val fixture = TcpStateMachineFixture()
     private val clientIp = InetAddress.getByName("10.0.0.2")
     private val serverIp = InetAddress.getByName("93.184.216.34")
     private val srcPort = 41000
     private val dstPort = 443
+
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
 
     // ---- ① 写 0 一次后恢复: 数据按序送达, forwardedBytes 只在真写后推进, 不重复 ----
     @Test
@@ -121,8 +127,8 @@ class TcpUplinkFlushTest {
     // ---- ② 通道坏掉: 关闭连接并立即返回 (旧实现无限自旋) ----
     @Test
     fun `write failure closes the connection and returns instead of spinning`() {
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(tunPackets)
+        val sink = FakeTunSink()
+        val sm = newStateMachine(sink)
         val conn = newConnection()
         conn.queueUpstream("AAA")
         // 已关闭的 SocketChannel: 任何 write 都抛 ClosedChannelException (IOException),
@@ -153,7 +159,7 @@ class TcpUplinkFlushTest {
             TcpConnection.TcpState.Closed,
             conn.state,
         )
-        assertEquals("关闭包 (RST) 必须发出一次", 1, tunPackets.size)
+        assertEquals("关闭包 (RST) 必须发出一次", 1, sink.packetCount)
     }
 
     // ---- ③ 队列非空时新数据不得越过队列 (顺序断言) ----
@@ -234,11 +240,11 @@ class TcpUplinkFlushTest {
             assertTrue(accepted.await(5, TimeUnit.SECONDS))
             try {
                 channel.configureBlocking(false)
-                val tunPackets = CopyOnWriteArrayList<ByteArray>()
+                val sink = FakeTunSink()
                 val conn = newConnection()
                 conn.socksChannel = channel
                 conn.queueUpstream("OLD")
-                val sm = newStateMachine(tunPackets)
+                val sm = newStateMachine(sink)
 
                 // 真并发: 另一条线程真的在 UplinkDrain.drain 里写, 其 write lambda 卡在 latch 上
                 // (这才是"正在排空"的实际形态, 手工置 uplinkFlushing 测不出让路逻辑会怎样失效)。
@@ -270,7 +276,7 @@ class TcpUplinkFlushTest {
 
                 assertEquals("排空进行中: 新数据不得越过队列", 0, written)
                 assertEquals("不推进 forwardedBytes (客户端会重传这一段)", 0L, conn.forwardedBytes)
-                assertTrue("不得 ACK: ACK 会让客户端误以为这段已送达", tunPackets.isEmpty())
+                assertTrue("不得 ACK: ACK 会让客户端误以为这段已送达", sink.packets().isEmpty())
                 assertEquals("对端不该收到任何字节", 0, readAvailable(peerResult.get()))
 
                 release.countDown()
@@ -320,13 +326,9 @@ class TcpUplinkFlushTest {
         }
     }
 
-    private fun newStateMachine(packets: CopyOnWriteArrayList<ByteArray> = CopyOnWriteArrayList()): TcpStateMachine =
-        TcpStateMachine(
-            mock<TunnelManager>(),
-            { tunSinkOf { p: ByteArray -> packets.add(p) } },
-            PacketStats(),
-            SshIoDispatcher(),
-        )
+    @Suppress("ktlint:standard:function-signature") // 单行签名 + 长表达式: 两条规则互斥
+    private fun newStateMachine(sink: FakeTunSink = FakeTunSink()): TcpStateMachine =
+        fixture.newStateMachine(tunSink = sink)
 
     /** 从对端 socket 精确读 n 字节 (阻塞 + SO_TIMEOUT, 超时即失败)。 */
     private fun readExactly(

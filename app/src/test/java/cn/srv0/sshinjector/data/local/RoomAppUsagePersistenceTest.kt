@@ -1,10 +1,12 @@
 package cn.srv0.sshinjector.data.local
 
 import cn.srv0.sshinjector.data.local.dao.AppUsageDao
+import cn.srv0.sshinjector.data.local.dao.AppUsageTrimResult
 import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
 import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
 import cn.srv0.sshinjector.domain.vpn.AppLimitOverride
 import cn.srv0.sshinjector.domain.vpn.AppUsageDelta
+import cn.srv0.sshinjector.domain.vpn.TrimOutcome
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -43,6 +45,7 @@ class RoomAppUsagePersistenceTest {
         val addCalls = mutableListOf<AddCall>()
         val sinceCalls = mutableListOf<Int>()
         val deleteBeforeCalls = mutableListOf<Int>()
+        val trimCalls = mutableListOf<Pair<Int, Int>>()
         var countAllCalls = 0
         var deleteOldestDayCalls = 0
         var limitsCalls = 0
@@ -51,6 +54,7 @@ class RoomAppUsagePersistenceTest {
 
         var sinceResult: List<AppUsageEntity> = emptyList()
         var deleteBeforeResult: Int = 0
+        var trimResult: AppUsageTrimResult = AppUsageTrimResult(deletedDays = 0, remainingRows = 0)
         var countAllResult: Int = 0
         var deleteOldestDayResult: Int = 0
         var limitsResult: List<AppLimitEntity> = emptyList()
@@ -77,6 +81,14 @@ class RoomAppUsagePersistenceTest {
         override suspend fun deleteBefore(beforeDay: Int): Int {
             deleteBeforeCalls += beforeDay
             return deleteBeforeResult
+        }
+
+        override suspend fun trimToMaxRows(
+            maxRows: Int,
+            maxDays: Int,
+        ): AppUsageTrimResult {
+            trimCalls += maxRows to maxDays
+            return trimResult
         }
 
         override suspend fun countAll(): Int {
@@ -235,6 +247,17 @@ class RoomAppUsagePersistenceTest {
 
             assertEquals(3, persistence.deleteOldestDay())
             assertEquals(1, dao.deleteOldestDayCalls)
+        }
+
+    @Test
+    fun `trimToMaxRows forwards both budgets and maps the dao outcome`() =
+        runBlocking {
+            dao.trimResult = AppUsageTrimResult(deletedDays = 3, remainingRows = 19_500)
+
+            val outcome = persistence.trimToMaxRows(20_000, 30)
+
+            assertEquals(listOf(20_000 to 30), dao.trimCalls)
+            assertEquals(TrimOutcome(deletedDays = 3, remainingRows = 19_500), outcome)
         }
 
     @Test

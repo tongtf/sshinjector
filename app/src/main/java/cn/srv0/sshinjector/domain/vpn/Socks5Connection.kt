@@ -4,8 +4,7 @@ import android.util.Log
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.tunnel.TargetEof
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -201,7 +200,10 @@ internal class Socks5Connection(
     private val idleTimeoutMs = 300000L // 空闲超时 5 分钟
     private var timeoutCheckJob: kotlinx.coroutines.Job? = null
 
-    internal val scope = CoroutineScope(sshIoDispatcher.dispatcher + SupervisorJob())
+    // L16: scope 由 dispatcher 的 sshScope 建 (SupervisorJob + 派发拒绝收束): 任一派发
+    // 被拒绝时先 close() 本连接, 而不是把异常丢给 eventLoop 线程的 uncaught handler
+    // (旧行为: 线程被杀/崩溃, 且协程体从未运行 → 连接挂到 300s 陈旧清理)。
+    internal val scope = sshIoDispatcher.sshScope { close() }
 
     fun handleRead(ignoredKey: SelectionKey) {
         if (state == SocksState.Closed) return
@@ -350,70 +352,123 @@ internal class Socks5Connection(
             }
     }
 
+    /**
+     * 关闭连接 (幂等: 已 [SocksState.Closed] 时直接返回)。
+     *
+     * **失败语义 (并发评审 2.4)**: 清理链上的每一步都独立执行, 任一步抛异常都不会跳过后续步骤。
+     * 旧实现在 `scope.cancel()` 处直接让异常冒出 (SSH 池与溢出都满时, 取消子协程的恢复派发会被拒),
+     * 通道关闭 / selectionKey / 隧道断开 / EOF 回调 / [onClosed] 全部丢失 → 连接表条目与连接预算
+     * permit 泄漏到进程结束。
+     * - [CancellationException]: 这是**调用方协程被取消**, 不是清理失败。记录第一个, 其余步骤
+     *   照常执行, 最后原样重抛 (与 `SessionTeardown` 同一口径, 取消绝不能被吞掉)。
+     * - 其它 [Exception]: 汇总成**一条**节流 WARNING (`本地代理关闭异常`), 不再外抛 —— close 的
+     *   调用点分布在事件环 / 超时协程 / 派发拒绝收尾里, 没有任何一处能处理它, 而 [onClosed]
+     *   (含预算归还) 必须被执行。
+     * - [Error] 不捕获 (同样与 `SessionTeardown` 一致)。
+     *
+     * 正常路径的步骤顺序与日志与拆分前逐字一致。
+     */
     @Synchronized
     fun close() {
         if (state == SocksState.Closed) return
         state = SocksState.Closed
 
-        // 隧道侧零回程 (TcpStateMachine.reportTunnelBlackHole 的镜像, 但带 SSH 真实写出量):
-        // TcpStateMachine 的 forwardedBytes 只说明数据**交给了本地代理**, toTunnelTotal 才是
-        // 真正写进 SSH 通道的字节。两者都 >0 而读回 0 → 数据确实出了本栈, 问题在远端/回程;
-        // 若 toTunnelTotal 明显小于上行 → 上行堵在本栈 (Channel 满 / 写协程卡), 排障方向相反。
-        val sshTarget = targetForLog()
-        if (targetTunnel != null) {
-            val sshSent = toTunnelTotal.get()
-            if (sshSent > 0 && fromTunnelTotal.get() == 0L) {
-                VpnController.appLogThrottled(
-                    "隧道侧零回程 · $sshTarget:$remotePort — SSH 写出 $sshSent B / 读回 0B · " +
-                        "存活 ${System.currentTimeMillis() - openedAt}ms (会话 ${targetTunnel?.sessionId ?: "?"})",
-                    level = LogLevel.WARNING,
-                    throttleKey = "隧道侧零回程",
-                )
+        var firstCancellation: CancellationException? = null
+        val failures = mutableListOf<Throwable>()
+
+        // 单步执行器: 只记录, 绝不让一步的异常跳过后续清理 (顺序由调用点决定)。
+        fun runStep(block: () -> Unit) {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                if (firstCancellation == null) firstCancellation = e
+            } catch (e: Exception) {
+                failures.add(e)
             }
         }
 
-        timeoutCheckJob?.cancel()
-        timeoutCheckJob = null
-        scope.cancel()
-
-        try {
-            channel.close()
-        } catch (_: Exception) {
-        }
-        try {
-            val sk = selectionKey
-            if (sk != null) {
-                if (sk.isValid) {
-                    sk.interestOps(0)
-                    sk.cancel()
+        runStep {
+            // 隧道侧零回程 (TcpStateMachine.reportTunnelBlackHole 的镜像, 但带 SSH 真实写出量):
+            // TcpStateMachine 的 forwardedBytes 只说明数据**交给了本地代理**, toTunnelTotal 才是
+            // 真正写进 SSH 通道的字节。两者都 >0 而读回 0 → 数据确实出了本栈, 问题在远端/回程;
+            // 若 toTunnelTotal 明显小于上行 → 上行堵在本栈 (Channel 满 / 写协程卡), 排障方向相反。
+            val sshTarget = targetForLog()
+            if (targetTunnel != null) {
+                val sshSent = toTunnelTotal.get()
+                if (sshSent > 0 && fromTunnelTotal.get() == 0L) {
+                    VpnController.appLogThrottled(
+                        "隧道侧零回程 · $sshTarget:$remotePort — SSH 写出 $sshSent B / 读回 0B · " +
+                            "存活 ${System.currentTimeMillis() - openedAt}ms (会话 ${targetTunnel?.sessionId ?: "?"})",
+                        level = LogLevel.WARNING,
+                        throttleKey = "隧道侧零回程",
+                    )
                 }
-                sk.attach(null)
             }
-        } catch (_: Exception) {
+        }
+
+        runStep {
+            // cancel 抛异常也必须把引用置空 (后面的步骤不再需要它, 留着一个已死的 Job 只会误导诊断)
+            try {
+                timeoutCheckJob?.cancel()
+            } finally {
+                timeoutCheckJob = null
+            }
+        }
+
+        // SSH 池与溢出都满时, 取消挂起子协程的恢复派发会被拒 (见 SshIoDispatcher.onRejected
+        // 抛出的 SshIoDispatchRejectedException) —— 旧实现在这一行直接冒出, 后面的清理全部跳过。
+        runStep { scope.cancel() }
+
+        runStep { channel.close() }
+
+        val sk = selectionKey
+        if (sk != null) {
+            // 三段各自独立: 旧实现一段失败会连带跳过 cancel/attach, key 与 attachment 就此残留
+            runStep { if (sk.isValid) sk.interestOps(0) }
+            runStep { if (sk.isValid) sk.cancel() }
+            runStep { sk.attach(null) }
         }
         selectionKey = null
 
+        var transportAlive: Boolean? = null
         // 会话是否已断必须在 disconnect()/置 null 之前取样: disconnect 之后 targetTunnel 为 null,
-        // 判定会恒落 LOCAL_ABORT。
-        val transportAlive = targetTunnel?.transportAlive
-        try {
-            targetTunnel?.disconnect()
-        } catch (_: Exception) {
-        }
+        // 判定会恒落 LOCAL_ABORT。取样失败按"存活"处理 (与 targetTunnel 为 null 时同一兜底)。
+        runStep { transportAlive = targetTunnel?.transportAlive }
+        runStep { targetTunnel?.disconnect() }
         targetTunnel = null
 
-        // 本栈主动关闭 (空闲超时 / SSH 写失败 / 会话死亡 / 握手失败) —— 必须让
-        // TcpStateMachine 发 RST 而不是干等它 300s 陈旧清理; 且必须在 onClosed() 的
-        // remove **之前** invoke, 否则回调被摘走却没被调用, 纯下行连接就此悬挂。
-        // 拿到 null = 对面 (relay EOF / TSM 自己) 已上报过, 幂等靠 CHM.remove 保证。
-        // 会话已断时归 SESSION_LOST (单独归类), 否则 LOCAL_ABORT —— 两者都发 RST。
-        // targetTunnel 为 null (无可比对的会话) 时按存活处理, 与旧判定一致。
-        pendingTargetEofCallbacksRef?.remove(tunCallbackKey)?.invoke(
-            classifyTargetEof(transportAlive = transportAlive != false, remoteEof = false),
-        )
+        runStep {
+            // 本栈主动关闭 (空闲超时 / SSH 写失败 / 会话死亡 / 握手失败) —— 必须让
+            // TcpStateMachine 发 RST 而不是干等它 300s 陈旧清理; 且必须在 onClosed() 的
+            // remove **之前** invoke, 否则回调被摘走却没被调用, 纯下行连接就此悬挂。
+            // 拿到 null = 对面 (relay EOF / TSM 自己) 已上报过, 幂等靠 CHM.remove 保证。
+            // 会话已断时归 SESSION_LOST (单独归类), 否则 LOCAL_ABORT —— 两者都发 RST。
+            // targetTunnel 为 null (无可比对的会话) 时按存活处理, 与旧判定一致。
+            pendingTargetEofCallbacksRef?.remove(tunCallbackKey)?.invoke(
+                classifyTargetEof(transportAlive = transportAlive != false, remoteEof = false),
+            )
+        }
 
-        // 交给服务端累加会话总量 (多出口快照的每出口 ↑↓)
-        onClosed(toTunnelTotal.get(), fromTunnelTotal.get())
+        runStep {
+            // 交给服务端累加会话总量 (多出口快照的每出口 ↑↓); 连接预算 permit 也在这里归还,
+            // 所以它是清理链里**必须**执行到最后的一步。
+            onClosed(toTunnelTotal.get(), fromTunnelTotal.get())
+        }
+
+        if (failures.isNotEmpty()) {
+            try {
+                VpnController.appLogThrottled(
+                    "本地代理关闭异常 · conn=$id → ${remoteHost ?: "-"}:$remotePort — " +
+                        "${failures.size} 个清理步骤失败 (其余步骤已执行): " +
+                        failures.joinToString("; ") { "${it::class.simpleName}: ${it.message}" },
+                    level = LogLevel.WARNING,
+                    throttleKey = "本地代理关闭异常",
+                )
+            } catch (_: Exception) {
+                // 日志本身失败不能挡住下面取消的重抛
+            }
+        }
+        firstCancellation?.let { throw it }
     }
 }
 

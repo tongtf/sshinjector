@@ -9,6 +9,9 @@ import cn.srv0.sshinjector.domain.model.LoginCredential
 import cn.srv0.sshinjector.domain.model.ServerProvisionerContract
 import cn.srv0.sshinjector.domain.model.ServerProvisioning
 import cn.srv0.sshinjector.domain.model.ServerProvisioning.Step
+import cn.srv0.sshinjector.domain.obs.LogLevel
+import cn.srv0.sshinjector.domain.usecase.VpnController
+import cn.srv0.sshinjector.domain.vpn.HostKeyPresentation
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -86,11 +89,16 @@ class ServerProvisioner
             publicKey: String,
             emit: (ServerProvisioning.ProvisionEvent) -> Unit,
         ): ServerProvisioning.Outcome {
+            // 一次 provisioning 会开多个 JSch 会话 (每个 exec 一条), 每把主机密钥都要核对一致:
+            // 全部一致才预置指纹; 不一致 = 负载均衡池/多机同名或 MITM, 无法区分, 宁可不钉。
+            val hostKeys = HostKeyCollector()
             // ---- Step 1: 权限检测（先 root 后 sudo）----
             step(emit, Step.DETECT_PRIVILEGE)
-            val sudoPrefix =
-                detectSudoPrefix(login)
-                    ?: return ServerProvisioning.Outcome.LocalOnly("账户无 root/sudo 权限")
+            val sudoPrefix = detectSudoPrefix(login, hostKeys)
+            if (sudoPrefix == null) {
+                logHostKeyOutcome(login, hostKeys)
+                return ServerProvisioning.Outcome.LocalOnly("账户无 root/sudo 权限", hostKeys.pin)
+            }
 
             // ---- Step 2: 上传脚本 + 校验 SHA-256 ----
             // runId 本地生成（UUID 无 `-` 后取 12 位），本轮所有 exec 复用同一后缀 —— 远端不再出现
@@ -107,18 +115,19 @@ class ServerProvisioner
                     "本机脚本哈希校验失败（构建期漂移）",
                 )
             }
-            val uploaded = uploadAndVerifyScript(login, sudoPrefix, script, scriptHash, runId)
+            val uploaded = uploadAndVerifyScript(login, sudoPrefix, script, scriptHash, runId, hostKeys)
             val scriptPath = uploaded.scriptPath ?: return uploaded.outcome
             val paths = TempPaths(scriptPath, "/tmp/sshinjector_pubkey_$runId.pub")
 
             // ---- Step 3-5: 上传公钥 + 执行脚本 + 验证 ----
             val executeError =
-                uploadAndRun(login, sudoPrefix, publicKey, paths, emit)
+                uploadAndRun(login, sudoPrefix, publicKey, paths, emit, hostKeys)
             if (executeError != null) return executeError
 
             // ---- Done ----
             step(emit, Step.DONE)
-            return ServerProvisioning.Outcome.FullSuccess(ServerProvisioning.TUNNEL_ACCOUNT)
+            logHostKeyOutcome(login, hostKeys)
+            return ServerProvisioning.Outcome.FullSuccess(ServerProvisioning.TUNNEL_ACCOUNT, hostKeys.pin)
         }
 
         /** 本轮供装使用的远端临时路径（脚本 + 公钥），同一 runId 派生，前后一致 */
@@ -128,26 +137,29 @@ class ServerProvisioner
         )
 
         /** 上传公钥、执行脚本、验证配置；成功返回 null，失败返回对应 Outcome */
+        @Suppress("LongParameterList") // 一次性上传上下文; 拆 data class 只增胶水
         private suspend fun uploadAndRun(
             login: LoginCredential,
             sudoPrefix: String,
             publicKey: String,
             paths: TempPaths,
             emit: (ServerProvisioning.ProvisionEvent) -> Unit,
+            hostKeys: HostKeyCollector,
         ): ServerProvisioning.Outcome? {
             val scriptPath = paths.scriptPath
             val pubKeyPath = paths.pubKeyPath
             step(emit, Step.UPLOAD_PUBKEY)
             if (!isValidPublicKey(publicKey)) {
-                exec(login, sudoPrefix, "rm -f $scriptPath")
+                exec(login, sudoPrefix, "rm -f $scriptPath", hostKeys = hostKeys)
                 return ServerProvisioning.Outcome.Failed(Step.UPLOAD_PUBKEY, "公钥格式非法")
             }
             // 上传公钥的 exec 结果必须检查: 上传失败 (连接断/权限拒绝) 时若继续执行脚本,
             // 脚本读到空/缺失的公钥文件, 最终只会报出一个误导性的 EXECUTE_SCRIPT 失败。
-            val pubKeyUpload = exec(login, sudoPrefix, "cat > $pubKeyPath", publicKey.toByteArray(Charsets.UTF_8))
+            val pubKeyUpload =
+                exec(login, sudoPrefix, "cat > $pubKeyPath", publicKey.toByteArray(Charsets.UTF_8), hostKeys)
             if (pubKeyUpload.exitCode != 0) {
                 Log.e(tag, "pubkey upload failed: exit=${pubKeyUpload.exitCode} ${pubKeyUpload.stderr}")
-                exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath")
+                exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath", hostKeys = hostKeys)
                 return ServerProvisioning.Outcome.Failed(
                     Step.UPLOAD_PUBKEY,
                     pubKeyUpload.stderr.ifBlank { "上传公钥失败 (exit ${pubKeyUpload.exitCode})" },
@@ -155,10 +167,10 @@ class ServerProvisioner
             }
 
             step(emit, Step.EXECUTE_SCRIPT)
-            val run = exec(login, sudoPrefix, "sh $scriptPath $pubKeyPath")
+            val run = exec(login, sudoPrefix, "sh $scriptPath $pubKeyPath", hostKeys = hostKeys)
             if (run.exitCode != 0) {
                 Log.e(tag, "script failed: ${run.stderr}")
-                exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath")
+                exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath", hostKeys = hostKeys)
                 return ServerProvisioning.Outcome.Failed(
                     Step.EXECUTE_SCRIPT,
                     run.stderr.ifBlank { run.stdout }.ifBlank { "exit ${run.exitCode}" },
@@ -174,12 +186,12 @@ class ServerProvisioner
                 "id ${ServerProvisioning.TUNNEL_ACCOUNT} && (" +
                     "grep -c 'Match User ${ServerProvisioning.TUNNEL_ACCOUNT}' /etc/ssh/sshd_config || " +
                     "test -f /etc/dropbear/sshinjector.configured)"
-            val verify = exec(login, sudoPrefix, "sh -c \"$verifyBody\"")
+            val verify = exec(login, sudoPrefix, "sh -c \"$verifyBody\"", hostKeys = hostKeys)
             if (verify.exitCode != 0) {
-                exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath")
+                exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath", hostKeys = hostKeys)
                 return ServerProvisioning.Outcome.Failed(Step.VERIFY, "配置验证失败: ${verify.stderr}")
             }
-            exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath")
+            exec(login, sudoPrefix, "rm -f $scriptPath $pubKeyPath", hostKeys = hostKeys)
             return null
         }
 
@@ -190,20 +202,22 @@ class ServerProvisioner
         )
 
         /** 上传脚本到服务器并在远端校验 SHA-256 */
+        @Suppress("LongParameterList") // 同上: 脚本上传的完整上下文
         private suspend fun uploadAndVerifyScript(
             login: LoginCredential,
             sudoPrefix: String,
             script: String,
             scriptHash: String,
             runId: String,
+            hostKeys: HostKeyCollector,
         ): ScriptUpload {
             val scriptPath = "/tmp/sshinjector_setup_$runId.sh"
             val writeScriptCmd = "cat > $scriptPath && chmod 700 $scriptPath && sha256sum $scriptPath"
-            val upload = exec(login, sudoPrefix, writeScriptCmd, script.toByteArray(Charsets.UTF_8))
+            val upload = exec(login, sudoPrefix, writeScriptCmd, script.toByteArray(Charsets.UTF_8), hostKeys)
             if (upload.exitCode != 0) {
                 // 上传失败 (连接断/权限拒绝) 不等于内容被篡改: 不能误报 TamperDetected
                 Log.e(tag, "script upload failed: exit=${upload.exitCode} ${upload.stderr}")
-                exec(login, sudoPrefix, "rm -f $scriptPath")
+                exec(login, sudoPrefix, "rm -f $scriptPath", hostKeys = hostKeys)
                 return ScriptUpload(
                     null,
                     ServerProvisioning.Outcome.Failed(
@@ -215,7 +229,7 @@ class ServerProvisioner
             val remoteHash = extractSha256(upload.stdout)
             if (remoteHash != scriptHash) {
                 Log.e(tag, "remote script hash mismatch: remote=$remoteHash expected=$scriptHash")
-                exec(login, sudoPrefix, "rm -f $scriptPath")
+                exec(login, sudoPrefix, "rm -f $scriptPath", hostKeys = hostKeys)
                 return ScriptUpload(null, ServerProvisioning.Outcome.TamperDetected(scriptHash, remoteHash))
             }
             return ScriptUpload(scriptPath, ServerProvisioning.Outcome.Failed(Step.UPLOAD_SCRIPT, ""))
@@ -228,9 +242,12 @@ class ServerProvisioner
             emit(ServerProvisioning.ProvisionEvent.StepStarted(step))
         }
 
-        private suspend fun detectSudoPrefix(login: LoginCredential): String? {
+        private suspend fun detectSudoPrefix(
+            login: LoginCredential,
+            hostKeys: HostKeyCollector,
+        ): String? {
             // root 直接执行
-            val id = exec(login, null, "id -u")
+            val id = exec(login, null, "id -u", hostKeys = hostKeys)
             if (id.exitCode < 0) {
                 // exec 的 -1 = SSH 连接/认证失败, 不是"没有 root": 必须冒泡成可重试失败,
                 // 否则用户会看到误导性的「账户无 root/sudo 权限」
@@ -240,7 +257,7 @@ class ServerProvisioner
                 return ""
             }
             // sudo 免密
-            val sudoNopass = exec(login, null, "sudo -n -p '' true")
+            val sudoNopass = exec(login, null, "sudo -n -p '' true", hostKeys = hostKeys)
             if (sudoNopass.exitCode < 0) {
                 error("SSH 连接或认证失败: ${sudoNopass.stderr}")
             }
@@ -251,7 +268,7 @@ class ServerProvisioner
             if (!login.password.isNullOrEmpty()) {
                 // 必须传 SUDO_WITH_PASSWORD 作为 prefix：exec() 仅在 prefix == SUDO_WITH_PASSWORD 时
                 // 把密码前置进 stdin；传 null 会导致 `sudo -S` 读到 EOF、探测恒失败 → 永远落 LocalOnly。
-                val sudoPass = exec(login, SUDO_WITH_PASSWORD, "true")
+                val sudoPass = exec(login, SUDO_WITH_PASSWORD, "true", hostKeys = hostKeys)
                 if (sudoPass.exitCode < 0) {
                     error("SSH 连接或认证失败: ${sudoPass.stderr}")
                 }
@@ -267,6 +284,7 @@ class ServerProvisioner
             sudoPrefix: String?,
             command: String,
             stdin: ByteArray? = null,
+            hostKeys: HostKeyCollector? = null,
         ): ExecResult {
             val effective =
                 if (sudoPrefix.isNullOrEmpty()) {
@@ -298,18 +316,22 @@ class ServerProvisioner
                     } else {
                         stdin
                     }
-                return commandExecutor.execSingleShot(
-                    target =
-                        SshConnectionTarget(
-                            host = login.host,
-                            port = login.port,
-                            username = login.username,
-                            password = login.password,
-                            keyAlias = null,
-                        ),
-                    stdinData = effectiveStdin,
-                    command = effective,
-                )
+                val result =
+                    commandExecutor.execSingleShot(
+                        target =
+                            SshConnectionTarget(
+                                host = login.host,
+                                port = login.port,
+                                username = login.username,
+                                password = login.password,
+                                keyAlias = null,
+                            ),
+                        stdinData = effectiveStdin,
+                        command = effective,
+                    )
+                // 单一漏斗: 每次 exec 的会话主机密钥都进折叠器, 新增 exec 不会漏采。
+                hostKeys?.observe(result.hostKey)
+                return result
             } finally {
                 pass?.fill(0)
                 // 本函数构造的 stdin 副本 (含密码行) 用完即清; 只有当它是我们自己分配的数组时才清
@@ -317,7 +339,69 @@ class ServerProvisioner
             }
         }
 
+        /**
+         * 主机指纹采集结果的一条可见记录 (无 adb 现场, 应用日志是唯一证据面)。
+         *
+         * 节流键固定: host:port 是动态段, 进键会让每条都成新键 (节流失效并灌爆表)。
+         * 只在 provisioning 成功/本地保存时调用: 失败路径不保存服务器, 也就无所谓指纹。
+         */
+        private fun logHostKeyOutcome(
+            login: LoginCredential,
+            hostKeys: HostKeyCollector,
+        ) {
+            val endpoint = "${login.host}:${login.port}"
+            when {
+                hostKeys.conflict ->
+                    VpnController.appLogThrottled(
+                        "向导主机密钥不一致 · $endpoint",
+                        level = LogLevel.WARNING,
+                        throttleKey = "向导未能记录主机指纹",
+                    )
+                hostKeys.pin == null ->
+                    VpnController.appLogThrottled(
+                        "向导未能记录主机指纹 · $endpoint",
+                        level = LogLevel.WARNING,
+                        throttleKey = "向导未能记录主机指纹",
+                    )
+                else -> {
+                    // 成功钉住也留一行证据: 无 adb 时用它和服务器侧 ssh-keygen -lf 对账,
+                    // 也与首次连接的 `SSH 协商 · 主机密钥=<type>` 对照 (类型必须一致)。
+                    val pin = hostKeys.pin
+                    VpnController.appLog(
+                        "向导主机指纹 · $endpoint — ${pin?.keyType} ${pin?.fingerprintSha256}",
+                        LogLevel.INFO,
+                    )
+                }
+            }
+        }
+
         private companion object {
             const val SUDO_WITH_PASSWORD = "sudo -S -p ''"
         }
     }
+
+/**
+ * 一次 provisioning 内多个 SSH 会话的主机密钥折叠 (纯逻辑, 单测见 ServerProvisionerTest)。
+ *
+ * 首值胜: 后续会话必须给出**完全相同**的类型 + 指纹。任一不同即 [conflict] 并丢弃 [pin]。
+ * 同一端点短时间内给出两把密钥 = 负载均衡池 / 多台机器同名, 或 MITM, 两者无法区分:
+ * 宁可"不钉"(首次连接照常弹确认), 也绝不随便选一把。
+ */
+internal class HostKeyCollector {
+    var pin: HostKeyPresentation? = null
+        private set
+
+    var conflict: Boolean = false
+        private set
+
+    fun observe(next: HostKeyPresentation?) {
+        if (next == null || conflict) return
+        val current = pin
+        if (current == null) {
+            pin = next
+        } else if (current.keyType != next.keyType || current.fingerprintSha256 != next.fingerprintSha256) {
+            conflict = true
+            pin = null
+        }
+    }
+}

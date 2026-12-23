@@ -30,6 +30,37 @@ internal fun DnsInterceptor.nextQueryId(): Int =
         if (it >= DnsInterceptor.MAX_DNS_QUERY_ID) 1 else it + 1
     }
 
+/**
+ * 代际原子的应答提交: 本文件所有应答出口
+ * (广告拦截 / AAAA 关闭 / 缓存命中 / 假 IP / 错误应答) 共用。
+ *
+ * [generation] 必须在**任何缓存/映射写入之前**捕获 (调用方在分支入口取)。本函数在
+ * [DnsInterceptor.sessionLock] 内复查它, 通过后才执行 [block] (写 dnsCache/假 IP 映射并组包)
+ * 并 [DnsInterceptor.offerDnsResponse]: 与 [DnsInterceptor.resetSessionState] 互斥, 所以会话切换
+ * 要么整体在前 (整段拒绝: 不写缓存/映射、不入队, 只记一次陈旧),
+ * 要么整体在后 (写入与应答都属于同一会话, 随后被 reset 统一清理)。
+ *
+ * 旧实现是"先写 dnsCache/假 IP 映射, 再 offer": 两步之间插入一次 reset 时,
+ * 应答会被 offer 拒绝, 但那次写入已经落进新会话的缓存/映射里 (应答丢了, 污染却留下)。
+ *
+ * @return [block] 返回 null 时 false (调用方放弃, 不入队); 否则入队结果
+ *   (队列满仍是 false 并计入 [DnsInterceptor.droppedDnsResponses],
+ *   与 [DnsInterceptor.offerDnsResponse] 一致)。
+ */
+internal inline fun DnsInterceptor.commitDnsResponseAtomically(
+    generation: Long,
+    block: () -> DnsInterceptor.DnsResponse?,
+): Boolean =
+    synchronized(sessionLock) {
+        if (generation != sessionGeneration.get()) {
+            rejectStaleDnsResponse()
+            false
+        } else {
+            val resp = block()
+            resp != null && offerDnsResponse(resp)
+        }
+    }
+
 // 当前传输模式
 
 /**
@@ -72,6 +103,10 @@ internal fun DnsInterceptor.processDnsQuery(
         val originalQueryId = message.header.id
         queriesIntercepted.incrementAndGet()
 
+        // 本次查询的会话代际: 下面每个应答提交 (缓存/映射写入 + 入队) 都复查它,
+        // 中途 resetSessionState 则整段拒绝 (见 commitDnsResponseAtomically)。
+        val queryGeneration = sessionGeneration.get()
+
         // ★ 广告过滤: 对所有 DNS 传输模式统一生效。
         //   在判定走隧道(假 IP)/系统 DNS、分配假 IP、真实解析之前拦截,
         //   命中即回 0.0.0.0(A) / 空答案(AAAA), 不进缓存、不消耗任何通道资源。
@@ -104,14 +139,15 @@ internal fun DnsInterceptor.processDnsQuery(
                 )
             }
             // AAAA: 不回 IPv4 的 0.0.0.0, 回空答案集逼客户端回落 A 记录
-            offerDnsResponse(
+            commitDnsResponseAtomically(queryGeneration) {
                 DnsInterceptor.DnsResponse(
                     srcIp = dstIp,
                     dstIp = srcIp,
                     dstPort = srcPort,
                     data = blockedResponse.toWire(),
-                ),
-            )
+                    generation = queryGeneration,
+                )
+            }
             adBlockCount.incrementAndGet()
             Log.d(DnsInterceptor.TAG, "广告域名命中拦截: $adQname (type=${question.type})")
             return true
@@ -126,14 +162,15 @@ internal fun DnsInterceptor.processDnsQuery(
             response.header.setFlag(Flags.RA.toInt())
             response.header.setRcode(Rcode.NOERROR)
             response.addRecord(question, Section.QUESTION)
-            offerDnsResponse(
+            commitDnsResponseAtomically(queryGeneration) {
                 DnsInterceptor.DnsResponse(
                     srcIp = dstIp,
                     dstIp = srcIp,
                     dstPort = srcPort,
                     data = response.toWire(),
-                ),
-            )
+                    generation = queryGeneration,
+                )
+            }
             queriesResolved.incrementAndGet()
             return true
         }
@@ -144,14 +181,19 @@ internal fun DnsInterceptor.processDnsQuery(
         val cached = dnsCache[cacheKey]
         if (cached != null && cached.expireAt > System.currentTimeMillis()) {
             cacheHits.incrementAndGet()
-            rebuildFakeIpMappings(question, cached.records, dnsKey)
-            // F10: 源 IP = 本次查询的目标 DNS 服务器, 目的 = 客户端
-            offerDnsResponse(
+            // 应答带着入口处的代际: 重建映射与入队同处一个 sessionLock 临界区,
+            // 中途 reset 则两者都不发生
+            commitCachedDnsResponse(
+                question,
+                cached,
+                dnsKey,
+                // F10: 源 IP = 本次查询的目标 DNS 服务器, 目的 = 客户端
                 DnsInterceptor.DnsResponse(
                     srcIp = dstIp,
                     dstIp = srcIp,
                     dstPort = srcPort,
                     data = sendCachedResponse(question, cached.records, originalQueryId).toWire(),
+                    generation = queryGeneration,
                 ),
             )
             return true
@@ -174,7 +216,7 @@ internal fun DnsInterceptor.processDnsQuery(
 
         // 走隧道: 不做真实 DNS 解析, 分配假 IP, CONNECT 时用域名让 SSH 服务器解析
         if (!useSystemDns) {
-            return handleRemoteDnsFakery(question, originalQueryId, srcIp, dstIp, srcPort)
+            return handleRemoteDnsFakery(question, originalQueryId, srcIp, dstIp, srcPort, queryGeneration)
         }
 
         // 系统 DNS 模式: 正常 DNS 解析
@@ -189,7 +231,9 @@ internal fun DnsInterceptor.processDnsQuery(
                 dstIp = dstIp,
                 dstPort = dstPort,
                 question = question,
-                generation = sessionGeneration.get(),
+                // 与本次查询的其它应答路径同一个入口代际: 在这里重读当前值,
+                // 会让"入口之后 reset"的查询带上新会话代际而绕过 take/commit 的比对。
+                generation = queryGeneration,
             )
 
         pendingQueries[queryId] = pending
@@ -305,13 +349,19 @@ internal fun DnsInterceptor.allocateNewFakeIpLocked(
  *
  * A 查询:   返回 IPv4 假 IP (198.18.x.x)
  * AAAA 查询: 返回 IPv6 假 IP (fd00::N, 在 VPN fd00::1/64 范围内)
+ *
+ * [generation] 是本次查询所属的会话代际 (入口处捕获): 假 IP 映射与 DNS 缓存写入
+ * 必须与它同处一个 [DnsInterceptor.sessionLock] 临界区, 中途会话切换则整段拒绝
+ * (见 [commitDnsResponseAtomically])。
  */
+@Suppress("LongParameterList") // 查询上下文 + 代际: 拆对象只是把同一份字段换个地方写
 internal fun DnsInterceptor.handleRemoteDnsFakery(
     question: Record,
     originalQueryId: Int,
     srcIp: InetAddress,
     dstIp: InetAddress,
     srcPort: Int,
+    generation: Long,
 ): Boolean {
     val qname = question.name.toString(true)
     val qtype = question.type
@@ -339,7 +389,8 @@ internal fun DnsInterceptor.handleRemoteDnsFakery(
                 dstIp = dstIp,
                 dstPort = 53,
                 question = question,
-                generation = sessionGeneration.get(),
+                // 入口代际 (参数), 不是此刻的当前值: 中途 reset 时该 pending 必须被 take 拒绝。
+                generation = generation,
             )
         val msg = Message(originalQueryId)
         // 重建的查询**必须自己带上 RD** (递归期望): Message(id) 只建了空头部,
@@ -357,60 +408,94 @@ internal fun DnsInterceptor.handleRemoteDnsFakery(
     // 同一域名+类型返回相同假IP (key 包含类型, A 和 AAAA 独立分配)
     // 分配在 fakeIpAllocLock 内完成; 池耗尽时全量重建映射并重试一次 (见 resolveOrAllocateFakeIp)
     val dnsKey = dnsCacheKey(question.name, qtype)
-    val allocation = resolveOrAllocateFakeIp(dnsKey, qname, qtype) ?: return false
-    val fakeIp = allocation.display
-    val fakeInetAddress = allocation.address
-
-    Log.d(DnsInterceptor.TAG, "REMOTE 假IP: $qname → $fakeIp (type=$qtype)")
-
-    // 构建假 DNS 响应
-    val response = Message(originalQueryId)
-    response.header.setFlag(Flags.QR.toInt())
-    response.header.setFlag(Flags.RD.toInt())
-    response.header.setFlag(Flags.RA.toInt())
-    response.header.setRcode(Rcode.NOERROR)
-    response.addRecord(question, Section.QUESTION)
-
-    val answer: Record =
-        if (qtype == org.xbill.DNS.Type.A) {
-            org.xbill.DNS.ARecord(
-                question.name,
-                org.xbill.DNS.Type.A,
-                DnsInterceptor.FAKE_IP_TTL_SECONDS,
-                fakeInetAddress,
-            )
+    // 分配 (写映射表) 与缓存写入都在代际原子的提交里完成: 中途 reset 时不能把旧会话的
+    // 映射/缓存写进新会话。两个标志只用于事后区分三种结局 (见下)。
+    var sessionMatched = false
+    var allocated = false
+    commitDnsResponseAtomically(generation) {
+        sessionMatched = true
+        val allocation = resolveOrAllocateFakeIp(dnsKey, qname, qtype)
+        if (allocation == null) {
+            null
         } else {
-            org.xbill.DNS.AAAARecord(
-                question.name,
-                org.xbill.DNS.Type.AAAA,
-                DnsInterceptor.FAKE_IP_TTL_SECONDS,
-                fakeInetAddress,
+            allocated = true
+            val fakeInetAddress = allocation.address
+
+            Log.d(DnsInterceptor.TAG, "REMOTE 假IP: $qname → ${allocation.display} (type=$qtype)")
+
+            // 构建假 DNS 响应
+            val response = Message(originalQueryId)
+            response.header.setFlag(Flags.QR.toInt())
+            response.header.setFlag(Flags.RD.toInt())
+            response.header.setFlag(Flags.RA.toInt())
+            response.header.setRcode(Rcode.NOERROR)
+            response.addRecord(question, Section.QUESTION)
+
+            val answer: Record =
+                if (qtype == org.xbill.DNS.Type.A) {
+                    org.xbill.DNS.ARecord(
+                        question.name,
+                        org.xbill.DNS.Type.A,
+                        DnsInterceptor.FAKE_IP_TTL_SECONDS,
+                        fakeInetAddress,
+                    )
+                } else {
+                    org.xbill.DNS.AAAARecord(
+                        question.name,
+                        org.xbill.DNS.Type.AAAA,
+                        DnsInterceptor.FAKE_IP_TTL_SECONDS,
+                        fakeInetAddress,
+                    )
+                }
+            response.addRecord(answer, Section.ANSWER)
+
+            // 缓存 (TTL 与应答一致: 客户端过期重新查询时重新分配/复用假 IP 并重建映射)
+            cacheDns(
+                cacheEntryKey(dnsKey, DnsInterceptor.CACHE_TAG_TUNNEL),
+                DnsInterceptor.CacheEntry(
+                    records = listOf(answer),
+                    expireAt = System.currentTimeMillis() + DnsInterceptor.FAKE_IP_TTL_SECONDS * 1000L,
+                ),
+            )
+
+            // F10: 源 IP = 查询的目标地址 (客户端实际查询的 VPN DNS), 非假 IP
+            DnsInterceptor.DnsResponse(
+                srcIp = dstIp,
+                dstIp = srcIp,
+                dstPort = srcPort,
+                data = response.toWire(),
+                generation = generation,
             )
         }
-    response.addRecord(answer, Section.ANSWER)
+    }
 
-    // 缓存 (TTL 与应答一致: 客户端过期重新查询时重新分配/复用假 IP 并重建映射)
-    cacheDns(
-        cacheEntryKey(dnsKey, DnsInterceptor.CACHE_TAG_TUNNEL),
-        DnsInterceptor.CacheEntry(
-            records = listOf(answer),
-            expireAt = System.currentTimeMillis() + DnsInterceptor.FAKE_IP_TTL_SECONDS * 1000L,
-        ),
-    )
-
-    // F10: 源 IP = 查询的目标地址 (客户端实际查询的 VPN DNS), 非假 IP
-    offerDnsResponse(
-        DnsInterceptor.DnsResponse(
-            srcIp = dstIp,
-            dstIp = srcIp,
-            dstPort = srcPort,
-            data = response.toWire(),
-        ),
-    )
-
+    // 会话已切换: 旧 TUN 的查询在新会话才走到这里, 是常态而不是故障
+    // (与 takePendingQueryOrNull 同一口径) —— 按"已拦截"返回, 不记包错误,
+    // 也不累计已解析 (什么都没解析)。
+    if (!sessionMatched) return true
+    // 代际没变但分配失败 = 池耗尽 (已记 ERROR), 与旧实现一致返回 false
+    if (!allocated) return false
     queriesResolved.incrementAndGet()
     return true
 }
+
+/**
+ * 缓存命中路径的提交: 在代际原子的临界区内重建假 IP 映射, 再投递 [response]。
+ *
+ * [response] 必须带着**读取缓存条目时**捕获的代际 ([DnsInterceptor.DnsResponse.generation]):
+ * 若改用当前代际, 中途 reset 之后旧缓存条目的映射会被写进新会话
+ * (应答本身随后被 offer 拒绝, 污染却留下)。
+ */
+internal fun DnsInterceptor.commitCachedDnsResponse(
+    question: Record,
+    cached: DnsInterceptor.CacheEntry,
+    dnsKey: String,
+    response: DnsInterceptor.DnsResponse,
+): Boolean =
+    commitDnsResponseAtomically(response.generation) {
+        rebuildFakeIpMappings(question, cached.records, dnsKey)
+        response
+    }
 
 /**
  * dnsCache 与 ipToDomain/domainToIp 是独立 LRU (各自淘汰): 命中 DNS 缓存也必须
@@ -496,12 +581,14 @@ internal fun DnsInterceptor.sendErrorResponse(
     response.header.setRcode(rcode)
     response.addRecord(pending.question, Section.QUESTION)
 
-    offerDnsResponse(
+    commitDnsResponseAtomically(pending.generation) {
         DnsInterceptor.DnsResponse(
             srcIp = pending.dstIp ?: InetAddress.getByName("8.8.8.8"),
             dstIp = pending.srcIp,
             dstPort = pending.srcPort,
             data = response.toWire(),
-        ),
-    )
+            // 错误应答同样属于发起它的那个会话: take 之后 reset 时必须被拒绝。
+            generation = pending.generation,
+        )
+    }
 }

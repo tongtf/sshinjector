@@ -145,8 +145,8 @@ class SshKeyManager
                     cipher.init(Cipher.ENCRYPT_MODE, wrappingKey)
                     val ciphertext = cipher.doFinal(privKeyBytes)
 
-                    File(generatedKeysDir, safeName).writeBytes(cipher.iv + ciphertext)
-                    File(generatedKeysDir, "$safeName.pub").writeBytes(keyPair.public.encoded)
+                    atomicWriteBytes(File(generatedKeysDir, safeName), cipher.iv + ciphertext)
+                    atomicWriteBytes(File(generatedKeysDir, "$safeName.pub"), keyPair.public.encoded)
                 }
             } else if (!keyStore.containsAlias(fullAlias)) {
                 Log.e("SshKeyManager", "Key not stored after generation: $fullAlias")
@@ -241,11 +241,8 @@ class SshKeyManager
                     else -> if (typeName.startsWith("ecdsa-")) "ECDSA" else typeName.ifEmpty { "未知" }
                 }
 
-            File(importedKeysDir, "$safeName.pub").writeText(publicKeySsh.trim() + "\n", StandardCharsets.UTF_8)
-            File(importedKeysDir, "$safeName.pub.meta").writeText(
-                "$algorithm\n${publicKeySsh.trim()}\n",
-                StandardCharsets.UTF_8,
-            )
+            atomicWriteText(File(importedKeysDir, "$safeName.pub"), publicKeySsh.trim() + "\n")
+            atomicWriteText(File(importedKeysDir, "$safeName.pub.meta"), "$algorithm\n${publicKeySsh.trim()}\n")
             publicKeyCache[fullAlias] = publicKeySsh.trim()
             algorithmCache[fullAlias] = algorithm
             creationDateCache[fullAlias] = Date().toString().take(10)
@@ -330,7 +327,7 @@ class SshKeyManager
 
             val safeName = fullAlias.replace("/", "_")
             val file = File(importedKeysDir, safeName)
-            file.writeBytes(cipher.iv + ciphertext)
+            atomicWriteBytes(file, cipher.iv + ciphertext)
             writeEncryptedMetaFile(File(importedKeysDir, "$safeName.meta"), "$algorithm\n$pubKeyStr\n")
         }
 
@@ -343,7 +340,7 @@ class SshKeyManager
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, wrappingKey)
             val ciphertext = cipher.doFinal(content.toByteArray(StandardCharsets.UTF_8))
-            file.writeBytes(cipher.iv + ciphertext)
+            atomicWriteBytes(file, cipher.iv + ciphertext)
         }
 
         /** 读取 .meta 文件: 优先解密, 兼容旧版明文 */

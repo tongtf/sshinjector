@@ -1,6 +1,8 @@
 package cn.srv0.sshinjector.domain.vpn
 
 import cn.srv0.sshinjector.domain.vpn.tunnel.TargetEof
+import cn.srv0.sshinjector.testing.FakeTunnelChannel
+import cn.srv0.sshinjector.testing.awaitCount
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -10,8 +12,6 @@ import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
-import java.io.InputStream
-import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
@@ -25,55 +25,22 @@ import java.util.concurrent.atomic.AtomicReference
  * 条件直接为 false 退出, 既不触发 read==-1 也不抛异常 —— 必须补一次 TargetEof 上报,
  * 否则连接挂到 300s 且不发 FIN/RST。
  *
- * 用假通道确定性复现: 第一次 read 返回 1 字节并把 `isConnected` 翻 false, 下一轮循环退出。
+ * 用共享 harness 的 [FakeTunnelChannel] 确定性复现: CONNECT 成功应答已到 (= connect() 已返回)
+ * 之后把通道标成断开 (`connected = false`), 再灌一个字节让可能已阻塞在 read 上的回程完成本轮
+ * read; 无论与回程线程怎样交错, 下一轮 while 条件必为 false, 走的都是"迭代之间退出"那条分支。
+ * `transportAlive = false` 固定为"会话已断", 所以关闭归因必须是 SESSION_LOST。
  */
 class Socks5RelayExitTest {
     private lateinit var server: Socks5ProxyServer
+    private lateinit var tunnel: FakeTunnelChannel
     private var port = 0
-
-    /** 只返回一个字节, 随后把自己标成"会话已断"。 */
-    private class DyingTunnel : TunnelChannel {
-        @Volatile private var connected = true
-        private var sent = false
-
-        override val inputStream: InputStream =
-            object : InputStream() {
-                override fun read(): Int = -1
-
-                override fun read(
-                    b: ByteArray,
-                    off: Int,
-                    len: Int,
-                ): Int {
-                    if (sent) return 0
-                    sent = true
-                    b[off] = 0x42
-                    connected = false // 会话掉线: 下一轮 while 条件为 false
-                    return 1
-                }
-            }
-
-        override val outputStream: OutputStream = OutputStream.nullOutputStream()
-
-        override val isConnected: Boolean get() = connected
-
-        // 关键: 会话已断, 关闭归因必须是 SESSION_LOST 而不是 LOCAL_ABORT
-        override val transportAlive: Boolean = false
-
-        override val sessionId: String = "S-test"
-
-        override fun connect(timeoutMs: Int): Boolean = true
-
-        override fun disconnect() {
-            connected = false
-        }
-    }
 
     @Before
     fun setUp() =
         runBlocking {
+            tunnel = FakeTunnelChannel(sessionId = "S-test", transportAliveInitially = false)
             val factory = mock<SshChannelFactory>()
-            whenever(factory.createDirectChannel(any(), any())).thenReturn(DyingTunnel())
+            whenever(factory.createDirectChannel(any(), any())).thenReturn(tunnel)
             server = Socks5ProxyServer(factory, DnsInterceptor(), SshIoDispatcher())
             server.setExpectedAuth("testUser", "testPass")
             port = server.start(0, "127.0.0.1").getOrThrow()
@@ -82,6 +49,7 @@ class Socks5RelayExitTest {
     @After
     fun tearDown() =
         runBlocking {
+            tunnel.closeInput()
             server.stop()
         }
 
@@ -105,9 +73,19 @@ class Socks5RelayExitTest {
                     callbackCount.countDown()
                 }
                 sendConnect(sock, "1.2.3.4", 80)
-                // 等第一条回调 (有界): 用 latch 而不是 sleep 赌时序
-                val deadline = System.currentTimeMillis() + 5_000
-                while (count.get() == 0 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+                // 读到 CONNECT 成功应答 = onTargetConnected 已跑完 = connect() 早已返回 true。
+                // 在这之前改通道状态会让 connect() 直接失败, 根本进不了中继。
+                readN(sock, 10)
+                // 会话在两次回程迭代之间掉线: isConnected 翻 false。不走 disconnect(), 因为它
+                // 同时关闭回程输入, read 会返回 -1, 走的就是 EOF 分支而不是本用例要锁的"条件退出"。
+                tunnel.connected = false
+                // 让可能已阻塞在 read 上的回程完成一次 read 后再判条件 (没有数据它只会一直等)。
+                tunnel.feed(byteArrayOf(0x42))
+                // 有界等待第一条回调; 超时会带上实际值 fail, 不 sleep 赌时序。
+                awaitCount(
+                    expected = 1,
+                    description = "会话掉线退出循环后必须上报 TargetEof (否则挂到 300s)",
+                ) { count.get() }
                 assertEquals(
                     "会话掉线退出循环后必须上报 TargetEof (否则挂到 300s)",
                     1,

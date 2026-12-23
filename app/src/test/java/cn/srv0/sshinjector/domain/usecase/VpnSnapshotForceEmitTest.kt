@@ -1,22 +1,15 @@
 package cn.srv0.sshinjector.domain.usecase
 
-import android.content.Context
-import cn.srv0.sshinjector.data.local.AdBlockManager
 import cn.srv0.sshinjector.domain.obs.AppLogHub
 import cn.srv0.sshinjector.domain.obs.AppMetrics
 import cn.srv0.sshinjector.domain.obs.LogLevel
-import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
-import cn.srv0.sshinjector.domain.vpn.PacketProcessor
-import cn.srv0.sshinjector.domain.vpn.ResourceContext
-import cn.srv0.sshinjector.domain.vpn.ResourceLimits
-import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
-import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshot
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
+import cn.srv0.sshinjector.testing.VpnControllerFixture
+import cn.srv0.sshinjector.testing.awaitUntil
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
@@ -30,6 +23,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * N1-09: 数据面快照的**强制出口**与 60s 周期闸门 (见 `VpnStatsPublisher.emitDataPlaneSnapshot`)。
@@ -44,13 +38,16 @@ import java.util.concurrent.TimeUnit
  *   `summaryOnce` 的"本会话一次"额度;
  * - 快照对计数器只读: 一次输出只推进一次窗口基线, 不改写计数器。
  *
- * 装置: 最小 16 参 [VpnController] 构造 (照 `VpnControllerLifecycleTest`), 只替换边界。
+ * 装置: [VpnControllerFixture] 统一装配 16 参 [VpnController] (见 `TcpStateMachineFixture.kt`),
+ * 只覆盖快照需要确定性返回值的协作者。
  * 快照间隔读**墙钟** (`System.currentTimeMillis`) 而非虚拟时间, 所以闸门用例直接推进
- * `lastSnapshotAtMs`; 只有循环节拍用 `runTest` 的虚拟时间。所有等待都是**有界**闩锁或
- * `runTest` 虚拟时间, 不用 `Thread.sleep`。
+ * `lastSnapshotAtMs`; 只有循环节拍用 `runTest` 的虚拟时间。所有等待都是**有界**的
+ * (闩锁 / `awaitUntil` / `runTest` 虚拟时间), 不用 `Thread.sleep`。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class VpnSnapshotForceEmitTest {
+    private val fixture = VpnControllerFixture()
+
     private companion object {
         const val SNAPSHOT_INTERVAL_MS = 60_000L
         const val WINDOW_MS = 10_000L
@@ -68,6 +65,7 @@ class VpnSnapshotForceEmitTest {
 
     @After
     fun tearDown() {
+        fixture.close()
         AppLogHub.clearLogs()
         AppLogHub.resetForTest()
         AppMetrics.resetSession()
@@ -113,7 +111,7 @@ class VpnSnapshotForceEmitTest {
 
     @Test
     fun `periodic loop stays silent on the first tick and emits once the gate opens`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val controller = newController()
             controller.markRunningForTest()
             controller.bytesUpCounter.set(700)
@@ -262,8 +260,10 @@ class VpnSnapshotForceEmitTest {
     // ------------------------------------------------------------ 装置
 
     /**
-     * 最小 [VpnController] 构造 (照 `VpnControllerLifecycleTest.newController`):
-     * 只把边界换成 mock; 快照会读的协作者给出确定性返回值。
+     * 装置: 16 参构造与生命周期由 [VpnControllerFixture] 统一装配 (`close()` 在 tearDown 里
+     * 取消会话 scope / 出口对账 scope 并关闭 TunWriter)。本类只覆盖两个快照会读、且需要
+     * 确定性返回值的协作者: tunnelManager (诊断串 `SA 通道数=2`) 与 routingTableStore
+     * (DISABLED 快照); 其余参数走夹具默认, 与原手抄构造逐项一致。
      */
     private fun newController(): VpnController {
         val plugin =
@@ -275,42 +275,11 @@ class VpnSnapshotForceEmitTest {
                 whenever(it.getActiveOrFallback()).thenReturn(plugin)
                 whenever(it.exitsSnapshot()).thenReturn(emptyList())
             }
-        val packetProcessor =
-            mock<PacketProcessor>().also {
-                whenever(it.tcpDiagnostics()).thenReturn("")
-                whenever(it.udpDiagnostics()).thenReturn("")
-                whenever(it.ipv6Diagnostics()).thenReturn("")
-                whenever(it.domainStatsDiagnostics()).thenReturn("")
-                whenever(it.appUidDiagnostics()).thenReturn("")
-            }
         val routingTableStore =
             mock<RoutingTableStore>().also {
                 whenever(it.current()).thenReturn(RoutingSnapshot.DISABLED)
             }
-        val proxyExitRepository =
-            mock<ProxyExitRepository>().also {
-                // init 里的出口对账 collector 会订阅它 (独立 scope, 不随会话取消)
-                whenever(it.allExitsFlow).thenReturn(MutableStateFlow<List<ProxyExit>>(emptyList()))
-            }
-        return VpnController(
-            tunnelManager = tunnelManager,
-            packetProcessor = packetProcessor,
-            dnsInterceptor = DnsInterceptor(),
-            adBlocker = mock(),
-            settingsDataStore = mock(),
-            domainListManager = mock(),
-            adBlockManager = mock<AdBlockManager>(),
-            connectionBudgetHolder = mock(),
-            serverRepository = mock(),
-            routingTableStore = routingTableStore,
-            proxyExitRepository = proxyExitRepository,
-            domainStats = mock(),
-            sshIoDispatcher = mock<SshIoDispatcher>(),
-            appIdentity = mock(),
-            context = mock<Context>(),
-            resource =
-                ResourceContext(limits = ResourceLimits(), arbiter = mock(), usage = mock(), classifier = mock()),
-        )
+        return fixture.newController(tunnelManager = tunnelManager, routingTableStore = routingTableStore)
     }
 
     /** 已输出的快照行 (按写入顺序); 其它日志 (如种下的 WARNING) 不参与断言。 */
@@ -329,14 +298,10 @@ class VpnSnapshotForceEmitTest {
             start()
         }
 
-    /** 有界自旋: 等到线程真的阻塞在控制器监视器上 (不 sleep)。 */
+    /** 有界等待: 等到线程真的阻塞在控制器监视器上 (轮询由 [awaitUntil] 让出 CPU, 不 sleep)。 */
     private fun awaitThreadBlocked(thread: Thread) {
-        val deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(AWAIT_SECONDS)
-        while (thread.state != Thread.State.BLOCKED && System.currentTimeMillis() < deadline) Thread.yield()
-        assertEquals(
-            "线程必须阻塞在控制器监视器上 (${thread.name})",
-            Thread.State.BLOCKED,
-            thread.state,
-        )
+        awaitUntil(TimeUnit.SECONDS.toMillis(AWAIT_SECONDS), "线程必须阻塞在控制器监视器上 (${thread.name})") {
+            thread.state == Thread.State.BLOCKED
+        }
     }
 }

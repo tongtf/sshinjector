@@ -8,6 +8,8 @@ import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
 import cn.srv0.sshinjector.domain.vpn.IpPacketParser
 import cn.srv0.sshinjector.domain.vpn.StageCounters
 import cn.srv0.sshinjector.domain.vpn.TunWriter
+import cn.srv0.sshinjector.domain.vpn.acceptForDelivery
+import cn.srv0.sshinjector.domain.vpn.dnsSessionGeneration
 import cn.srv0.sshinjector.domain.vpn.pollResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -253,7 +255,11 @@ internal fun VpnController.processPacket(buffer: ByteBuffer): Int {
                     null
                 }
             if (dstIp != null) {
-                dnsBypassForwarder.forward(buffer, dstIp, workVersion)
+                // 回程经带标签的写出口: 标签 = 进入旁路时的 DNS 会话代际 (在 forward 内捕获),
+                // 出口身份不可变 → 复核之后换出口只会被拒绝, 不会写进新会话的 TUN。
+                dnsBypassForwarder.forward(buffer, dstIp, workVersion) { data, tag ->
+                    writeBypassDnsResponseTagged(data, tag)
+                }
             } else {
                 when (workVersion) {
                     // F12-e: false = 未处理 → 丢弃计数已在 PacketProcessor 内完成;
@@ -295,9 +301,13 @@ private fun VpnController.writeDnsResponse(response: DnsInterceptor.DnsResponse)
                 dstPort = response.dstPort,
                 payload = response.data,
             )
+        // 出口身份 = 会话代际: 这条应答只允许进入"创建时同代际"的写出口。acceptForDelivery
+        // 与真正入队之间仍可能插进一次 reset + 换出口, 而标签比对的是不可变的出口身份本身,
+        // 所以那个窗口里旧应答只会被丢弃, 不可能写进新会话的 TUN (INV-D)。
+        // 若改用不带标签的 writePacketToTun, 它会重读 tunWriter 字段, 上面的复核形同虚设。
         // 只有真写进 TUN 才算一次"DNS 应答已投递": writeToTun 吞异常返回 false 时
         // 无脑计成功会让分阶段健康把"应答根本没出去"当成健康窗口
-        if (writePacketToTun(packet)) {
+        if (writePacketToTunTagged(packet, response.generation)) {
             StageCounters.onDnsDelivered()
         }
     } catch (e: Exception) {
@@ -322,7 +332,11 @@ internal suspend fun VpnController.dnsResponseDeliveryLoop() {
         try {
             val dnsResponse = dnsInterceptor.pollResponse()
             if (dnsResponse != null) {
-                writeDnsResponse(dnsResponse)
+                // 取出到写 TUN 之间可能插进一次 reset (断开/重连): 旧会话的应答不得投给新 TUN。
+                // 代际复核在短锁内, TUN 写留在锁外 (writeBlocking 队列满时最长等 10s)。
+                if (dnsInterceptor.acceptForDelivery(dnsResponse)) {
+                    writeDnsResponse(dnsResponse)
+                }
             } else {
                 delay(10)
             }
@@ -358,9 +372,14 @@ internal fun VpnController.startTunWriter() {
             addLog("TUN 写出口未建立: 输出流为空", LogLevel.WARNING)
             return
         }
+    // O1: connect 先 resetSessionState() 发布代际, 之后才建出口; 同一会话内重建接口
+    // (rebuildTunInterfaceInternal) 不推进代际, 新出口拿到同一个标签, 旧应答仍可投递。
+    // 标签只在这里取样一次, 出口生命周期内不可变 (attach 也只能一次)。
+    val sessionTag = dnsSessionGeneration.get()
     tunWriter =
         TunWriter(
             capacity = resource.limits.limits.tunQueueMax,
+            sessionTag = sessionTag,
             onWritten = { size ->
                 bytesDownCounter.addAndGet(size.toLong())
                 packetsSentCounter.incrementAndGet()
@@ -414,6 +433,38 @@ internal fun VpnController.writePacketToTun(data: ByteArray): Boolean {
     }
     return writer.writeBlocking(data)
 }
+
+/**
+ * 带会话代际的 TUN 写 (DNS 应答专用, 与 [writePacketToTun] 并列)。
+ *
+ * 只投给"创建时同代际"的写出口: 出口的 `sessionTag` 在 [startTunWriter] 创建时取样且不可变,
+ * 因此本函数不需要任何锁, 也不存在"检查完又被换出口"的窗口。代际不符时 [TunWriter] 直接拒绝
+ * (不入队、不写 TUN、只计它自己的 tagRejected), 这里也**不**计 TUN 写失败 —— 那不是数据面故障。
+ */
+internal fun VpnController.writePacketToTunTagged(
+    data: ByteArray,
+    tag: Long,
+): Boolean {
+    val writer = tunWriter
+    if (writer == null) {
+        StageCounters.onTunWrite(success = false)
+        return false
+    }
+    return writer.writeBlockingTagged(data, tag)
+}
+
+/**
+ * DNS 旁路回程的写出口 (与 DNS 应答共用 [writePacketToTunTagged] 的同一条带标签路径)。
+ *
+ * 标签 = 进入旁路转发时捕获的 DNS 会话代际 ([dnsSessionGeneration])。出口的 `sessionTag` 在
+ * [startTunWriter] 创建时从同一个进程级代际取样且不可变, 所以标签比对的是**写入对象自身的
+ * 身份**: 即便 [VpnPacketRouting] 的既有代际复核通过之后、真正入队之前插进一次 reset + 换出口,
+ * 旧包也只会被新出口拒绝 (不入队、计 `tagRejected`), 结构上不可能写进新会话的 TUN。
+ */
+internal fun VpnController.writeBypassDnsResponseTagged(
+    data: ByteArray,
+    tag: Long,
+): Boolean = writePacketToTunTagged(data, tag)
 
 /**
  * 连接清理循环 - 定期清理过期的 TCP/UDP 连接

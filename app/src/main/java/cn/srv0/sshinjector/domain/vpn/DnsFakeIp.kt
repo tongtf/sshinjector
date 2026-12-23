@@ -115,23 +115,14 @@ internal fun DnsInterceptor.applyMapLimits(
             realMapCapacity = real
         }
         dnsCacheCapacity = cache
-        if (dnsCache.size > cache) {
-            val iter = dnsCache.entries.iterator()
-            var removed = 0
-            // 超出量必须在循环前一次算出: 每轮 remove 都在缩小 dnsCache.size,
-            // 写进循环条件等于每删一条就把目标减一 (n=10, c=4 只删 3 条停在 7)。
-            val toRemove = dnsCache.size - cache
-            while (iter.hasNext() && removed < toRemove) {
-                iter.next()
-                iter.remove()
-                removed++
-            }
-        }
+        // 与 cacheDns 共用同一套裁剪语义: 过期条目优先清, 其余按 LRU, 精确压到 cache。
+        // (旧实现在这里只按 CHM 迭代顺序删前缀, 过期条目与热条目同等对待。)
+        dnsCache.trimToCapacity(cache, System.currentTimeMillis())
     }
 }
 
 /**
- * 宽限期满才真正摘除映射。由 30s cleanupScheduler 调用; 单测直接调用本函数。
+ * 宽限期满才真正摘除映射。由 30s 维护任务 (DnsInterceptor.runHousekeeping) 调用; 单测直接调用本函数。
  *
  * **登记与删除同属本函数** (别在别处直接 `ipToDomain.remove`, 否则 `pendingFakeIpRelease`
  * 里会留下悬空项)。删除必须用**两参** `remove(ip, deadline)`: 宽限期内新连接复用同一张

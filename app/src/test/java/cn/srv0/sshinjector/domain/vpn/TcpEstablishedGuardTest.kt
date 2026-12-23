@@ -1,12 +1,12 @@
 package cn.srv0.sshinjector.domain.vpn
 
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import cn.srv0.sshinjector.testing.TcpStateMachineFixture
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.mockito.kotlin.mock
 import java.net.InetAddress
 import java.nio.channels.SocketChannel
 
@@ -24,17 +24,21 @@ import java.nio.channels.SocketChannel
  * 临界区由生产实现内部保证 —— 本用例验证的是**行为结果**, 不验证锁的形状。
  */
 class TcpEstablishedGuardTest {
+    private val fixture = TcpStateMachineFixture()
     private val clientIp = InetAddress.getByName("10.0.0.2")
     private val fakeIp = InetAddress.getByName("198.18.0.7")
     private val realIp = InetAddress.getByName("93.184.216.34")
 
-    private fun newStateMachine(): TcpStateMachine =
-        TcpStateMachine(
-            mock<TunnelManager>(),
-            { null },
-            PacketStats(),
-            SshIoDispatcher(),
-        )
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
+
+    /**
+     * 本用例只检查 `markEstablished` 的纯行为, 不涉及 TUN 写出: `tunSink = null` 保持原装配的
+     * `tunWriterProvider = { null }`。dispatcher 由夹具自建, 随 [tearDown] 的 `close()` 关闭。
+     */
+    private fun newStateMachine(): TcpStateMachine = fixture.newStateMachine(tunSink = null)
 
     private fun conn(
         id: Long,

@@ -109,6 +109,74 @@ class StatusDisplayTest {
     }
 
     @Test
+    fun `resolver call count per state`() {
+        // 只数"步骤文案"的解析次数: Disconnecting 丢弃步骤文案、Disconnected 无步骤, 都必须是 0 次;
+        // 会展示步骤的分支恰好 1 次。
+        fun stepCalls(state: VpnState): Int {
+            val resolver = RecordingResolver()
+            StatusDisplay.build(state, resolver)
+            return state.failedStep?.let { step -> resolver.calls.count { it == step.labelRes } } ?: 0
+        }
+
+        assertEquals(
+            "Disconnecting 不得解析步骤文案",
+            0,
+            stepCalls(VpnState(status = VpnState.VpnStatus.Disconnecting, failedStep = HealthStep.TUN)),
+        )
+        assertEquals(0, stepCalls(VpnState()))
+        assertEquals(1, stepCalls(VpnState(status = VpnState.VpnStatus.Connected, failedStep = HealthStep.DNS)))
+        assertEquals(1, stepCalls(VpnState(status = VpnState.VpnStatus.Connecting, failedStep = HealthStep.SSH)))
+        assertEquals(1, stepCalls(VpnState(status = VpnState.VpnStatus.Failed, failedStep = HealthStep.REMOTE)))
+        assertEquals(1, stepCalls(VpnState(status = VpnState.VpnStatus.Disconnected, failedStep = HealthStep.TUN)))
+    }
+
+    @Test
+    fun `disconnecting with a failed step keeps the plain label`() {
+        val resolver = RecordingResolver()
+        assertEquals(
+            "disconnecting",
+            StatusDisplay.build(
+                VpnState(status = VpnState.VpnStatus.Disconnecting, failedStep = HealthStep.PROXY),
+                resolver,
+            ),
+        )
+        assertEquals(listOf(R.string.status_disconnecting), resolver.calls)
+    }
+
+    @Test
+    fun `disconnected with a failed step keeps the step attribution`() {
+        val resolver = RecordingResolver()
+        assertEquals(
+            "failedStep:health:DNS",
+            StatusDisplay.build(
+                VpnState(status = VpnState.VpnStatus.Disconnected, failedStep = HealthStep.DNS),
+                resolver,
+            ),
+        )
+        assertEquals(listOf(HealthStep.DNS.labelRes, R.string.status_failed_step), resolver.calls)
+    }
+
+    @Test
+    fun `a side effecting resolver proves the discarded step is never invoked`() {
+        val resolved = mutableListOf<Int>()
+        val resolver: (Int) -> String = { id ->
+            resolved += id
+            if (id == HealthStep.TUN.labelRes) {
+                throw AssertionError("Disconnecting 不得解析步骤文案")
+            }
+            statusLabels[id] ?: throw AssertionError("未预期的 R.string id 0x${Integer.toHexString(id)}")
+        }
+        assertEquals(
+            "disconnecting",
+            StatusDisplay.build(
+                VpnState(status = VpnState.VpnStatus.Disconnecting, failedStep = HealthStep.TUN),
+                resolver,
+            ),
+        )
+        assertEquals(listOf(R.string.status_disconnecting), resolved)
+    }
+
+    @Test
     fun `every health step resolves through its label resource`() {
         HealthStep.entries.forEach { step ->
             assertNotEquals("HealthStep.${step.name} 必须有 labelRes", 0, step.labelRes)

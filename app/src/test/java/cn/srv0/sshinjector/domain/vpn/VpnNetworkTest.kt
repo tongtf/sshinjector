@@ -142,4 +142,50 @@ class VpnNetworkTest {
         assertFalse("相邻网段 10.0.1.2 不得命中", CidrRoute.matches(ip("10.0.1.2"), route))
         assertFalse("TUN 地址不得落在假 IP 段", VpnNetwork.isFakeIp(tun))
     }
+
+    /** TUN 自身地址与网关是 VPN 拓扑地址, 不属于任何假 IP 段 (字节形与字符串形都不许命中)。 */
+    @Test
+    fun `tun addresses are never in the fake ip pools`() {
+        for (literal in listOf(VpnNetwork.TUN_IP, VpnNetwork.TUN_GATEWAY)) {
+            assertFalse("$literal 不得被字节形判为假 IP", VpnNetwork.isFakeIp(ip(literal)))
+            assertFalse("$literal 不得被字符串形判为假 IP", VpnNetwork.isFakeHost(literal))
+        }
+    }
+
+    /**
+     * IPv6 网关 fd00::1 与假 IPv6 分配池 fd00::2+ 同属 fd00::/8, 所以 [VpnNetwork.isFakeIp] 对网关也返回 true。
+     *
+     * 这是判据的已知歧义, 不是故障: 网关是 TUN 的 on-link 邻居地址 (Icmpv6Responder 必须对它回 NA),
+     * **永远不会作为 connect 的目标出现**, 而分配池从 fd00::2 起步, 网关地址不会被分配出去。
+     * 两侧任一变化 (网关移出 fd00::/8, 或池基址下探到 fd00::1) 都必须显式确认, 本用例会先红。
+     */
+    @Test
+    fun `ipv6 gateway is inside the fake ip range while the allocation pool starts after it`() {
+        val gateway = ip(VpnNetwork.IPV6_GATEWAY)
+        assertTrue("网关在 fd00::/8 内 → 字节形必然命中 (已知歧义)", VpnNetwork.isFakeIp(gateway))
+        assertTrue("字符串形与字节形一致", VpnNetwork.isFakeHost(VpnNetwork.IPV6_GATEWAY))
+        assertEquals("假 IPv6 分配池基址必须是 2 (fd00::2), 不能是网关", 2, DnsInterceptor.FAKE_IPV6_BASE)
+        assertNotEquals("网关不是第一个可分配地址", gateway, ip("fd00::2"))
+    }
+
+    /**
+     * fd00::/8 的边界字面量: 字符串形快判与字节形判据必须给出同一结论。
+     *
+     * 唯一例外是 IPv4-mapped 形态 (`::ffff:198.18.0.1`): [InetAddress] 把它还原成 IPv4,
+     * 字节形因此命中 198.18.0.0/15; 字符串形是零分配前缀比较, 不拆包。该例外下面单独钉住,
+     * 哪天字符串形也能拆 mapped 形态, 这里会失败并提示更新判据。
+     */
+    @Test
+    fun `ipv6 boundary literals keep host and byte forms in agreement`() {
+        val literals = listOf("fd00::", "fd00::2", "fdff:ffff::", "fcff:ffff::", "fe00::")
+        for (literal in literals) {
+            assertEquals(
+                "$literal: 字符串形与字节形不一致",
+                VpnNetwork.isFakeIp(ip(literal)),
+                VpnNetwork.isFakeHost(literal),
+            )
+        }
+        assertTrue("mapped 形态: 字节形按还原后的 IPv4 命中", VpnNetwork.isFakeIp(ip("::ffff:198.18.0.1")))
+        assertFalse("mapped 形态: 字符串形不拆包, 这是已文档化的唯一例外", VpnNetwork.isFakeHost("::ffff:198.18.0.1"))
+    }
 }

@@ -1,27 +1,23 @@
 package cn.srv0.sshinjector.ui.screen.keymanager
 
 import android.content.Context
-import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.data.remote.ssh.KeyKind
 import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
 import cn.srv0.sshinjector.testing.MainDispatcherRule
+import cn.srv0.sshinjector.testing.awaitChannelValue
+import cn.srv0.sshinjector.testing.awaitDeferred
+import cn.srv0.sshinjector.testing.awaitState
+import cn.srv0.sshinjector.testing.cancelAndDrain
 import cn.srv0.sshinjector.ui.component.UiMessage
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -123,7 +119,7 @@ class KeyManagerViewModelTest {
             try {
                 vm.refresh()
 
-                val rows = vm.awaitKeys { it.size == 3 }
+                val rows = awaitState(vm.keys, timeoutMs = AWAIT_TIMEOUT_MS, description = "密钥列表 3 行") { it.size == 3 }
 
                 assertEquals(
                     "顺序 = listKeyAliases 的返回顺序 (keystore 在前, 导入文件在后, 非前缀别名被滤掉)",
@@ -135,10 +131,14 @@ class KeyManagerViewModelTest {
                     rows[0],
                 )
                 assertEquals(KeyKind.IMPORTED_PRIVATE, rows[1].kind)
-                vm.awaitActive { it?.alias == "alpha" }
+                awaitState(
+                    vm.activeKey,
+                    timeoutMs = AWAIT_TIMEOUT_MS,
+                    description = "首次加载选中 alpha",
+                ) { it?.alias == "alpha" }
                 assertEquals("首次加载选中第一把密钥", "alpha", vm.activeKey.value?.alias)
             } finally {
-                vm.cancelAndDrain()
+                vm.cancelAndDrain(AWAIT_TIMEOUT_MS)
             }
         }
 
@@ -153,13 +153,22 @@ class KeyManagerViewModelTest {
             try {
                 vm.refresh()
 
-                val rows = vm.awaitKeys { it.size == 2 }
+                val rows =
+                    awaitState(
+                        vm.keys,
+                        timeoutMs = AWAIT_TIMEOUT_MS,
+                        description = "坏密钥跳过后 2 行",
+                    ) { it.size == 2 }
 
                 assertEquals("坏密钥只丢自己, 其余行照常加载", listOf("alpha", "gamma"), rows.map { it.alias })
-                vm.awaitActive { it?.alias == "alpha" }
+                awaitState(
+                    vm.activeKey,
+                    timeoutMs = AWAIT_TIMEOUT_MS,
+                    description = "当前密钥不落在被跳过的条目",
+                ) { it?.alias == "alpha" }
                 assertEquals("当前密钥不得落到被跳过的条目", "alpha", vm.activeKey.value?.alias)
             } finally {
-                vm.cancelAndDrain()
+                vm.cancelAndDrain(AWAIT_TIMEOUT_MS)
             }
         }
 
@@ -171,18 +180,18 @@ class KeyManagerViewModelTest {
             val vm = newViewModel()
             try {
                 vm.refresh()
-                vm.awaitKeys { it.size == 1 }
+                awaitState(vm.keys, timeoutMs = AWAIT_TIMEOUT_MS, description = "初载 1 行") { it.size == 1 }
 
                 whenever(keyStoreMock.aliases()).thenThrow(IllegalStateException("keystore unavailable"))
                 vm.refresh()
 
                 assertEquals(
                     UiMessage.Res(R.string.key_error_load, listOf("keystore unavailable")),
-                    awaitError(),
+                    awaitChannelValue(errors, timeoutMs = AWAIT_TIMEOUT_MS, description = "列表加载失败的错误消息"),
                 )
                 assertEquals("失败不得清空旧列表", listOf("alpha"), vm.keys.value.map { it.alias })
             } finally {
-                vm.cancelAndDrain()
+                vm.cancelAndDrain(AWAIT_TIMEOUT_MS)
             }
         }
 
@@ -198,15 +207,19 @@ class KeyManagerViewModelTest {
             val vm = newViewModel()
             try {
                 vm.refresh()
-                vm.awaitKeys { it.size == 2 }
+                awaitState(vm.keys, timeoutMs = AWAIT_TIMEOUT_MS, description = "初载 2 行") { it.size == 2 }
 
                 vm.selectKey("gamma")
                 assertEquals("手动选择生效", "gamma", vm.activeKey.value?.alias)
 
                 aliases = listOf("ssh_key_alpha")
                 vm.refresh()
-                vm.awaitKeys { it.size == 1 }
-                vm.awaitActive { it?.alias == "alpha" }
+                awaitState(vm.keys, timeoutMs = AWAIT_TIMEOUT_MS, description = "选中项删除后 1 行") { it.size == 1 }
+                awaitState(
+                    vm.activeKey,
+                    timeoutMs = AWAIT_TIMEOUT_MS,
+                    description = "当前密钥回落到 alpha",
+                ) { it?.alias == "alpha" }
                 assertEquals("选中项被删除后回落到第一把", "alpha", vm.activeKey.value?.alias)
 
                 vm.selectKey("missing")
@@ -214,12 +227,16 @@ class KeyManagerViewModelTest {
 
                 aliases = emptyList()
                 vm.refresh()
-                vm.awaitKeys { it.isEmpty() }
-                vm.awaitActive { it == null }
+                awaitState(vm.keys, timeoutMs = AWAIT_TIMEOUT_MS, description = "列表清空") { it.isEmpty() }
+                awaitState(
+                    vm.activeKey,
+                    timeoutMs = AWAIT_TIMEOUT_MS,
+                    description = "列表为空时当前密钥为空",
+                ) { it == null }
                 assertTrue("空列表状态", vm.keys.value.isEmpty())
                 assertNull("空列表没有当前密钥", vm.activeKey.value)
             } finally {
-                vm.cancelAndDrain()
+                vm.cancelAndDrain(AWAIT_TIMEOUT_MS)
             }
         }
 
@@ -239,7 +256,7 @@ class KeyManagerViewModelTest {
             val vm = newViewModel()
             try {
                 vm.generateKeyPair("fresh", SshKeyManager.ALG_ECDSA_P384, requireBiometric = false)
-                awaitSuccess()
+                awaitChannelValue(successes, timeoutMs = AWAIT_TIMEOUT_MS, description = "生成成功的信号")
 
                 // requireBiometric=false, 但全局生物识别开关是开的 → OR 后必须传 true
                 verify(keyManager).generateKeyPair("fresh", SshKeyManager.ALG_ECDSA_P384, true)
@@ -250,11 +267,11 @@ class KeyManagerViewModelTest {
 
                 assertEquals(
                     UiMessage.Res(R.string.key_error_generate, listOf("hsm busy")),
-                    awaitError(),
+                    awaitChannelValue(errors, timeoutMs = AWAIT_TIMEOUT_MS, description = "生成失败的错误消息"),
                 )
                 assertEquals("失败不得刷新列表", listOf("fresh"), vm.keys.value.map { it.alias })
             } finally {
-                vm.cancelAndDrain()
+                vm.cancelAndDrain(AWAIT_TIMEOUT_MS)
             }
         }
 
@@ -273,7 +290,7 @@ class KeyManagerViewModelTest {
             val vm = newViewModel()
             try {
                 vm.importPrivateKey("private", PEM, "secret")
-                awaitSuccess()
+                awaitChannelValue(successes, timeoutMs = AWAIT_TIMEOUT_MS, description = "导入私钥成功的信号")
 
                 verify(keyManager).importPrivateKey("private", PEM, "secret")
                 assertEquals(listOf("private"), vm.keys.value.map { it.alias })
@@ -284,7 +301,7 @@ class KeyManagerViewModelTest {
                 }
                 stubKey("public", publicKey = "ssh-rsa AAAA", kind = KeyKind.IMPORTED_PUBLIC)
                 vm.importPublicKey("public", "ssh-rsa AAAA")
-                awaitSuccess()
+                awaitChannelValue(successes, timeoutMs = AWAIT_TIMEOUT_MS, description = "导入公钥成功的信号")
 
                 verify(keyManager).importPublicKey("public", "ssh-rsa AAAA")
                 assertEquals(listOf("private", "public"), vm.keys.value.map { it.alias })
@@ -295,11 +312,11 @@ class KeyManagerViewModelTest {
 
                 assertEquals(
                     UiMessage.Res(R.string.key_error_import, listOf("无法解析私钥")),
-                    awaitError(),
+                    awaitChannelValue(errors, timeoutMs = AWAIT_TIMEOUT_MS, description = "导入失败的错误消息"),
                 )
                 assertEquals("导入失败不得刷新列表", listOf("private", "public"), vm.keys.value.map { it.alias })
             } finally {
-                vm.cancelAndDrain()
+                vm.cancelAndDrain(AWAIT_TIMEOUT_MS)
             }
         }
 
@@ -316,19 +333,26 @@ class KeyManagerViewModelTest {
             val vm = newViewModel()
             try {
                 vm.refresh()
-                vm.awaitKeys { it.size == 2 }
+                awaitState(vm.keys, timeoutMs = AWAIT_TIMEOUT_MS, description = "初载 2 行") { it.size == 2 }
 
-                assertTrue(awaitDeferred(vm.deleteKey("alpha")))
+                assertTrue(
+                    awaitDeferred(vm.deleteKey("alpha"), timeoutMs = AWAIT_TIMEOUT_MS, description = "删除 alpha 的结果"),
+                )
                 verify(keyManager).deleteKey("alpha")
                 assertEquals("删除成功后列表刷新", listOf("gamma"), vm.keys.value.map { it.alias })
 
                 whenever(keyManager.deleteKey("gamma")).thenThrow(IllegalStateException("locked key"))
 
-                assertFalse(awaitDeferred(vm.deleteKey("gamma")))
-                assertEquals(UiMessage.Res(R.string.key_error_delete, listOf("locked key")), awaitError())
+                assertFalse(
+                    awaitDeferred(vm.deleteKey("gamma"), timeoutMs = AWAIT_TIMEOUT_MS, description = "删除 gamma 的结果"),
+                )
+                assertEquals(
+                    UiMessage.Res(R.string.key_error_delete, listOf("locked key")),
+                    awaitChannelValue(errors, timeoutMs = AWAIT_TIMEOUT_MS, description = "删除失败的错误消息"),
+                )
                 assertEquals("失败不刷新, 列表保持原样", listOf("gamma"), vm.keys.value.map { it.alias })
             } finally {
-                vm.cancelAndDrain()
+                vm.cancelAndDrain(AWAIT_TIMEOUT_MS)
             }
         }
 
@@ -345,20 +369,27 @@ class KeyManagerViewModelTest {
             val vm = newViewModel()
             try {
                 vm.refresh()
-                vm.awaitKeys { it.size == 2 }
+                awaitState(vm.keys, timeoutMs = AWAIT_TIMEOUT_MS, description = "初载 2 行") { it.size == 2 }
 
-                assertTrue(awaitDeferred(vm.deleteAllKeys()))
+                assertTrue(
+                    awaitDeferred(vm.deleteAllKeys(), timeoutMs = AWAIT_TIMEOUT_MS, description = "全部删除成功的结果"),
+                )
                 verify(keyManager).deleteKey("alpha")
                 verify(keyManager).deleteKey("gamma")
-                vm.awaitKeys { it.isEmpty() }
+                awaitState(vm.keys, timeoutMs = AWAIT_TIMEOUT_MS, description = "全部删除后清空") { it.isEmpty() }
                 assertTrue("全部删除后列表为空", vm.keys.value.isEmpty())
 
                 whenever(keyStoreMock.aliases()).thenThrow(IllegalStateException("keystore gone"))
 
-                assertFalse(awaitDeferred(vm.deleteAllKeys()))
-                assertEquals(UiMessage.Res(R.string.key_error_delete, listOf("keystore gone")), awaitError())
+                assertFalse(
+                    awaitDeferred(vm.deleteAllKeys(), timeoutMs = AWAIT_TIMEOUT_MS, description = "全部删除失败的结果"),
+                )
+                assertEquals(
+                    UiMessage.Res(R.string.key_error_delete, listOf("keystore gone")),
+                    awaitChannelValue(errors, timeoutMs = AWAIT_TIMEOUT_MS, description = "全部删除失败的错误消息"),
+                )
             } finally {
-                vm.cancelAndDrain()
+                vm.cancelAndDrain(AWAIT_TIMEOUT_MS)
             }
         }
 
@@ -395,42 +426,6 @@ class KeyManagerViewModelTest {
             vm.success.collect { successes.send(it) }
         }
         return vm
-    }
-
-    private suspend fun KeyManagerViewModel.awaitKeys(predicate: (List<KeyInfo>) -> Boolean): List<KeyInfo> =
-        withContext(Dispatchers.Default) {
-            withTimeout(AWAIT_TIMEOUT_MS) { keys.first(predicate) }
-        }
-
-    /** keys 与 activeKey 是两次独立的 StateFlow 发射, 断言 activeKey 前必须单独等它落定。 */
-    private suspend fun KeyManagerViewModel.awaitActive(predicate: (KeyInfo?) -> Boolean): KeyInfo? =
-        withContext(Dispatchers.Default) {
-            withTimeout(AWAIT_TIMEOUT_MS) { activeKey.first(predicate) }
-        }
-
-    private suspend fun awaitError(): UiMessage =
-        withContext(Dispatchers.Default) {
-            withTimeout(AWAIT_TIMEOUT_MS) { errors.receive() }
-        }
-
-    private suspend fun awaitSuccess() {
-        withContext(Dispatchers.Default) {
-            withTimeout(AWAIT_TIMEOUT_MS) { successes.receive() }
-        }
-    }
-
-    private suspend fun <T> awaitDeferred(deferred: Deferred<T>): T =
-        withContext(Dispatchers.Default) {
-            withTimeout(AWAIT_TIMEOUT_MS) { deferred.await() }
-        }
-
-    /** 取消 ViewModel 作用域并等收尾 (在途续体不能跑到下个用例的 resetMain 之后)。 */
-    private suspend fun KeyManagerViewModel.cancelAndDrain() {
-        viewModelScope.cancel()
-        val job = viewModelScope.coroutineContext[Job] ?: return
-        withContext(Dispatchers.Default) {
-            withTimeout(AWAIT_TIMEOUT_MS) { job.join() }
-        }
     }
 
     private companion object {

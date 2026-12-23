@@ -1,41 +1,43 @@
 package cn.srv0.sshinjector
 
-import android.content.Context
-import cn.srv0.sshinjector.data.local.AdBlockManager
-import cn.srv0.sshinjector.data.local.DomainListManager
+import cn.srv0.sshinjector.data.remote.ssh.HostKeyTrustCoordinator
+import cn.srv0.sshinjector.data.remote.ssh.HostKeyTrustGate
+import cn.srv0.sshinjector.data.remote.ssh.HostKeyTrustOutcome
+import cn.srv0.sshinjector.data.remote.ssh.HostKeyTrustUi
 import cn.srv0.sshinjector.domain.model.ConnectStage
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.VpnState
 import cn.srv0.sshinjector.domain.obs.AppMetrics
-import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
-import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.usecase.VpnSettingsStore
-import cn.srv0.sshinjector.domain.vpn.AdBlocker
+import cn.srv0.sshinjector.domain.usecase.reconcilerJobCount
 import cn.srv0.sshinjector.domain.vpn.AppCategoryClassifier
-import cn.srv0.sshinjector.domain.vpn.AppIdentity
 import cn.srv0.sshinjector.domain.vpn.AppUsageStore
 import cn.srv0.sshinjector.domain.vpn.ConnectionBudgetHolder
 import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
-import cn.srv0.sshinjector.domain.vpn.DomainStatsStore
+import cn.srv0.sshinjector.domain.vpn.HostKeyPresentation
 import cn.srv0.sshinjector.domain.vpn.PacketProcessor
 import cn.srv0.sshinjector.domain.vpn.ResourceArbiter
 import cn.srv0.sshinjector.domain.vpn.ResourceContext
 import cn.srv0.sshinjector.domain.vpn.ResourceLimits
-import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
-import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
 import cn.srv0.sshinjector.domain.vpn.getStats
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshot
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
 import cn.srv0.sshinjector.domain.vpn.seedPendingQueryForTest
 import cn.srv0.sshinjector.domain.vpn.sessionGenerationForTest
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
-import kotlinx.coroutines.flow.MutableStateFlow
+import cn.srv0.sshinjector.testing.VpnControllerFixture
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -59,6 +61,7 @@ import org.mockito.kotlin.whenever
  */
 class VpnControllerLifecycleTest {
     private val order = mutableListOf<String>()
+    private val controllerFixture = VpnControllerFixture()
     private lateinit var tunnelManager: TunnelManager
     private lateinit var dnsInterceptor: DnsInterceptor
 
@@ -70,10 +73,14 @@ class VpnControllerLifecycleTest {
 
     @After
     fun tearDown() {
+        controllerFixture.close()
         AppMetrics.resetSession()
     }
 
-    private suspend fun newController(stopTunnelsThrows: Boolean = false): VpnController {
+    private suspend fun newController(
+        stopTunnelsThrows: Boolean = false,
+        hostKeyTrustGate: HostKeyTrustGate? = null,
+    ): VpnController {
         val usage =
             mock<AppUsageStore>().also {
                 whenever(it.flush()).thenAnswer {
@@ -130,29 +137,17 @@ class VpnControllerLifecycleTest {
                     Unit
                 }
             }
-        val proxyExitRepository =
-            mock<ProxyExitRepository>().also {
-                whenever(it.allExitsFlow).thenReturn(MutableStateFlow<List<ProxyExit>>(emptyList()))
-            }
         dnsInterceptor = DnsInterceptor()
 
-        return VpnController(
+        return controllerFixture.newController(
             tunnelManager = tunnelManager,
             packetProcessor = packetProcessor,
             dnsInterceptor = dnsInterceptor,
-            adBlocker = mock<AdBlocker>(),
             settingsDataStore = settingsDataStore,
-            domainListManager = mock<DomainListManager>(),
-            adBlockManager = mock<AdBlockManager>(),
             connectionBudgetHolder = budgetHolder,
-            serverRepository = mock<ServerRepository>(),
             routingTableStore = routingTableStore,
-            proxyExitRepository = proxyExitRepository,
-            domainStats = mock<DomainStatsStore>(),
-            sshIoDispatcher = mock<SshIoDispatcher>(),
-            appIdentity = mock<AppIdentity>(),
-            context = mock<Context>(),
             resource = resource,
+            hostKeyTrustGate = hostKeyTrustGate,
         )
     }
 
@@ -220,6 +215,31 @@ class VpnControllerLifecycleTest {
             )
         }
 
+    // ---- 主机密钥首次信任的 UI 桥 (VpnController 门面) ----
+
+    @Test
+    fun `pending host key trust is exposed and cancelled through the controller`() =
+        runBlocking {
+            lateinit var gate: HostKeyTrustGate
+            val coordinator =
+                HostKeyTrustCoordinator(HostKeyTrustUi { presentation -> gate.confirm(presentation) })
+            gate = HostKeyTrustGate { coordinator }
+            // 闸门默认不可见 (fail closed): 本用例验证的是门面暴露与取消, 先按 MainActivity onStart 打开。
+            gate.setUiAvailable(true)
+            val controller = newController(hostKeyTrustGate = gate)
+            val presentation = HostKeyPresentation("h.example", 2222, "ssh-ed25519", "SHA256:aaaa")
+
+            val request = async(Dispatchers.Default) { coordinator.request(presentation) }
+            val pending = withTimeout(5_000L) { gate.pending.filterNotNull().first() }
+            assertEquals("门面必须直接暴露闸门的 pending", pending, controller.pendingHostKeyTrust.value)
+
+            // 断开路径在等 connectMutex 之前调它: 等待中的确认必须立刻以取消收尾
+            controller.cancelPendingHostKeyTrust()
+
+            assertEquals(HostKeyTrustOutcome.Cancelled(presentation), request.await())
+            assertNull(controller.pendingHostKeyTrust.value)
+        }
+
     // ---- connect() 的失败路径 (同一套假协作者, 隧道启动直接失败) ----
 
     private val server =
@@ -262,5 +282,35 @@ class VpnControllerLifecycleTest {
             assertTrue("必须明确告知已在运行: $message", message.contains("already running"))
             verify(tunnelManager, never()).startExit(any(), any(), any(), any(), any())
             Unit
+        }
+
+    // ---- 出口对账 scope (刻意进程级, 不随会话取消; 见 VpnController.reconcilerScope) ----
+
+    @Test
+    fun `reconciler scope job count stays bounded across connect and disconnect cycles`() =
+        runBlocking {
+            val controller = newController()
+            // init 起的那条出口对账 collector 是唯一常驻子任务 (允许它存在)
+            assertEquals("对账 collector 必须恰好一条", 1, controller.reconcilerJobCount())
+
+            repeat(5) { cycle ->
+                controller.markRunningForTest()
+                controller.disconnect()
+                assertEquals(
+                    "第 ${cycle + 1} 轮 disconnect 后对账 scope 不得增长",
+                    1,
+                    controller.reconcilerJobCount(),
+                )
+            }
+
+            // connect 的失败路径同样只碰会话 scope, 不得往对账 scope 里塞任务
+            repeat(3) { cycle ->
+                controller.connect(server)
+                assertEquals(
+                    "第 ${cycle + 1} 次失败连接后对账 scope 不得增长",
+                    1,
+                    controller.reconcilerJobCount(),
+                )
+            }
         }
 }

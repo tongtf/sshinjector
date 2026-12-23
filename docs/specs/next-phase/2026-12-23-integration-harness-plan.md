@@ -8,7 +8,9 @@
 
 | 事实 | 出处 |
 |---|---|
-| 单测 1258 用例 / 160 文件, 纯执行时间约 **15.5s** (本地 XML 合计, 2026-12-23) | `app/build/test-results/testDebugUnitTest/*.xml` |
+| 单测 **1668 用例** (上次官方运行; 旧的 1258 用例 / 160 文件口径已过期) | `scripts/test-baseline.json` (`min_tests`), CI `scripts/check_test_baseline.py` |
+| 单测静态 `@Test` 计数 (grep, 2026-12-23): **2112 处 / 236 文件** (含 1 处 KDoc 示例, 实际标注 2111 个 / 235 文件) — 只是静态标注数, **不是执行结果** | `app/src/test/**/*.kt` |
+| 单测纯执行时间: **15.5s 已过期 (未知)** — 那是旧运行 (1258 用例) 的本地 XML 合计, 下次官方运行前不作为基线 | 旧 `app/build/test-results/testDebugUnitTest/*.xml` |
 | 测试任务在 CI 里只是 `lint-and-test` 的一个 step; androidTest 只 `assembleDebugAndroidTest` | `.github/workflows/ci.yml:84-90` |
 | 无 Robolectric; `android.jar` stub 靠 `isReturnDefaultValues = true` 返回默认值 | `app/build.gradle.kts:25-29` |
 | 测试依赖只有 JUnit4 / coroutines-test / mockito-kotlin / sqlite-jdbc; Compose UI test 只在 androidTest | `app/build.gradle.kts:205-217` |
@@ -40,7 +42,7 @@
 
 - 本项目最难、最容易回归的部分 (回程闸门、背压、假 IP 生命周期、上行 flush 顺序、关闭语义)
   全在 JVM 内可确定性复现, 已有 20+ 个测试文件这样做; harness 只是把重复夹具收成一份。
-- 1258 用例 15.5s, 而 B 会让**整个**测试任务变慢 (资源合并 + 每类启动), 收益却集中在少数 UI 资源用例上。
+- 1668 用例 (旧 15.5s 已过期, 现未知), 而 B 会让**整个**测试任务变慢 (资源合并 + 每类启动), 收益却集中在少数 UI 资源用例上。
 - 没有一类现网缺陷是"只有 Robolectric 才抓得到": 近年真机问题都是时序/并发/远端行为,
   由真机日志 + 数据面快照定位, 已有对应 JVM 用例或验收清单。
 - 锁定的约束 (只编译 androidTest、无 emulator) 直接排除 C 的 instrumented 形态和 F;
@@ -141,8 +143,8 @@ app/src/test/java/cn/srv0/sshinjector/testing/
 
 **验收 (本轮 harness 落地):**
 
-- [ ] `./gradlew testDebugUnitTest` 全绿, 用例数 ≥ 1258 (只增不减);
-- [ ] 全量测试执行时间增幅 ≤ **2s** (对比 §0 的 15.5s), 单条新集成用例 ≤ **5s**, 硬上限 60s;
+- [ ] `./gradlew testDebugUnitTest` 全绿, 用例数 ≥ 1668 (只增不减);
+- [ ] 全量测试执行时间增幅 ≤ **2s** (对比 §0: 15.5s 已过期, 现未知), 单条新集成用例 ≤ **5s**, 硬上限 60s;
 - [ ] 无新增依赖; `assembleDebugAndroidTest` 不受影响;
 - [ ] 新 harness 每个替身都有自测 (或由首批集成用例间接覆盖), 不留死代码;
 - [ ] 所有等待有界 (`Wait.kt`), 无 `Thread.sleep`, 无 `while (...) yield()` 无界自旋;
@@ -155,7 +157,7 @@ app/src/test/java/cn/srv0/sshinjector/testing/
 |---|---|
 | CI 新增 job / 分钟 | **0** (复用 `testDebugUnitTest`) |
 | 测试依赖新增 | **0** |
-| 单测总时长 | ≤ 20s (现 15.5s) |
+| 单测总时长 | ≤ 20s (旧 15.5s 已过期, 现未知) |
 | 单条集成用例 | ≤ 5s, 硬上限 60s (`Timeout` 规则或 latch deadline) |
 | `lint-and-test` job 总时长 | 不超现有 30min 上限 (当前远低于) |
 | 若未来引入 Robolectric | 额外 ≤ 4min CI + ≤ 300MB 缓存, 超预算则回退 |
@@ -170,3 +172,39 @@ app/src/test/java/cn/srv0/sshinjector/testing/
   `scripts/check_coverage.py` 的包级 ratchet 更新; **只允许因口径变化 `--update`**,
   单纯下降必须先补用例。
 - **约束复核**: 本计划不新增 CI job、不恢复 emulator、不改变"PR 只编译 androidTest"的现状。
+
+## Adoption status (2026-12-23)
+
+**Helpers now available** (`app/src/test/java/cn/srv0/sshinjector/testing/`):
+- `MainDispatcherRule`: `scheduler`、`advanceUntilIdle()`、`runRuleTest(timeout = 60.seconds) { }` (等价 `runTest(testDispatcher, timeout)`; `timeout` 是墙钟看门狗, 不是虚拟时间预算)、companion `unconfined()`;
+- `Wait`: 阻塞 `awaitUntil`/`awaitUntilLazy`/`awaitCount`/`awaitLatch`/`awaitNever` (有界反向等待), 挂起 `awaitValue`/`awaitValueLazy`; 懒描述只在超时求值;
+- `TestScopeWait.awaitMainQueueUntil`: 每次采样先 `runCurrent()`, 不 `advanceUntilIdle`;
+- `ViewModelTestSupport`: `awaitState` / `cancelAndDrain` / `awaitChannelValue` / `awaitDeferred` (按真实时钟计时, 超时带描述);
+- `FakeTunSink`: 捕获 (`packets()`/`text()`/`packetCount`, 可 `copyOnCapture`)、`acceptWrites`、仅批量 `failBatchWrites` (TcpWindowGateTest 已用)、逐包 `failWritesWhen` (只作用于非阻塞 `write`; TcpCloseBannerTest 已用)、`gateBlockingWrites()`/`releaseBlockingWrites()`/`blockingWriteEntered`、计数 `writeAttempts`(`writeCalls` 旧名)/`blockingWriteCalls`/`failedWrites`/`batchAttempts`/`failedBatches`/`dropped`/`gateTimeouts`;
+- `FakeTunnelChannel`: `sessionId`/`transportAlive`、`connectResult`/`connectThrows`、`gateConnect`/`releaseConnect`、`feed`/`closeInput`/`loseSession`、`failWrites`、`writtenText()`, 计数 `connectCalls`/`disconnectCalls`/`connectTimeouts`/`connectGateTimeouts`;
+- `TcpStateMachineFixture` / `VpnControllerFixture` (同一文件, 各自 `close()` 清理): 前者支持 `tunWriterProvider` (运行中换 TUN sink)、`stubExit`/`stubExits`、`stubExitsState`、`stubActiveOrFallback`; 刻意不提供 Mockito verify 便捷方法 (直接对 `tunnelManager` verify);
+- 共享 `FakeSocksServer`/`FakeSocksPlugin` (仍在 `domain/vpn/FakeTunnelFixtures.kt`): 多连接 SOCKS5、`beforeConnectReply`/`bannerThenClose`/`stallConnectReply`/`releaseConnectReply`、`awaitConnect`、`received()`、tun/EOF 回调捕获、`registerTunCallbackThrows` (已由 `FakeTunnelFixturesSelfTest` 自测)、`removedPorts`.
+
+**Adopted pilots** (grep `import cn.srv0.sshinjector.testing.`; 49 个文件):
+- `MainDispatcherRule` (19): ServerRepositoryTest, KeyManagerViewModelTest, MultiExitRulesViewModelTest, MultiExitViewModelTest, ServerEditViewModelTest, ServerListViewModelTest, ServerWizardViewModelTest, DomainListSettingsViewModelTest, DomainStatsViewModelTest, LogViewModelTest, SettingsViewModelTest, SuggestionReviewViewModelTest, WhitelistViewModelTest, MainViewModelActionsTest, MainViewModelHostKeyTrustTest, MainViewModelNetworkTest, MainViewModelStateTest, ResourceProfileViewModelTest, AdBlockSettingsViewModelTest
+- `TcpStateMachineFixture` (11): MultiExitCallbackTest, TcpCloseBannerTest, TcpConnectionLifecycleTest, TcpDomainStatsTest, TcpEstablishedGuardTest, TcpExitSelectionTest, TcpLockWaitDiagnosticsTest, TcpPacketBuilderTest, TcpSocksHandshakeTest, TcpUplinkFlushTest, TcpWindowGateTest
+- `VpnControllerFixture` (6): VpnRoutePlannerTest, VpnSnapshotForceEmitTest, VpnTunIoFramingTest, VpnTunWriterWiringTest, VpnControllerLifecycleTest, TunnelManagerExitTest
+- `FakeTunnelChannel` (9): ConnectivityProberTest, Socks5AuthTest, Socks5ClientReadTest, Socks5ConnectWindowTest, Socks5EofFlushTest, Socks5RelayExitTest, Socks5ReplyRaceTest, Socks5TargetConnectorRejectTest, Socks5TrafficTotalsTest
+- `FakeTunSink` (7): TcpCloseBannerTest, TcpDomainStatsTest, TcpExitSelectionTest, TcpLockWaitDiagnosticsTest, TcpPacketBuilderTest, TcpUplinkFlushTest, TcpWindowGateTest
+- `awaitUntil` (17): AppUidResolverTest, ConnectivityProberTest, FakeTunnelFixturesSelfTest, MultiExitCallbackTest, Socks5AuthTest, Socks5ConnectWindowTest, Socks5EofFlushTest, Socks5TargetConnectorRejectTest, Socks5TrafficTotalsTest, TcpCloseBannerTest, TcpConnectionLifecycleTest, TcpDomainStatsTest, TcpExitSelectionTest, TcpWindowGateTest, TunWriterTest, VpnSnapshotForceEmitTest, VpnTunWriterWiringTest; `awaitCount` (3): Socks5AuthTest, Socks5RelayExitTest, Socks5TrafficTotalsTest; `awaitLatch`: Socks5TargetConnectorRejectTest; `awaitValue`: PacketProcessorDispatchTest; `awaitNever`: TcpCloseBannerTest, TcpWindowGateTest
+- `awaitState` (3): KeyManagerViewModelTest, DomainStatsViewModelTest, ResourceProfileViewModelTest; `cancelAndDrain` (7): KeyManagerViewModelTest, MultiExitViewModelTest, DomainStatsViewModelTest, MainViewModelActionsTest, MainViewModelHostKeyTrustTest, MainViewModelNetworkTest, ResourceProfileViewModelTest
+- `awaitMainQueueUntil` (2): MainViewModelActionsTest, MainViewModelNetworkTest; `awaitChannelValue` (2): TunnelManagerExitTest, KeyManagerViewModelTest; `awaitDeferred` (2): TunnelManagerExitTest, KeyManagerViewModelTest; `runRuleTest` (成员函数, 无 import, 3): ServerRepositoryTest, WhitelistViewModelTest, MainViewModelStateTest
+- Harness self-tests (6): HarnessSelfTest, WaitLazyDescriptionTest, WaitNegativeTest, TestScopeWaitTest, ViewModelTestSupportTest, TcpStateMachineFixtureSelfTest
+
+**Remaining gaps** (KDoc/grep 复核, 2026-12-23 刷新):
+- 只有自测、无生产用例: `stubExitsState`、`tunWriterProvider` 运行中切换、`awaitUntilLazy`/`awaitValueLazy`、`MainDispatcherRule.unconfined()`;
+- `TcpCloseBannerTest.SynAckAttemptSink` 是仅剩的本地包装 (`TunSink by delegate`, 10 行): 只保留 SYN-ACK 写尝试闩锁 —— `FakeTunSink` 有写尝试计数但没有可等待信号, 而 `failWritesWhen` 谓词契约要求无副作用, 不能在谓词里 `countDown`; 丢弃/捕获/阻塞写已全部委托 `FakeTunSink`;
+- `FakeSocksServer`/`FakeSocksPlugin` 仍在 `domain/vpn/` 而非 `testing/` (9 个文件引用, 含定义文件与两个自测; 注册失败开关已由 `FakeTunnelFixturesSelfTest` 覆盖);
+- `AppIconCache` 私有 object (`ui/screen/whitelist/AppIconCache.kt`) 仍无 JVM 测试 (只经 Compose 入口); `iconCacheKey` 已有 `AppIconCacheKeyTest`, 底层 `SingleFlightLruCache` 已有 `SingleFlightLruCacheTest`;
+- 5 个文件仍保留本地 `newStateMachine` 装配 (TcpConnectionLifecycleTest, TcpDomainStatsTest, TcpExitSelectionTest, TcpPacketBuilderTest, TcpUplinkFlushTest); TcpEstablishedGuardTest 里只是 `= fixture.newStateMachine(tunSink = null)` 的一行委托, 不算重复装配;
+- `Wait.kt` 仍无 TestScope 感知入口 (在 `TestScopeWait.kt`).
+
+**Recommended next adoptions** (priority order):
+1. `FakeSocksServer`/`FakeSocksPlugin` 迁入 `testing/`.
+2. 收敛 5 个本地 `newStateMachine`.
+3. `AppIconCache` 私有 object 的残余逻辑抽成可测纯函数并补 JVM 用例 (`iconCacheKey` 已覆盖).

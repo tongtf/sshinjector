@@ -1,6 +1,5 @@
 package cn.srv0.sshinjector.domain.usecase
 
-import android.content.Context
 import cn.srv0.sshinjector.domain.model.ProfileLimits
 import cn.srv0.sshinjector.domain.model.ResourceTier
 import cn.srv0.sshinjector.domain.obs.AppLogHub
@@ -12,12 +11,12 @@ import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
 import cn.srv0.sshinjector.domain.vpn.StageCounters
 import cn.srv0.sshinjector.domain.vpn.StageSignals
 import cn.srv0.sshinjector.domain.vpn.TunWriter
-import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
+import cn.srv0.sshinjector.domain.vpn.dnsSessionGeneration
 import cn.srv0.sshinjector.domain.vpn.offerDnsResponseForTest
-import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import cn.srv0.sshinjector.testing.VpnControllerFixture
+import cn.srv0.sshinjector.testing.awaitUntil
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -32,7 +31,6 @@ import org.junit.Test
 import org.mockito.kotlin.clearInvocations
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
-import org.mockito.kotlin.whenever
 import java.io.File
 import java.io.FileOutputStream
 import java.net.InetAddress
@@ -40,6 +38,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * N1-03: TUN 写出口与会话计数的**接线** (`VpnController.startTunWriter` / `writePacketToTun` /
@@ -53,13 +52,15 @@ import java.util.concurrent.TimeUnit
  * - DNS 应答投递 `onDnsDelivered` 只在 `writePacketToTun` 返回 true 时计 (写入失败不得虚增);
  * - `close()` 必须排空已入队的包, 并释放卡在写线程后面的回程数据写入者。
  *
- * 装置: 最小 16 参 [VpnController] 构造 (照 `VpnControllerLifecycleTest` / `VpnTunIoFramingTest`),
- * 真 [TunWriter] 挂在临时文件 [FileOutputStream] 上 (需要"卡住写线程"的用例用覆写了
+ * 装置: [VpnController] 的 16 参构造与生命周期统一走 `testing/` 的 [VpnControllerFixture]
+ * (`newController` / `close`), 本文件只换入 [PacketProcessor] / [DnsInterceptor] / 档位
+ * [ResourceLimits]; 真 [TunWriter] 挂在临时文件 [FileOutputStream] 上 (需要"卡住写线程"的用例用覆写了
  * `write(ByteArray)` 的 FileOutputStream 子类做闸门)。所有等待都是**有界**闩锁或
  * `runTest` 虚拟时间, 不用 `Thread.sleep`。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class VpnTunWriterWiringTest {
+    private val controllerFixture = VpnControllerFixture()
     private val tempFiles = mutableListOf<File>()
 
     @Before
@@ -71,6 +72,8 @@ class VpnTunWriterWiringTest {
 
     @After
     fun tearDown() {
+        // 先关夹具 (TunWriter + 会话/对账两条 scope), 再删临时文件
+        controllerFixture.close()
         tempFiles.forEach { it.delete() }
         tempFiles.clear()
         AppLogHub.resetForTest()
@@ -213,8 +216,8 @@ class VpnTunWriterWiringTest {
             assertTrue("写线程必须卡在流上", entered.await(5, TimeUnit.SECONDS))
 
             dataThread.start()
-            // 写线程卡住时队列必然腾不出空间被消费, 深度 >= 1 即证明回程数据已入队 (有界自旋)
-            awaitCondition("回程写入已入队") { writer.depth() >= 1 }
+            // 写线程卡住时队列必然腾不出空间被消费, 深度 >= 1 即证明回程数据已入队 (有界等待)
+            awaitUntil(5_000, "回程写入已入队") { writer.depth() >= 1 }
             assertFalse(
                 "写线程卡死时数据写入必须保持等待",
                 dataDone.await(200, TimeUnit.MILLISECONDS),
@@ -232,7 +235,7 @@ class VpnTunWriterWiringTest {
             // 正常路径已关过 (幂等): 失败路径下这里负责释放仍卡在 awaitSettled 的数据写入
             controller.closeTunWriter()
             dataThread.join(5000)
-            awaitCondition("写线程退出") { !writer.isWriterThreadAliveForTest() }
+            awaitUntil(5_000, "写线程退出") { !writer.isWriterThreadAliveForTest() }
             stream.close()
         }
     }
@@ -241,7 +244,7 @@ class VpnTunWriterWiringTest {
 
     @Test
     fun `the DNS delivery loop counts exactly one delivery per successfully written response`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val file = tempFile()
             val stream = FileOutputStream(file)
             val dns = DnsInterceptor()
@@ -295,42 +298,20 @@ class VpnTunWriterWiringTest {
     // ---------------------------------------------------------------- 装置
 
     /**
-     * 最小 [VpnController] 构造 (照 `VpnControllerLifecycleTest.newController`):
-     * 只把边界换成 mock, 数据面/隧道都不会被真正触碰。
+     * 最小 [VpnController] 装配, 统一走 [VpnControllerFixture] (`testing/` 共享夹具):
+     * 只换入调用方的 [PacketProcessor] / [DnsInterceptor] / 档位 [ResourceLimits],
+     * 其余边界由夹具默认 mock, 数据面/隧道都不会被真正触碰。
      */
     private fun newController(
         processor: PacketProcessor,
         dns: DnsInterceptor = DnsInterceptor(),
         limits: ResourceLimits = ResourceLimits(),
-    ): VpnController {
-        val tunnelManager =
-            mock<TunnelManager>().also {
-                whenever(it.exitsSnapshot()).thenReturn(emptyList())
-            }
-        val proxyExitRepository =
-            mock<ProxyExitRepository>().also {
-                // init 里的出口对账 collector 会订阅它 (独立 scope, 不随会话取消)
-                whenever(it.allExitsFlow).thenReturn(MutableStateFlow<List<ProxyExit>>(emptyList()))
-            }
-        return VpnController(
-            tunnelManager = tunnelManager,
+    ): VpnController =
+        controllerFixture.newController(
             packetProcessor = processor,
             dnsInterceptor = dns,
-            adBlocker = mock(),
-            settingsDataStore = mock(),
-            domainListManager = mock(),
-            adBlockManager = mock(),
-            connectionBudgetHolder = mock(),
-            serverRepository = mock(),
-            routingTableStore = mock<RoutingTableStore>(),
-            proxyExitRepository = proxyExitRepository,
-            domainStats = mock(),
-            sshIoDispatcher = mock(),
-            appIdentity = mock(),
-            context = mock<Context>(),
             resource = ResourceContext(limits = limits, arbiter = mock(), usage = mock(), classifier = mock()),
         )
-    }
 
     /** 构造控制器、挂上输出流并建立 TUN 写出口。 */
     private fun controllerWith(
@@ -384,6 +365,8 @@ class VpnTunWriterWiringTest {
             dstIp = InetAddress.getByName("10.0.0.2"),
             dstPort = dstPort,
             data = payload,
+            // 构造时显式捕获当前会话代际 (DnsResponse 已无默认值): 投递闸门按同一值比对。
+            generation = dnsSessionGeneration.get(),
         )
 
     /** 解包 `buildUdpResponsePacket` 生成的 IPv4 UDP 报文, 校验端口/长度/载荷。 */
@@ -402,15 +385,5 @@ class VpnTunWriterWiringTest {
         val echoed = ByteArray(expectedPayload.size)
         view.get(echoed)
         assertArrayEquals(expectedPayload, echoed)
-    }
-
-    /** 有界自旋 (不 sleep): 条件满足立即返回, 超时由断言报错。 */
-    private fun awaitCondition(
-        what: String,
-        condition: () -> Boolean,
-    ) {
-        val deadline = System.currentTimeMillis() + 5000
-        while (!condition() && System.currentTimeMillis() < deadline) Thread.yield()
-        assertTrue("超时等待: $what", condition())
     }
 }

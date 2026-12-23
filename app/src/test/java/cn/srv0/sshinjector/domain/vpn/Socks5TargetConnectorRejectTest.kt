@@ -3,27 +3,24 @@ package cn.srv0.sshinjector.domain.vpn
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.obs.AppLogHub
 import cn.srv0.sshinjector.domain.obs.AppMetrics
+import cn.srv0.sshinjector.testing.FakeTunnelChannel
+import cn.srv0.sshinjector.testing.awaitLatch
+import cn.srv0.sshinjector.testing.awaitUntil
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
-import java.io.InputStream
-import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * N1-04 建连拒绝矩阵: [Socks5Connection.connectToTarget] 的每条出口都必须"回明确的 SOCKS 拒绝码 +
@@ -38,8 +35,9 @@ import java.util.concurrent.atomic.AtomicInteger
  *   静态池里会持续灌 1MB 输入管道, 冻结整条 SSH 会话的读线程);
  * - 成功路径 → rep=0x00 且通道登记为 `targetTunnel`, 关闭时恰好释放一次。
  *
- * 全确定性: 客户端 channel 是 Mockito 假件 (只捕获写出的字节), 隧道与工厂是手写假件 (只计数),
- * 异步建连路径用闩锁 / 有界队列等待, 不用 sleep。
+ * 全确定性: 客户端 channel 是 Mockito 假件 (只捕获写出的字节), 隧道统一用共享
+ * [FakeTunnelChannel] (connect 抛异常走它的 `connectThrows` 出口),
+ * 工厂是手写假件 (只计数), 异步建连路径用共享 [awaitUntil]/[awaitLatch] 有界等待, 不用 sleep。
  */
 class Socks5TargetConnectorRejectTest {
     private lateinit var channel: SocketChannel
@@ -135,7 +133,7 @@ class Socks5TargetConnectorRejectTest {
 
     @Test
     fun `tunnel connect returning false replies 0x05 and disconnects the channel once`() {
-        val tunnel = RecordingTunnel(RecordingTunnel.Outcome.REFUSED)
+        val tunnel = FakeTunnelChannel(connectResult = false, streamsAvailable = false)
         val conn = newConnection(factory = RecordingFactory(tunnel))
         try {
             conn.beginConnect(TARGET_HOST, TARGET_PORT)
@@ -156,7 +154,11 @@ class Socks5TargetConnectorRejectTest {
 
     @Test
     fun `tunnel connect throwing replies 0x05 and disconnects the channel once`() {
-        val tunnel = RecordingTunnel(RecordingTunnel.Outcome.THROWS)
+        val tunnel =
+            FakeTunnelChannel(
+                connectThrows = IllegalStateException("tunnel connect exploded"),
+                streamsAvailable = false,
+            )
         val conn = newConnection(factory = RecordingFactory(tunnel))
         try {
             conn.beginConnect(TARGET_HOST, TARGET_PORT)
@@ -179,7 +181,7 @@ class Socks5TargetConnectorRejectTest {
 
     @Test
     fun `successful connect registers the tunnel and replies 0x00`() {
-        val tunnel = RecordingTunnel(RecordingTunnel.Outcome.CONNECTED)
+        val tunnel = FakeTunnelChannel(streamsAvailable = false)
         val factory = RecordingFactory(tunnel)
         val conn = newConnection(factory = factory)
         try {
@@ -235,16 +237,16 @@ class Socks5TargetConnectorRejectTest {
     }
 
     private fun awaitReply(): ByteArray {
-        val reply = replies.poll(TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        assertNotNull("a reply must be written within ${TIMEOUT_SECONDS}s", reply)
+        var reply: ByteArray? = null
+        awaitUntil(TIMEOUT_MS, "a reply must be written within ${TIMEOUT_SECONDS}s") {
+            reply = replies.poll()
+            reply != null
+        }
         return reply!!
     }
 
     private fun awaitClosed() {
-        assertTrue(
-            "the connection must run close() within ${TIMEOUT_SECONDS}s",
-            closed.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
-        )
+        awaitLatch(closed, TIMEOUT_MS, "the connection must run close() within ${TIMEOUT_SECONDS}s")
     }
 
     /** 精确的 10 字节 IPv4 应答: VER REP RSV ATYP=IPv4 BND.ADDR=0.0.0.0 BND.PORT=0。 */
@@ -282,40 +284,11 @@ class Socks5TargetConnectorRejectTest {
         override suspend fun disconnect(): Boolean = true
     }
 
-    /**
-     * 假隧道: 只实现建连结果与释放计数。两条流都是 null, 于是 onTargetConnected 起的
-     * 回程/写协程直接返回, 测试不留下任何阻塞线程。
-     */
-    private class RecordingTunnel(
-        private val outcome: Outcome,
-    ) : TunnelChannel {
-        enum class Outcome { CONNECTED, REFUSED, THROWS }
-
-        val connectCalls = AtomicInteger(0)
-        val disconnectCalls = AtomicInteger(0)
-
-        override fun connect(timeoutMs: Int): Boolean {
-            connectCalls.incrementAndGet()
-            return when (outcome) {
-                Outcome.CONNECTED -> true
-                Outcome.REFUSED -> false
-                Outcome.THROWS -> error("tunnel connect exploded")
-            }
-        }
-
-        override val inputStream: InputStream? = null
-        override val outputStream: OutputStream? = null
-        override val isConnected: Boolean get() = true
-
-        override fun disconnect() {
-            disconnectCalls.incrementAndGet()
-        }
-    }
-
     private companion object {
         const val TARGET_HOST = "example.test"
         const val TARGET_PORT = 443
         const val FAKE_IP = "198.18.7.7"
         const val TIMEOUT_SECONDS = 10L
+        const val TIMEOUT_MS = TIMEOUT_SECONDS * 1_000
     }
 }

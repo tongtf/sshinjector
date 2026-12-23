@@ -8,23 +8,20 @@ import cn.srv0.sshinjector.domain.model.VpnState
 import cn.srv0.sshinjector.domain.usecase.ServerDeleter
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
+import cn.srv0.sshinjector.testing.MainDispatcherRule
 import cn.srv0.sshinjector.ui.component.UiMessage
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doThrow
@@ -43,14 +40,12 @@ import org.mockito.kotlin.whenever
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ServerListViewModelTest {
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
+    @get:Rule
+    val mainRule = MainDispatcherRule()
 
     @Test
     fun `baseline terminal state does not clear a fresh connect spinner`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             // 上一次尝试留下的 Failed 就是 StateFlow 的当前值: 不排除基线时本次转圈会立刻熄灭。
             val staleFailure = VpnState(status = VpnState.VpnStatus.Failed, error = "old attempt")
             val fixture = Fixture(this, initialState = staleFailure)
@@ -79,7 +74,7 @@ class ServerListViewModelTest {
 
     @Test
     fun `connected clears the spinner only for the matching server id`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             try {
                 fixture.viewModel.connect(1)
@@ -106,7 +101,7 @@ class ServerListViewModelTest {
 
     @Test
     fun `spinner clears after the 30s virtual timeout`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             try {
                 fixture.viewModel.connect(1)
@@ -127,7 +122,7 @@ class ServerListViewModelTest {
 
     @Test
     fun `stale watchdog cannot clear a newer connect attempt`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             try {
                 fixture.viewModel.connect(1)
@@ -154,7 +149,7 @@ class ServerListViewModelTest {
 
     @Test
     fun `a new failed frame clears the spinner`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this, initialState = VpnState(status = VpnState.VpnStatus.Failed, error = "old"))
             try {
                 fixture.viewModel.connect(1)
@@ -172,7 +167,7 @@ class ServerListViewModelTest {
 
     @Test
     fun `unknown server id reports a message and leaves no spinner`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             try {
                 fixture.viewModel.connect(999)
@@ -187,7 +182,7 @@ class ServerListViewModelTest {
 
     @Test
     fun `service start failure reports a message and clears the spinner`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val fixture = Fixture(this)
             doThrow(IllegalStateException("boom")).whenever(fixture.application).startForegroundService(any())
             try {
@@ -207,7 +202,8 @@ class ServerListViewModelTest {
     /**
      * 一台服务器 + 可控的 VPN 状态流 + 错误消息收集器。
      *
-     * 构造前先 `setMain(StandardTestDispatcher(testScheduler))` (init 里的 launch 必须落在测试调度器上),
+     * [MainDispatcherRule] 已在用例前把 Main 换成与 `runTest(mainRule.testDispatcher)` 共享 scheduler 的
+     * `StandardTestDispatcher` (init 里的 launch 必须落在测试调度器上),
      * 末尾 `runCurrent()` 让 init 的两个 collector 先完成首轮收集 (服务器列表就绪, 否则 `connect` 恒判 unknown id)。
      */
     private class Fixture(
@@ -220,7 +216,6 @@ class ServerListViewModelTest {
         val viewModel: ServerListViewModel
 
         init {
-            Dispatchers.setMain(StandardTestDispatcher(scope.testScheduler))
             val repository: ServerRepository = mock()
             whenever(repository.allServersFlow).thenReturn(MutableStateFlow(listOf(testServer(1), testServer(2))))
             val vpnController: VpnController = mock()

@@ -89,7 +89,12 @@ internal fun Socks5Connection.startRelayFromTarget() {
     val input = tunnel.inputStream ?: return
     val conn = this
 
-    scope.launch(sshIoDispatcher.dispatcher) {
+    // L16: 经 helper 派发。溢出也满时不会再有协程体可跑, finally 里的收尾永远不会执行,
+    // 所以拒绝路径必须自己关闭连接 (恰好一次), 否则连接挂到 300s 陈旧清理。
+    sshIoDispatcher.launchSshTask(
+        scope,
+        onDispatchRejected = { conn.close() },
+    ) {
         val readBuffer = ByteBuffer.allocate(readBufferBytes)
         // 延迟查找回调: pendingTunCallbacks 由 TcpStateMachine.registerTunCallback 预先登记,
         // 连接对象先于回调创建 (SYN 处理阶段), 因此不能在构造时解析

@@ -2,8 +2,9 @@ package cn.srv0.sshinjector.domain.vpn
 
 import cn.srv0.sshinjector.domain.model.AppCategory
 import cn.srv0.sshinjector.domain.model.ResourceTier
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import cn.srv0.sshinjector.testing.TcpStateMachineFixture
 import cn.srv0.sshinjector.testing.awaitUntil
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -37,10 +38,16 @@ import java.util.concurrent.TimeUnit
  * 并发等待一律有界 (闩锁 / `awaitUntil` 截止时间), 注入线程为 daemon。
  */
 class TcpConnectionLifecycleTest {
+    private val fixture = TcpStateMachineFixture()
     private val clientIp = InetAddress.getByName("10.0.0.2")
     private val serverIp = InetAddress.getByName("93.184.216.34")
     private val srcPort = 41000
     private val dstPort = 443
+
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
 
     @Test
     fun `closing the old connection must not remove the new one with the same five tuple`() {
@@ -182,15 +189,7 @@ class TcpConnectionLifecycleTest {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
         val packets = CopyOnWriteArrayList<ByteArray>()
-        val tunnelManager = mock<TunnelManager>()
-        whenever(tunnelManager.getActiveOrFallback()).thenReturn(plugin)
-        val sm =
-            TcpStateMachine(
-                tunnelManager,
-                { tunSinkOf { p -> packets.add(p) } },
-                PacketStats(),
-                SshIoDispatcher(),
-            )
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tunSinkOf { p -> packets.add(p) })
         try {
             sendSyn(sm)
             awaitUntil(5_000, "handshake must reach SYN-ACK") { packets.any(::isSynAck) }
@@ -226,6 +225,7 @@ class TcpConnectionLifecycleTest {
             assertTrue("the gated payload must not reach TUN", packets.none(::hasTcpPayload))
             assertNull("reset must unregister the return callback", plugin.tunCallback)
         } finally {
+            fixture.close()
             server.close()
         }
     }
@@ -260,18 +260,12 @@ class TcpConnectionLifecycleTest {
         packets: MutableList<ByteArray>,
         resource: ResourceContext? = null,
         dns: DnsInterceptor? = null,
-    ): TcpStateMachine {
-        val sm =
-            TcpStateMachine(
-                tunnelManager = mock<TunnelManager>(),
-                tunWriterProvider = { tunSinkOf { p -> packets.add(p) } },
-                stats = PacketStats(),
-                sshIoDispatcher = SshIoDispatcher(),
-                resource = resource,
-            )
-        if (dns != null) sm.setDnsInterceptor(dns)
-        return sm
-    }
+    ): TcpStateMachine =
+        fixture.newStateMachine(
+            tunSink = tunSinkOf { p -> packets.add(p) },
+            resource = resource,
+            dnsInterceptor = dns,
+        )
 
     /** 带资源协作者的状态机: 分类配额与假 IP 的生命周期都走真实仲裁器。 */
     private fun newResourceStateMachine(

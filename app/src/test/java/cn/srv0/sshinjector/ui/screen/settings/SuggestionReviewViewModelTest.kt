@@ -8,20 +8,16 @@ import cn.srv0.sshinjector.domain.vpn.Suggestion
 import cn.srv0.sshinjector.domain.vpn.SuggestionDirection
 import cn.srv0.sshinjector.domain.vpn.SuggestionNote
 import cn.srv0.sshinjector.domain.vpn.SuggestionTarget
-import kotlinx.coroutines.Dispatchers
+import cn.srv0.sshinjector.testing.MainDispatcherRule
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
@@ -37,24 +33,16 @@ import org.mockito.kotlin.whenever
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SuggestionReviewViewModelTest {
+    @get:Rule
+    val mainRule = MainDispatcherRule()
+
     private val s1 = suggestion("ad.com", SuggestionTarget.AD_BLOCK)
     private val s2 = suggestion("proxy.com", SuggestionTarget.DOMAIN_LIST)
     private val s3 = suggestion("new.com", SuggestionTarget.AD_BLOCK)
 
-    @Before
-    fun setUp() {
-        Dispatchers.setMain(StandardTestDispatcher())
-    }
-
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
-
     @Test
     fun `new suggestions are selected by default and selection ops stay consistent`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store = mockStore(MutableStateFlow(listOf(s1, s2)))
             val vm = SuggestionReviewViewModel(store, mock())
             try {
@@ -78,8 +66,7 @@ class SuggestionReviewViewModelTest {
 
     @Test
     fun `fresh items are auto selected while existing choices are preserved`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val flow = MutableStateFlow(listOf(s1, s2))
             val store = mockStore(flow)
             val vm = SuggestionReviewViewModel(store, mock())
@@ -98,8 +85,7 @@ class SuggestionReviewViewModelTest {
 
     @Test
     fun `apply only checked items and only after a successful write`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val flow = MutableStateFlow(listOf(s1, s2))
             val store = mockStore(flow)
             val applier = mock<StatsListApplier>()
@@ -129,8 +115,7 @@ class SuggestionReviewViewModelTest {
 
     @Test
     fun `apply failure keeps the items and reports failure`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val flow = MutableStateFlow(listOf(s1))
             val store = mockStore(flow)
             val applier = mock<StatsListApplier>()
@@ -152,8 +137,7 @@ class SuggestionReviewViewModelTest {
 
     @Test
     fun `empty selection never calls the applier`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             val store = mockStore(MutableStateFlow(listOf(s1)))
             val applier = mock<StatsListApplier>()
             val vm = SuggestionReviewViewModel(store, applier)

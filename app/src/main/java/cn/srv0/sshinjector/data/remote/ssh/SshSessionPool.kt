@@ -27,19 +27,42 @@ private const val MIN_KEEPALIVE_INTERVAL_SECONDS = 1L
 /**
  * SSH session pool wrapper: one SSH session + its own keepalive + health tracking
  *
+ * **身份 = [session] + [scope]**: 这两个主构造参数是 equals/hashCode/copy 的唯一输入。
+ * 其余状态全是 body 属性, 会变化但永不参与身份判定 —— `pool.indexOf(pooled)` /
+ * `pool.remove(pooled)` 靠 equals 定位条目, 一个会变化的构造参数会让 indexOf 返回 -1
+ * (被 `coerceAtLeast(0)` 吞成 0) → 重建打到错误槽位。
+ *
+ * `copy()` 只复制身份: 副本与原件相等, 但全部可变状态独立 (stall 归 0、计数器新建、
+ * healthy/suspect/keepAliveJob 回默认值)。需要保留迟滞状态时用 [copyPreservingStall]。
+ *
  * `internal` (而非 file-private): 供单测构造假条目验证池排空语义 (见 JschSshClientLeakTest)。
  */
 internal data class PooledSession(
     val session: Session,
     val scope: CoroutineScope,
-    @Volatile var keepAliveJob: kotlinx.coroutines.Job? = null,
-    @Volatile var healthy: Boolean = true,
-    /** 重建进行中标志: keepAlive 与通道创建失败可能同时触发同一 session 的重建, CAS 防重入 */
-    @Volatile var reconnecting: Boolean = false,
-    /** 往返心跳失败标记: 静默黑洞 (单向心跳无感) 的会话级证据, 通道失败时据此判定会话层失效 */
-    @Volatile var suspect: Boolean = false,
-    var activeChannels: AtomicInteger = AtomicInteger(0),
 ) {
+    @Volatile var keepAliveJob: kotlinx.coroutines.Job? = null
+
+    @Volatile var healthy: Boolean = true
+
+    /** 重建进行中标志: keepAlive 与通道创建失败可能同时触发同一 session 的重建, CAS 防重入 */
+    @Volatile var reconnecting: Boolean = false
+
+    /** 往返心跳失败标记: 静默黑洞 (单向心跳无感) 的会话级证据, 通道失败时据此判定会话层失效 */
+    @Volatile var suspect: Boolean = false
+
+    /**
+     * 在途通道计数。
+     *
+     * 必须是 **body 属性而不是构造参数**: [AtomicInteger] 在 data class 的机械相等性里按
+     * **引用**比较, 一个可变的计数容器不该参与身份判定 (`pool.indexOf(pooled)` /
+     * `pool.remove(pooled)` 都靠 equals 定位条目); 作为构造参数时 `copy()` 还会**共享**同一
+     * 实例, 副本里每关一个通道就把原条目的计数也减掉, 「在途通道」诊断随之失真。
+     * 现在是每条条目各自新建的计数器, 永不跨条目共享。
+     */
+    var activeChannels: AtomicInteger = AtomicInteger(0)
+        private set
+
     /**
      * 最近一次「开通道**超时**」的时刻 (毫秒, 0 = 从未发生)。
      *
@@ -52,6 +75,36 @@ internal data class PooledSession(
      * 25s 内 3 次 3s 超时反复落在同一批候选上。
      */
     @Volatile var lastOpenStallAtMs: Long = 0L
+
+    /**
+     * 显式复制并保留 [lastOpenStallAtMs]。
+     *
+     * data class 的 `copy()` 只复制身份 ([session]/[scope]): 全部可变状态回到字段初始值
+     * (stall 时间丢成 0, [activeChannels] 是全新计数器, healthy/suspect/keepAliveJob 回默认)。
+     * 需要"带着迟滞状态"的副本时用这个, 不要用 `copy()`。
+     */
+    fun copyPreservingStall(): PooledSession = copy().also { it.lastOpenStallAtMs = lastOpenStallAtMs }
+
+    /**
+     * 兼容构造点 (旧形态: 可变状态当构造参数 / 注入计数器, 见 `JschSshClientLeakTest`、
+     * `ChannelCandidateOrderingTest`): 参数只赋给 body 属性, **不参与 equals**。
+     * 生产代码一律用主构造器。
+     */
+    constructor(
+        session: Session,
+        scope: CoroutineScope,
+        keepAliveJob: kotlinx.coroutines.Job? = null,
+        healthy: Boolean = true,
+        reconnecting: Boolean = false,
+        suspect: Boolean = false,
+        activeChannels: AtomicInteger? = null,
+    ) : this(session, scope) {
+        this.keepAliveJob = keepAliveJob
+        this.healthy = healthy
+        this.reconnecting = reconnecting
+        this.suspect = suspect
+        if (activeChannels != null) this.activeChannels = activeChannels
+    }
 }
 
 /**
@@ -64,8 +117,8 @@ internal data class PooledSession(
  * - [commit]: 所有权转移给会话池 (此后 `releaseUncommitted` 不再碰它);
  * - [releaseUncommitted]: 取消/失败/`finally` 里兜底回收, **幂等** (多处调用是正常形态)。
  *
- * 提交按**身份** (`===`) 判定: `PooledSession` 是 data class, `keepAliveJob` 等可变字段
- * 会让 equals 前后不一致, 用 equals 摘除会漏掉真正该回收的那条。
+ * 提交按**身份** (`===`) 判定: 所有权属于"这一条实例", 不是"值相等的某一条" ——
+ * `PooledSession` 的 equals 只认 session+scope, 两条不同条目可能相等; 用 equals 摘除会漏掉真正该回收的那条。
  */
 internal class SessionCleanupRegistry<T>(
     private val release: (T) -> Unit,
@@ -172,13 +225,15 @@ internal fun JschSshClient.createSession(
                 java.util.Arrays.fill(passwordBytes, 0)
             }
         }
-        // 主机密钥校验在 KEX 内完成（认证前拦截）；TOFU 首次保存后指纹落库，下次连接即强校验
+        // 主机密钥校验在 KEX 内完成（认证前拦截）；已有固定记录（DB/文件）强校验，
+        // 完全未知时经确认闸门显式信任后才落盘（拒绝/超时零写入）
         s.setHostKeyRepository(
             KnownHostsHostKeyRepository(
                 knownHostsManager,
                 config.host,
                 config.port,
                 config.hostKeyFingerprint,
+                hostKeyTrust = hostKeyTrust,
             ) { fp ->
                 persistFingerprint(config, fp)
             },

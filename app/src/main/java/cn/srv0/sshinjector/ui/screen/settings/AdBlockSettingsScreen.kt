@@ -85,6 +85,9 @@ fun AdBlockSettingsScreen(
     val refreshInterval by viewModel.refreshInterval.collectAsState()
     val remoteState by viewModel.remoteState.collectAsState()
     val remoteText by viewModel.remoteText.collectAsState()
+    // 最近一次写失败: 标志只在后续写成功时清除 (ViewModel 语义), 故此处渲染成常驻错误文本,
+    // 不做任何自动消失 —— 重复失败时它必须一直可见。
+    val saveFailed by viewModel.saveFailed.collectAsState()
     // 远程 URL 草稿用 rememberSaveable: 旋转后未保存的输入不丢; lastSyncedRemoteUrl 记录
     // "上次已同步过的持久值", 只有持久值真变化且草稿未被用户改过时才回写 (与 DomainListSettingsScreen 同款守卫)。
     var urlInput by rememberSaveable { mutableStateOf(remoteUrl) }
@@ -361,6 +364,14 @@ fun AdBlockSettingsScreen(
                 TextButton(onClick = { viewModel.resetToDefault() }) {
                     Text(stringResource(R.string.settings_ad_block_reset_default))
                 }
+            }
+
+            if (saveFailed) {
+                Text(
+                    text = stringResource(R.string.adblock_save_failed),
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
 
             if (query.isNotBlank() && filteredLines.isNotEmpty()) {

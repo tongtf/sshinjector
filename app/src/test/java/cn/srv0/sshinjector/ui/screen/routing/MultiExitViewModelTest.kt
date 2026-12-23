@@ -1,6 +1,5 @@
 package cn.srv0.sshinjector.ui.screen.routing
 
-import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.WhitelistApp
@@ -18,26 +17,23 @@ import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableSource
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTextStore
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
+import cn.srv0.sshinjector.testing.MainDispatcherRule
+import cn.srv0.sshinjector.testing.cancelAndDrain
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doReturn
@@ -67,12 +63,10 @@ import org.mockito.kotlin.verify
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class MultiExitViewModelTest {
-    private val createdViewModels = mutableListOf<MultiExitViewModel>()
+    @get:Rule
+    val mainRule = MainDispatcherRule()
 
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
+    private val createdViewModels = mutableListOf<MultiExitViewModel>()
 
     // ===== 1. DNS 模式 → 支持矩阵 =====
 
@@ -305,31 +299,15 @@ class MultiExitViewModelTest {
     // ---------------------------------------------------------------- harness
 
     private fun runVmTest(block: suspend TestScope.() -> Unit) =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        runTest(mainRule.testDispatcher) {
             try {
                 block()
             } finally {
                 // ViewModel 作用域不是 runTest 的子协程, 必须显式取消并等收尾 (仓库既有约定)
-                for (vm in createdViewModels) vm.cancelAndDrain()
+                for (vm in createdViewModels) vm.cancelAndDrain(timeoutMs = AWAIT_TIMEOUT_MS)
                 createdViewModels.clear()
             }
         }
-
-    /**
-     * 取消 ViewModel 作用域并等它的子协程全部结束。
-     *
-     * 只 `cancel()` 不 join 会偶发失败 (实测 1/40, 见 `DomainStatsViewModelTest` 同名注释): 在途续体
-     * 可能在下个用例的 `Dispatchers.resetMain()` 之后才回到 Main。join 没有延迟, 但超时必须按
-     * 真实时间计 (runTest 会在测试体挂起时推进虚拟时间), 所以放在真实调度器上。
-     */
-    private suspend fun MultiExitViewModel.cancelAndDrain() {
-        viewModelScope.cancel()
-        val job = viewModelScope.coroutineContext[Job] ?: return
-        withContext(Dispatchers.Default) {
-            withTimeout(AWAIT_TIMEOUT_MS) { job.join() }
-        }
-    }
 
     /**
      * 等 `init` 的 combine 发布第一帧。

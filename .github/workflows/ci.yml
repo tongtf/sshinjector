@@ -77,6 +77,18 @@ jobs:
         run: |
           python3 scripts/check_layering.py --self-test
           python3 scripts/check_layering.py --strict
+
+      # 覆盖率门禁的逻辑自检 (纯 Python, 不读覆盖率报告、不跑 Gradle):
+      # 用合成 JaCoCo XML 验证 ratchet / 绝对下限 / overall_minimum / --update 语义,
+      # 防止门禁本身回归成静默通过。
+      - name: Check coverage gate logic (self-test)
+        run: python3 scripts/check_coverage.py --self-test
+
+      # 用例数基线门禁的逻辑自检 (纯 Python, 不读测试结果、不跑 Gradle):
+      # 用合成 JUnit XML + 基线验证"只升不降 / skipped 判红 / 多文件求和 / 零结果失败",
+      # 防止门禁本身回归成静默通过。
+      - name: Check test baseline gate logic (self-test)
+        run: python3 scripts/check_test_baseline.py --self-test
       
       - name: Run Android Lint
         run: ./gradlew lint
@@ -238,11 +250,10 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug
 
-      # PR 也编译 release: R8/ProGuard 问题只在 release 暴露, 不能等到打 tag 才发现。
-      # PR 不注入 release keystore → 走 debug-key 回退 (仅编译验证, 产物不发布)。
-      - name: Build Release APK (R8 smoke)
-        run: ./gradlew assembleRelease
-      
+      # 这里不再跑 assembleRelease (R8 smoke): release 签名已 fail-closed, 而本 job 的
+      # keystore 只在 push 且有 secrets 时才存在 (PR / workflow_dispatch / 无 secrets 的 push
+      # 必然失败)。release 构建 (含 R8/shrinkResources) 由 tag 触发的 build-release 覆盖,
+      # 那里 keystore restore 是必需步骤。
       - name: Upload Debug APK
         uses: actions/upload-artifact@v5
         with:

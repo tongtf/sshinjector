@@ -1,9 +1,12 @@
 package cn.srv0.sshinjector.data.remote.ssh
 
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import cn.srv0.sshinjector.domain.model.ServerConfig
+import cn.srv0.sshinjector.domain.vpn.HostKeyPresentation
 import cn.srv0.sshinjector.domain.vpn.RemoteResolveOutcome
 import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import kotlinx.coroutines.CancellationException
@@ -44,6 +47,29 @@ private const val DNS_QUERY_PORT = 53
 
 /** 远端解析要查的记录类型 (顺序即结果顺序): 先 A 后 AAAA。 */
 private val REMOTE_RESOLVE_TYPES = intArrayOf(Type.A, Type.AAAA)
+
+/**
+ * JSch [HostKey] → 展示型 [HostKeyPresentation] 的纯映射 (便于单测, 不含任何 I/O)。
+ *
+ * [HostKeyPresentation] 按设计只含 host/port/type/fingerprint, **不含密钥材料**,
+ * 所以能穿过 data → domain → ui 三层而不扩大敏感面。指纹公式是 OpenSSH 标准
+ * ([computeFingerprint]: SHA-256 over raw key blob, base64 无填充), 与 `ssh-keygen -lf` 一致。
+ *
+ * @return hostKey 为 null (没协商结果) 时返回 null, 调用方按"未采集"处理。
+ */
+internal fun hostKeyPresentationOf(
+    host: String,
+    port: Int,
+    hostKey: HostKey?,
+): HostKeyPresentation? =
+    hostKey?.let {
+        HostKeyPresentation(
+            host = host,
+            port = port,
+            keyType = it.type,
+            fingerprintSha256 = computeFingerprint(it),
+        )
+    }
 
 /**
  * 单次远程命令执行（用于服务器端配置助手）。
@@ -102,6 +128,7 @@ internal suspend fun JschSshClient.runRemoteCommand(
                     config.host,
                     config.port,
                     config.hostKeyFingerprint,
+                    hostKeyTrust = client.hostKeyTrust,
                 ) { fp ->
                     client.persistFingerprint(config, fp)
                 },
@@ -119,6 +146,10 @@ internal suspend fun JschSshClient.runRemoteCommand(
             s.setTimeout(config.connectTimeout)
 
             s.connect()
+
+            // 本次 KEX 实际接受的主机密钥 (向导用它预置指纹; 只含展示字段, 无密钥材料)。
+            // 必须在 connect 成功之后读: 失败会话没有协商结果, 由 catch 返回默认 null。
+            val hostKey = hostKeyPresentationOf(target.host, target.port, s.getHostKey())
 
             val exec = s.openChannel("exec") as ChannelExec
             channel = exec
@@ -176,10 +207,15 @@ internal suspend fun JschSshClient.runRemoteCommand(
             }
             if (timedOut) {
                 exec.disconnect()
-                return@withContext ExecResult(-1, stdout.toString(Charsets.UTF_8.name()), "timeout")
+                return@withContext ExecResult(-1, stdout.toString(Charsets.UTF_8.name()), "timeout", hostKey)
             }
             val exitCode = exec.exitStatus
-            ExecResult(exitCode, stdout.toString(Charsets.UTF_8.name()), stderr.toString(Charsets.UTF_8.name()))
+            ExecResult(
+                exitCode,
+                stdout.toString(Charsets.UTF_8.name()),
+                stderr.toString(Charsets.UTF_8.name()),
+                hostKey,
+            )
         } catch (e: CancellationException) {
             // withContext(Dispatchers.IO) 的取消不能被折成 ExecResult(-1, …, "exec failed")
             throw e
@@ -408,3 +444,15 @@ private suspend fun readFramed(
         }
     }
 }
+
+/**
+ * 仅供单测: 直接调用 [readFramed]。
+ *
+ * [readFramed] 的读帧行为 (长度前缀收口、部分读、有界轮询) 只有内存流能确定性覆盖, 而它本身
+ * 保持 `private` (调用点仅 [runDnsLookup]); 单测经这个窄缝进入, 不再靠文件门面类反射。
+ */
+@VisibleForTesting
+internal suspend fun readFramedForTest(
+    input: java.io.InputStream,
+    budgetMs: Long,
+): ByteArray? = readFramed(input, budgetMs)

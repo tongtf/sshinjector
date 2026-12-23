@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * `createDirectChannel` 候选循环的账本与归因。
@@ -38,6 +39,61 @@ class ChannelOpenPlannerTest {
     private fun scriptedClock(vararg values: Long): () -> Long {
         var index = 0
         return { values[index++] }
+    }
+
+    @Test
+    fun `default clock is monotonic and reads the nanoTime source`() {
+        // 生产默认时钟 = System.nanoTime 的毫秒视图。两次读取必须不减; 且必须落在
+        // 两次 nanoTime 读数的毫秒区间内 —— 若默认改回墙钟, 区间断言会红 (墙钟不在 uptime 区间)。
+        val before = System.nanoTime() / 1_000_000
+        val first = ChannelOpenPlanner.monotonicNowMs()
+        val second = ChannelOpenPlanner.monotonicNowMs()
+        val after = System.nanoTime() / 1_000_000
+        assertTrue("默认时钟不得回退: $first -> $second", second >= first)
+        assertTrue("默认时钟必须是 nanoTime 而不是墙钟: $first 不在 [$before, $after]", first in before..after)
+    }
+
+    @Test
+    fun `default planner clock is monotonic and never reads the wall clock`() {
+        // DEFAULT_PLANNER_CLOCK 是生产构造参数的默认值。墙钟 = epoch 毫秒 (1.7e12 级), 远大于
+        // 设备 uptime; 读数落在两次 nanoTime 的毫秒区间内即证明它读的是 nanoTime 而不是墙钟。
+        val before = System.nanoTime() / 1_000_000
+        val first = ChannelOpenPlanner.DEFAULT_PLANNER_CLOCK()
+        val second = ChannelOpenPlanner.DEFAULT_PLANNER_CLOCK()
+        val after = System.nanoTime() / 1_000_000
+        assertTrue("默认时钟不得回退: $first -> $second", second >= first)
+        assertTrue("默认时钟必须是 nanoTime 而不是墙钟: $first 不在 [$before, $after]", first in before..after)
+        assertTrue("第二次读数同样必须在区间内: $second 不在 [$before, $after]", second in before..after)
+    }
+
+    @Test
+    fun `production constructor default is the observable planner clock`() {
+        // 区间断言只能证明 DEFAULT_PLANNER_CLOCK 本身; 若构造参数改回内联 lambda (或墙钟),
+        // 它就不再被覆盖。源码守卫钉住"默认值只能来自那个可观测常量, 且代码里没有墙钟"。
+        val code = plannerSourceCode()
+        assertTrue(
+            "clock 的默认值必须是 DEFAULT_PLANNER_CLOCK",
+            Regex("""clock:\s*\(\)\s*->\s*Long\s*=\s*DEFAULT_PLANNER_CLOCK""").containsMatchIn(code),
+        )
+        assertFalse("生产代码不得读墙钟 (currentTimeMillis 只允许出现在注释里)", code.contains("currentTimeMillis"))
+    }
+
+    private fun plannerSourceCode(): String {
+        val relative = "src/main/java/cn/srv0/sshinjector/data/remote/ssh/ChannelOpenPlanner.kt"
+        val candidates = listOf(File(relative), File("app/$relative"))
+        val file =
+            candidates.firstOrNull { it.isFile }
+                ?: error("缺少 ChannelOpenPlanner.kt: 试过 ${candidates.joinToString { it.absolutePath }}")
+        return file
+            .readText()
+            .lines()
+            .filterNot { isCommentLine(it) }
+            .joinToString("\n")
+    }
+
+    private fun isCommentLine(line: String): Boolean {
+        val trimmed = line.trimStart()
+        return trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")
     }
 
     @Test
@@ -175,6 +231,59 @@ class ChannelOpenPlannerTest {
         now = total + 1_000L
         assertTrue("过了 deadline 必须 <= 0", p.nextAttemptMs() <= 0)
         assertEquals("非正超时与封顶都不得再加账", 2, p.attempted)
+    }
+
+    @Test
+    fun `wall clock jumping back cannot extend the total budget`() {
+        // deadline = 0 + 9000; 8500 时只剩 500ms; 回跳 5s 到 3500 不得把剩余预算变回 5500
+        val p = planner(clock = scriptedClock(0L, 0L, 8_500L, 3_500L))
+        assertEquals(share, p.nextAttemptMs())
+        assertEquals(500L, p.nextAttemptMs())
+        assertEquals("回跳不得放宽预算 (仍按已见最大 now 算)", 500L, p.nextAttemptMs())
+        assertEquals(3, p.attempted)
+    }
+
+    @Test
+    fun `wall clock jumping back after the deadline cannot resurrect the budget`() {
+        // 9500 已耗尽; 回跳到 1000 仍必须 <= 0, 否则循环会在 deadline 之后继续尝试
+        val p = planner(clock = scriptedClock(0L, 0L, 9_500L, 1_000L))
+        assertEquals(share, p.nextAttemptMs())
+        assertTrue(p.nextAttemptMs() <= 0)
+        assertTrue("回跳不得复活已耗尽的预算", p.nextAttemptMs() <= 0)
+        assertEquals("耗尽的那两次都不计账", 1, p.attempted)
+    }
+
+    @Test
+    fun `wall clock jumping forward exhausts the budget`() {
+        // 前跳 = 真实流逝: 超过 deadline 立即耗尽, 不补发预算
+        val p = planner(clock = scriptedClock(0L, 0L, 20_000L))
+        assertEquals(share, p.nextAttemptMs())
+        assertTrue("前跳超过 deadline 必须 <= 0", p.nextAttemptMs() <= 0)
+        assertEquals(1, p.attempted)
+        assertFalse("没试满候选, 不是秒拒", p.isFastRejectOnAllCandidates())
+    }
+
+    @Test
+    fun `monotonic progression keeps the original budget arithmetic`() {
+        // 单调时钟下 max-seen 恒等于 now: 与旧实现逐值一致 (3000 / 3000 / 1000)
+        val p = planner(clock = scriptedClock(0L, 0L, 3_000L, 8_000L))
+        assertEquals(share, p.nextAttemptMs())
+        assertEquals(share, p.nextAttemptMs())
+        assertEquals(1_000L, p.nextAttemptMs())
+        assertEquals(3, p.attempted)
+    }
+
+    @Test
+    fun `extra calls after a clock jump keep the ledger capped`() {
+        // 回跳后再多调: 仍按预算算术返回正超时, 但账本不得越过候选数 (秒拒判据是等式)
+        val p = planner(candidateCount = 2, clock = scriptedClock(0L, 0L, 1_000L, 500L, 500L, 500L))
+        assertEquals(share, p.nextAttemptMs())
+        assertEquals(share, p.nextAttemptMs())
+        assertEquals(2, p.attempted)
+        assertEquals(share, p.nextAttemptMs())
+        assertEquals(share, p.nextAttemptMs())
+        assertEquals("回跳与多调都不得把 attempted 推过候选数", 2, p.attempted)
+        assertTrue(p.isFastRejectOnAllCandidates())
     }
 
     @Test

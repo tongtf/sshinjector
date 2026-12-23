@@ -9,6 +9,7 @@ import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.verifyBlocking
 import org.mockito.kotlin.verifyNoMoreInteractions
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * B2 适配器 [SettingsStatsListStore] 的委托契约。
@@ -20,7 +21,7 @@ import org.mockito.kotlin.verifyNoMoreInteractions
 class SettingsStatsListStoreTest {
     @Test
     fun `adBlockRulesFromStats returns the stored text`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings =
                 mock<SettingsDataStore> {
                     onBlocking { getAdBlockRulesFromStats() } doReturn "||ads.example^"
@@ -35,7 +36,7 @@ class SettingsStatsListStoreTest {
 
     @Test
     fun `adBlockRulesFromStats preserves the null of an absent key`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings =
                 mock<SettingsDataStore> {
                     onBlocking { getAdBlockRulesFromStats() } doReturn null
@@ -50,7 +51,7 @@ class SettingsStatsListStoreTest {
 
     @Test
     fun `domainListAddedFromStats returns the stored set`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val added = setOf("a.com", "b.com")
             val settings =
                 mock<SettingsDataStore> {
@@ -66,7 +67,7 @@ class SettingsStatsListStoreTest {
 
     @Test
     fun `domainListAddedFromStats keeps the empty set default`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings =
                 mock<SettingsDataStore> {
                     onBlocking { getDomainListAddedFromStats() } doReturn emptySet()
@@ -82,7 +83,7 @@ class SettingsStatsListStoreTest {
 
     @Test
     fun `domainListRemovedFromStats returns the stored set`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val removed = setOf("c.com")
             val settings =
                 mock<SettingsDataStore> {
@@ -98,7 +99,7 @@ class SettingsStatsListStoreTest {
 
     @Test
     fun `domainListRemovedFromStats keeps the empty set default`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings =
                 mock<SettingsDataStore> {
                     onBlocking { getDomainListRemovedFromStats() } doReturn emptySet()
@@ -114,7 +115,7 @@ class SettingsStatsListStoreTest {
 
     @Test
     fun `setStatsState forwards all three values unchanged`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsStatsListStore(settings)
 
@@ -128,7 +129,7 @@ class SettingsStatsListStoreTest {
 
     @Test
     fun `setStatsState forwards blank text and empty sets unchanged`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val settings = mock<SettingsDataStore>()
             val store = SettingsStatsListStore(settings)
 

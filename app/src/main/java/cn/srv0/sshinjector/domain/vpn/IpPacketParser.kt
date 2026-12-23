@@ -152,10 +152,30 @@ object IpPacketParser {
     }
 
     /**
-     * 解析 IPv4 头，返回协议、源/目的地址与 payload 区间。
+     * 解析 IPv4 头，返回协议、源/目的地址与 payload 区间 (**每次新分配一个结果对象**)。
+     *
+     * 热路径请用 [parseIpv4Header] 的 `into` 重载: 正常路径每包 0 分配。
+     *
      * @param buffer 位置将停在 payload 起始处
      */
-    fun parseIpv4Header(buffer: ByteBuffer): ParsedPacket? {
+    fun parseIpv4Header(buffer: ByteBuffer): ParsedPacket? = parseIpv4Header(buffer, ParsedPacket())
+
+    /**
+     * 解析 IPv4 头并复用 [into] 作为结果对象 (**正常路径每包 0 分配**)。
+     *
+     * [into] 每次都被整体重绑 (惰性地址缓存一并清空), 所以它只描述**最近一次**解析的包:
+     * 调用方与消费者都不得跨包/跨帧持有它。解析失败时它保持**失效**状态, 读取其惰性地址
+     * 会被 [staleAddressReads] 计数, 而不是静默返回上一个包的地址。
+     *
+     * @param buffer 位置将停在 payload 起始处
+     * @return 恒为 [into] 本身; null = 解析失败
+     */
+    fun parseIpv4Header(
+        buffer: ByteBuffer,
+        into: ParsedPacket,
+    ): ParsedPacket? {
+        // 失败即保持失效 (下面所有早退共用这一个出口); 成功由 reset 覆盖成新包。
+        into.invalidate()
         buffer.order(ByteOrder.BIG_ENDIAN)
 
         // 最小 IPv4 头部 20 字节
@@ -197,14 +217,34 @@ object IpPacketParser {
         val payloadStart = buffer.position()
         val payloadLength = buffer.remaining()
 
-        return ParsedPacket(buffer, srcPos, 4, protocol, payloadStart, payloadLength, srcLow, dstLow, frameId)
+        into.reset(buffer, srcPos, 4, protocol, payloadStart, payloadLength, srcLow, dstLow, frameId)
+        return into
     }
 
     /**
-     * 解析 IPv6 头（含扩展头），返回协议、源/目的地址与 payload 区间。
+     * 解析 IPv6 头（含扩展头），返回协议、源/目的地址与 payload 区间 (**每次新分配一个结果对象**)。
+     *
+     * 热路径请用 [parseIpv6Header] 的 `into` 重载: 正常路径每包 0 分配。
+     *
      * @param buffer 位置将停在最终 payload 起始处
      */
-    fun parseIpv6Header(buffer: ByteBuffer): ParsedPacket? {
+    fun parseIpv6Header(buffer: ByteBuffer): ParsedPacket? = parseIpv6Header(buffer, ParsedPacket())
+
+    /**
+     * 解析 IPv6 头（含扩展头）并复用 [into] 作为结果对象 (**正常路径每包 0 分配**)。
+     *
+     * 复用纪律同 [parseIpv4Header] 的 `into` 重载: 结果只描述最近一次解析, 不得跨包/跨帧持有,
+     * 失败时保持失效。
+     *
+     * @param buffer 位置将停在最终 payload 起始处
+     * @return 恒为 [into] 本身; null = 解析失败
+     */
+    fun parseIpv6Header(
+        buffer: ByteBuffer,
+        into: ParsedPacket,
+    ): ParsedPacket? {
+        // 失败即保持失效 (下面所有早退共用这一个出口); 成功由 reset 覆盖成新包。
+        into.invalidate()
         buffer.order(ByteOrder.BIG_ENDIAN)
 
         // 本包在整个 TUN read 帧里的绝对起点 (粘连包时非 0)。扩展头长度必须相对它计算,
@@ -230,37 +270,29 @@ object IpPacketParser {
         val dstLow = addressLow32(buffer, 6, dstPos)
         buffer.position(dstPos + 16)
 
-        // 解析 IPv6 扩展头部，找到最终的上层协议
-        val (payloadStart, finalNextHeader) = parseIpv6ExtensionHeaders(buffer, payloadLength, nextHeader)
-        if (payloadStart < 0) return null
+        // 解析 IPv6 扩展头部，找到最终的上层协议 (返回协议号而不是 Pair: 每个 IPv6 包少一次分配)
+        val finalNextHeader = parseIpv6ExtensionHeaders(buffer, payloadLength, nextHeader)
+        if (finalNextHeader < 0) return null
+        val payloadStart = buffer.position()
 
         // 重新计算实际 payload 长度 (扣除扩展头部), 并夹到本帧剩余字节 (定界失败的兜底)
         val extensionHeaderLen = payloadStart - packetStart - 40
         val actualPayloadLength = minOf(payloadLength - extensionHeaderLen, buffer.limit() - payloadStart)
         if (actualPayloadLength < 0) return null
 
-        return ParsedPacket(
-            buffer,
-            srcPos,
-            6,
-            finalNextHeader,
-            payloadStart,
-            actualPayloadLength,
-            srcLow,
-            dstLow,
-            frameId,
-        )
+        into.reset(buffer, srcPos, 6, finalNextHeader, payloadStart, actualPayloadLength, srcLow, dstLow, frameId)
+        return into
     }
 
     /**
-     * 解析 IPv6 扩展头部
-     * @return payload 起始位置，负数表示错误
+     * 解析 IPv6 扩展头部 (成功时把 buffer position 推到 payload 起点)
+     * @return 最终的上层协议号; -1 表示错误
      */
     private fun parseIpv6ExtensionHeaders(
         buffer: ByteBuffer,
         payloadLength: Int,
         nextHeader: Int,
-    ): Pair<Int, Int> {
+    ): Int {
         var pos = buffer.position()
         val maxPos = pos + payloadLength
         var currentNextHeader = nextHeader
@@ -268,9 +300,8 @@ object IpPacketParser {
         // 限制扩展头部数量防止循环
         var extHeaderCount = 0
         while (currentNextHeader in IPV6_EXTENSION_HEADERS && extHeaderCount < 10) {
-            if (pos + 2 > maxPos) return Pair(-1, currentNextHeader)
+            if (pos + 2 > maxPos) return -1
 
-            buffer.get(pos) // extType
             val extLen = (buffer.get(pos + 1).toInt() and 0xFF) + 1 // 单位是 8 字节
 
             val extHeaderLen =
@@ -279,7 +310,7 @@ object IpPacketParser {
                     else -> extLen * 8
                 }
 
-            if (pos + extHeaderLen > maxPos) return Pair(-1, currentNextHeader)
+            if (pos + extHeaderLen > maxPos) return -1
 
             // 更新 nextHeader 为扩展头部中的 Next Header 字段
             currentNextHeader = buffer.get(pos).toInt() and 0xFF
@@ -288,7 +319,7 @@ object IpPacketParser {
         }
 
         buffer.position(pos)
-        return Pair(pos, currentNextHeader)
+        return currentNextHeader
     }
 
     /**
@@ -378,6 +409,9 @@ object IpPacketParser {
             (srcPort.toLong() shl 16) xor
             dstPort.toLong()
 
+    /** 复用槽初始目标的空缓冲区 (共享只读: 长度 0, 任何绝对读都会先被 limit 检查挡掉)。 */
+    private val EMPTY_BUFFER: ByteBuffer = ByteBuffer.allocate(0)
+
     /**
      * 解析结果：协议、载荷区间, 以及**惰性物化**的源/目的地址。
      *
@@ -388,22 +422,49 @@ object IpPacketParser {
      * 已被下一包覆盖。越帧读取会被 [IpPacketParser.staleAddressReads] 计数 (不是静默错误值)。
      * 所有生产消费者都在 `processPacket` 的同一次调用内物化 (新建连接 / UDP 拦截 / ICMPv6 回包),
      * `TcpConnection` 另行拷字节自持, 因此不存在跨帧持有。
+     *
+     * **复用**: 本对象可以被 [parseIpv4Header]/[parseIpv6Header] 的 `into` 参数反复重绑
+     * ([reset]), 正常路径因此每包 0 分配。重绑会清空惰性地址缓存并换上新的帧号, 代价是一条更硬的
+     * 纪律: 引用只在一包之内有效。重绑后旧引用与新引用不可区分 (它们就是同一个对象) —— 代际哨兵
+     * 能抓住"新帧已开始但槽尚未重绑"以及"解析失败"的越帧读取, 抓不住"槽已被下一包重填"的持有者,
+     * 后者只能靠消费者审计 (当前消费者全在同步调用内用完)。
      */
     class ParsedPacket internal constructor(
-        private val buffer: ByteBuffer,
-        private val srcOffset: Int,
-        private val version: Int,
-        val protocol: Int,
-        val payloadStart: Int,
-        val payloadLength: Int,
-        /** 源地址低 32 位 (零分配算出, 见 [addressLow32]); 供 `connectionKey` 直接使用。 */
-        val srcLow: Long,
-        /** 目的地址低 32 位; 供 `connectionKey` 直接使用。 */
-        val dstLow: Long,
-        private val frame: Int,
+        initialBuffer: ByteBuffer,
+        initialSrcOffset: Int,
+        initialVersion: Int,
+        initialProtocol: Int,
+        initialPayloadStart: Int,
+        initialPayloadLength: Int,
+        initialSrcLow: Long,
+        initialDstLow: Long,
+        initialFrame: Int,
     ) {
-        /** 目的地址紧跟在源地址之后 (IPv4 4 字节 / IPv6 16 字节), 因此只存一个偏移。 */
-        private val dstOffset: Int = srcOffset + if (version == 6) 16 else 4
+        // 复用目标的字段: 每次解析由 [reset] 整体覆盖, 所以只能是 var。
+        private var buffer: ByteBuffer = initialBuffer
+        private var srcOffset: Int = initialSrcOffset
+        private var version: Int = initialVersion
+        private var frame: Int = initialFrame
+        private var invalidated: Boolean = false
+
+        var protocol: Int = initialProtocol
+            private set
+        var payloadStart: Int = initialPayloadStart
+            private set
+        var payloadLength: Int = initialPayloadLength
+            private set
+
+        /** 源地址低 32 位 (零分配算出, 见 [addressLow32]); 供 `connectionKey` 直接使用。 */
+        var srcLow: Long = initialSrcLow
+            private set
+
+        /** 目的地址低 32 位; 供 `connectionKey` 直接使用。 */
+        var dstLow: Long = initialDstLow
+            private set
+
+        /** 目的地址紧跟在源地址之后 (IPv4 4 字节 / IPv6 16 字节), 因此只存一个偏移; 复用时可随版本变化。 */
+        private val dstOffset: Int
+            get() = srcOffset + if (version == 6) 16 else 4
 
         // 惰性地址用**普通可空字段**而不是 `by lazy`: 后者每个属性额外建一个 Lazy 对象,
         // 会把这里刚省下来的分配又加回去。本对象是单帧作用域 (只在 packetLoop 线程内使用),
@@ -419,6 +480,19 @@ object IpPacketParser {
         val dstIp: InetAddress
             get() = dstCache ?: materialize(dstOffset).also { dstCache = it }
 
+        /** 复用槽的初始目标: 字段在第一次解析时被整体覆盖 (每线程一个, 不是每包一个)。 */
+        internal constructor() : this(
+            initialBuffer = EMPTY_BUFFER,
+            initialSrcOffset = 0,
+            initialVersion = 4,
+            initialProtocol = 0,
+            initialPayloadStart = 0,
+            initialPayloadLength = 0,
+            initialSrcLow = 0L,
+            initialDstLow = 0L,
+            initialFrame = -1,
+        )
+
         /**
          * 测试 / 无原始报文场景的构造: 地址直接给定, 立刻拷进一个私有缓冲区。
          *
@@ -432,23 +506,69 @@ object IpPacketParser {
             payloadStart: Int,
             payloadLength: Int,
         ) : this(
-            buffer = addressPairBuffer(srcIp, dstIp),
-            srcOffset = 0,
-            version = if (srcIp.address.size == 16) 6 else 4,
-            protocol = protocol,
-            payloadStart = payloadStart,
-            payloadLength = payloadLength,
-            srcLow = addressLow32(srcIp),
-            dstLow = addressLow32(dstIp),
-            frame = frameId,
+            initialBuffer = addressPairBuffer(srcIp, dstIp),
+            initialSrcOffset = 0,
+            initialVersion = if (srcIp.address.size == 16) 6 else 4,
+            initialProtocol = protocol,
+            initialPayloadStart = payloadStart,
+            initialPayloadLength = payloadLength,
+            initialSrcLow = addressLow32(srcIp),
+            initialDstLow = addressLow32(dstIp),
+            initialFrame = frameId,
         )
 
+        /**
+         * 把本对象整体重绑到刚解析出的包 (复用目标专用, 见 [parseIpv4Header] 的 `into` 重载)。
+         *
+         * 清空惰性地址缓存是**正确性**要求: 不清的话, 同一帧里解析下一个包后读地址会命中上一个包的缓存
+         * (同一帧内代际哨兵是静默的)。
+         */
+        @Suppress("LongParameterList")
+        internal fun reset(
+            newBuffer: ByteBuffer,
+            newSrcOffset: Int,
+            newVersion: Int,
+            newProtocol: Int,
+            newPayloadStart: Int,
+            newPayloadLength: Int,
+            newSrcLow: Long,
+            newDstLow: Long,
+            newFrame: Int,
+        ) {
+            this.buffer = newBuffer
+            this.srcOffset = newSrcOffset
+            this.version = newVersion
+            this.protocol = newProtocol
+            this.payloadStart = newPayloadStart
+            this.payloadLength = newPayloadLength
+            this.srcLow = newSrcLow
+            this.dstLow = newDstLow
+            this.frame = newFrame
+            this.invalidated = false
+            this.srcCache = null
+            this.dstCache = null
+        }
+
+        /** 解析失败: 清缓存并保持失效, 使后续惰性读取必定被 [staleAddressReads] 计数。 */
+        internal fun invalidate() {
+            invalidated = true
+            srcCache = null
+            dstCache = null
+        }
+
         private fun materialize(offset: Int): InetAddress {
-            if (frame != frameId) staleReads.incrementAndGet()
+            if (invalidated || frame != frameId) staleReads.incrementAndGet()
             val bytes = addressBytes(buffer, offset, version)
             return bytes?.let { InetAddress.getByAddress(it) } ?: InetAddress.getLoopbackAddress()
         }
     }
+
+    /**
+     * 新建一个可复用的解析目标 (传给 [parseIpv4Header]/[parseIpv6Header] 的 `into` 参数)。
+     *
+     * 每个线程或包循环建一个, **不是每包一个**; 目标内的惰性地址缓存会在每次解析时清空。
+     */
+    internal fun newParseTarget(): ParsedPacket = ParsedPacket()
 
     private fun addressPairBuffer(
         srcIp: InetAddress,

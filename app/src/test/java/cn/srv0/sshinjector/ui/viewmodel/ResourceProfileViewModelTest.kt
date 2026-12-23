@@ -5,7 +5,6 @@ import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
-import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.AppCategory
 import cn.srv0.sshinjector.domain.model.ResourceTier
@@ -15,27 +14,20 @@ import cn.srv0.sshinjector.domain.vpn.AppUsageStore
 import cn.srv0.sshinjector.domain.vpn.AppUsageSummary
 import cn.srv0.sshinjector.domain.vpn.ResourceLimits
 import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
+import cn.srv0.sshinjector.testing.MainDispatcherRule
+import cn.srv0.sshinjector.testing.awaitState
+import cn.srv0.sshinjector.testing.cancelAndDrain
 import cn.srv0.sshinjector.ui.screen.settings.AppUidLabels
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.ArgumentMatchers.anyInt
 import org.mockito.kotlin.any
@@ -53,24 +45,24 @@ import org.mockito.kotlin.whenever
  *
  * 基座按计划 §3.1: 真实 [ResourceLimits] (纯 JVM 无参构造) + 其余 Android/重依赖全 mock
  * ([SettingsDataStore]/[AppUsageStore]/[AppUidLabels]/[AppCategoryClassifier]/[Context])。
- * ViewModel 的 `withContext(Dispatchers.Default)` 段跑在真实线程上, 所以等待用真实调度器计时的
- * 有界 [awaitState] (5s), 不 sleep、不用无界 `first()`。
+ *
+ * 两套时钟并存, 别混用:
+ * - **虚拟时间**: [MainDispatcherRule] 把 Main 换成 `StandardTestDispatcher`, 每个用例用
+ *   `runTest(mainRule.testDispatcher)` 复用同一个 scheduler。ViewModel 在 Main 上的协程
+ *   (`viewModelScope.launch`) 与 `advanceUntilIdle()` 都由这套虚拟时钟驱动。
+ * - **真实时间**: ViewModel 的 `withContext(Dispatchers.Default)` 段跑在真实线程池上, 虚拟时钟
+ *   推不动它们; 等待统一走真实调度器计时的有界 [awaitState] (5s `withTimeout`), 不 sleep、
+ *   不用无界 `first()`。`runTest` 在测试体挂起时会继续推进虚拟时间, 所以这些等待只能由真实
+ *   线程满足 predicate 来结束 (超时即用例失败) —— 这也是不能把它们换成虚拟延迟的原因。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ResourceProfileViewModelTest {
-    @Before
-    fun setUp() {
-        Dispatchers.setMain(StandardTestDispatcher())
-    }
-
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
+    @get:Rule
+    val mainRule = MainDispatcherRule()
 
     @Test
     fun `init refresh publishes tier limits quotas caps labels and rows`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val f = Fixture(this, tier = MutableStateFlow("BULK"))
             try {
                 f.stubStoreDefaults()
@@ -120,7 +112,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `selecting custom applies the stored custom connection cap`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val f = Fixture(this, tier = MutableStateFlow("DAY"), customMax = MutableStateFlow(120))
             try {
                 f.stubStoreDefaults()
@@ -140,7 +132,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `selecting a preset tier ignores the stored custom cap`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val f = Fixture(this, tier = MutableStateFlow("DAY"), customMax = MutableStateFlow(120))
             try {
                 f.stubStoreDefaults()
@@ -160,7 +152,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `custom connection cap is clamped into the supported range`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val f = Fixture(this)
             try {
                 f.stubStoreDefaults()
@@ -182,7 +174,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `category slider change normalizes to 100 and pins manual quotas`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val f = Fixture(this)
             try {
                 f.stubStoreDefaults()
@@ -211,7 +203,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `reset quotas clears the manual keys and returns to tier defaults`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val csv = AppCategory.entries.joinToString(",") { if (it == AppCategory.OTHER) "50" else "10" }
             val f = Fixture(this, categoryCsv = MutableStateFlow(csv), manualQuotas = MutableStateFlow(true))
             try {
@@ -233,7 +225,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `malformed quota csv falls back to tier defaults`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val f = Fixture(this, tier = MutableStateFlow("LITE"), categoryCsv = MutableStateFlow("1,2,3"))
             try {
                 f.stubStoreDefaults()
@@ -246,7 +238,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `limit edit actions forward their clear flags`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val f = Fixture(this)
             try {
                 f.stubStoreDefaults()
@@ -270,7 +262,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `saving an app limit refreshes the limit rows`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val f = Fixture(this)
             try {
                 f.stubStoreDefaults()
@@ -294,7 +286,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `installed app picker loads filters dedupes sorts and is single-shot`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val pm = mock<PackageManager>()
             val f = Fixture(this, pm = pm)
             // 先构造列表再 stub: resolveInfo 内部也会 stub appInfo, 嵌套在 thenReturn 之前会触发
@@ -326,7 +318,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `installed app picker failure keeps the list empty and allows a retry`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val pm = mock<PackageManager>()
             val f = Fixture(this, pm = pm)
             whenever(pm.queryIntentActivities(any(), anyInt())).thenThrow(RuntimeException("binder died"))
@@ -345,7 +337,7 @@ class ResourceProfileViewModelTest {
 
     @Test
     fun `applying analysis records an undo snapshot that restores the previous settings`() =
-        runTest {
+        runTest(mainRule.testDispatcher) {
             val f =
                 Fixture(
                     this,
@@ -416,7 +408,7 @@ class ResourceProfileViewModelTest {
         val viewModel: ResourceProfileViewModel
 
         init {
-            Dispatchers.setMain(StandardTestDispatcher(scope.testScheduler))
+            // Main 由 [MainDispatcherRule] 提供, 且 runTest(mainRule.testDispatcher) 与它共享 scheduler。
             // autoSummary 是 init refresh 的落点标记: 只有"这一轮 refresh 已发布"才会出现它
             limits.setAutoSummary(READY_MARKER)
             whenever(settings.resourceTierOrNull).thenReturn(tier)
@@ -442,11 +434,13 @@ class ResourceProfileViewModelTest {
         /** 等 init 的那一轮 refresh 真正发布 (marker 只由 loadState 的末尾写入)。 */
         suspend fun ready(): ResourceUiState = await { !it.busy && it.autoSummary == READY_MARKER }
 
-        suspend fun await(predicate: (ResourceUiState) -> Boolean): ResourceUiState = awaitState(viewModel, predicate)
+        @Suppress("ktlint:standard:function-signature") // 单行签名 + 长表达式: 两条规则互斥
+        suspend fun await(predicate: (ResourceUiState) -> Boolean): ResourceUiState =
+            awaitState(viewModel.state, predicate = predicate)
 
         suspend fun close() {
-            cancelAndDrain(viewModel)
-            // 取消后可能还有一条已排到 Main 的续体: 在 resetMain 之前把它跑掉。
+            viewModel.cancelAndDrain()
+            // 取消后可能还有一条已排到 Main 的续体: 在 MainDispatcherRule 复位 Main 之前把它跑掉。
             scope.testScheduler.advanceUntilIdle()
         }
     }
@@ -488,27 +482,6 @@ class ResourceProfileViewModelTest {
         return info
     }
 }
-
-/** 有界等待 ViewModel 状态 (计划 §3.2 词汇): 真实线程的结果在真实调度器上按真实时间计时。 */
-private suspend fun awaitState(
-    vm: ResourceProfileViewModel,
-    predicate: (ResourceUiState) -> Boolean,
-): ResourceUiState =
-    withContext(Dispatchers.Default) {
-        withTimeout(AWAIT_TIMEOUT_MS) { vm.state.first(predicate) }
-    }
-
-/** 取消 ViewModel 作用域并等子协程结束, 避免续体在 resetMain 之后回到 Main 线程。 */
-private suspend fun cancelAndDrain(vm: ResourceProfileViewModel) {
-    vm.viewModelScope.cancel()
-    val job = vm.viewModelScope.coroutineContext[Job] ?: return
-    withContext(Dispatchers.Default) {
-        withTimeout(AWAIT_TIMEOUT_MS) { job.join() }
-    }
-}
-
-/** 真实线程等待的上限; 超时即用例失败 (不会挂死 CI)。 */
-private const val AWAIT_TIMEOUT_MS = 5_000L
 
 /** init refresh 的落点标记 (见 Fixture.ready)。 */
 private const val READY_MARKER = "ready"

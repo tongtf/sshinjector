@@ -15,7 +15,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -30,7 +29,7 @@ import org.mockito.kotlin.whenever
  *
  * 只直接调用映射函数, **不推进测试调度器**: `MainViewModel` 的 init 会启动资源监控等
  * 永不结束的轮询, `advanceUntilIdle` 会永不返回。`MainDispatcherRule` 提供 Main,
- * `runTest(mainRule.testDispatcher)` 与之共享同一个 scheduler。构造后立即断言, 末尾取消 `viewModelScope`。
+ * `mainRule.runRuleTest` 与之共享同一个 scheduler。构造后立即断言, 末尾取消 `viewModelScope`。
  * 状态文案的完整分支已由 [cn.srv0.sshinjector.MainViewModelFormatTest] 覆盖, 这里只验证
  * applyVpnStateToUi 把 state 映射进 UiState 的字段语义 (连接态 / 行状态表 / exitIp / 文案接线)。
  */
@@ -41,7 +40,7 @@ class MainViewModelStateTest {
 
     @Test
     fun `server id zero clears the row status table`() =
-        runTest(mainRule.testDispatcher) {
+        mainRule.runRuleTest {
             val fixture = Fixture()
             try {
                 fixture.viewModel.mutableUiState.update {
@@ -58,7 +57,7 @@ class MainViewModelStateTest {
 
     @Test
     fun `healthy connected state maps to a Connected row and surfaces exit ip`() =
-        runTest(mainRule.testDispatcher) {
+        mainRule.runRuleTest {
             val fixture = Fixture()
             try {
                 fixture.applyState(
@@ -83,7 +82,7 @@ class MainViewModelStateTest {
 
     @Test
     fun `unverified or failed-step connected state maps to Degraded`() =
-        runTest(mainRule.testDispatcher) {
+        mainRule.runRuleTest {
             val fixture = Fixture()
             try {
                 val target = server(7)
@@ -108,7 +107,7 @@ class MainViewModelStateTest {
 
     @Test
     fun `failed status is kept verbatim and not connected`() =
-        runTest(mainRule.testDispatcher) {
+        mainRule.runRuleTest {
             val fixture = Fixture()
             try {
                 fixture.applyState(
@@ -131,7 +130,7 @@ class MainViewModelStateTest {
 
     @Test
     fun `exit ip is only surfaced while connected`() =
-        runTest(mainRule.testDispatcher) {
+        mainRule.runRuleTest {
             val fixture = Fixture()
             try {
                 val target = server(1)
@@ -159,7 +158,7 @@ class MainViewModelStateTest {
 
     @Test
     fun `status table keeps only the current server row`() =
-        runTest(mainRule.testDispatcher) {
+        mainRule.runRuleTest {
             val fixture = Fixture()
             try {
                 fixture.viewModel.mutableUiState.update {
@@ -176,7 +175,7 @@ class MainViewModelStateTest {
 
     @Test
     fun `status display is wired through the context resolver`() =
-        runTest(mainRule.testDispatcher) {
+        mainRule.runRuleTest {
             val fixture = Fixture()
             try {
                 fixture.applyState(VpnState(status = VpnState.VpnStatus.Connected, server = server(1), verified = true))
@@ -188,7 +187,7 @@ class MainViewModelStateTest {
 
     @Test
     fun `reset peak rate clears samples peaks and published fields`() =
-        runTest(mainRule.testDispatcher) {
+        mainRule.runRuleTest {
             val fixture = Fixture()
             try {
                 fixture.viewModel.peakSamples.addLast(longArrayOf(1L, 10L, 20L))
@@ -212,7 +211,7 @@ class MainViewModelStateTest {
     /**
      * MainViewModel 的最小构造基座。
      *
-     * `MainDispatcherRule` 在用例前已把 Main 换成与 `runTest` 共享 scheduler 的
+     * `MainDispatcherRule` 在用例前已把 Main 换成与 `runRuleTest` 共享 scheduler 的
      * StandardTestDispatcher: init 的 launch 必须落在测试调度器上。
      * 不推进调度器, 所以 mock 依赖只需满足**构造期**的同步访问: init 的 `context.getString` 与
      * `allServers` 属性对 `serverRepository.allServersFlow` 的立即求值。

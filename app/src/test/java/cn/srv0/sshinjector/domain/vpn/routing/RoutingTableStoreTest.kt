@@ -26,6 +26,7 @@ import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * 路由快照持有者 (设计 §8.10): 从 DataStore + Room 组装 [RoutingSnapshot], 数据面无锁读 [RoutingTableStore.current]。
@@ -56,7 +57,7 @@ class RoutingTableStoreTest {
 
     @Test
     fun `refresh builds the snapshot from settings and enabled exits`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val hk = exit("hk")
             val jp = exit("jp", priority = 200)
             val repo =
@@ -82,7 +83,7 @@ class RoutingTableStoreTest {
 
     @Test
     fun `disabled switch yields the canonical disabled snapshot and parses nothing`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val repo =
                 mock<ProxyExitRepository> {
                     onBlocking { getEnabled() } doReturn listOf(exit("hk"))
@@ -108,7 +109,7 @@ class RoutingTableStoreTest {
 
     @Test
     fun `reset returns to the canonical disabled snapshot`() =
-        runTest {
+        runTest(timeout = 30.seconds) {
             val repo =
                 mock<ProxyExitRepository> {
                     onBlocking { getEnabled() } doReturn listOf(exit("hk"))

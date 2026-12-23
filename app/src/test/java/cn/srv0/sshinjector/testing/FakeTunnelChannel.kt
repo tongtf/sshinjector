@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * - **有界回程读**: [feed] 灌数据, 没数据时 read 最多等 [READ_TIMEOUT_MS] 就抛
  *   [AssertionError] (而不是永久阻塞或静默 EOF); [closeInput]/[disconnect] 之后恒返回 -1;
  * - **连接闸门**: [gateConnect] 让 [connect] 停在"正在建连", 由测试放开;
+ * - **建连结果可配置**: [connectResult] 控制 [connect] 返回值, [connectThrows] 让它在记录调用后
+ *   原样抛出指定异常 (拒绝矩阵用例需要"connect 抛错"这条出口);
  * - **会话归因**: [loseSession] 翻转 [transportAlive] 并结束回程, 供 `TargetEof.SESSION_LOST`
  *   三态用例使用 (真假通道默认 `transportAlive = true`)。
  *
@@ -34,6 +36,8 @@ class FakeTunnelChannel(
     private val connectResult: Boolean = true,
     /** false = [inputStream]/[outputStream] 返回 null, 模拟没有数据流面的通道。 */
     private val streamsAvailable: Boolean = true,
+    /** 非 null = [connect] 记录本次调用后原样抛出它 (优先于 [connectResult], 且不进闸门)。 */
+    private val connectThrows: Throwable? = null,
 ) : TunnelChannel {
     /** 所属传输层是否还活着; [loseSession] 置 false。 */
     @Volatile
@@ -106,6 +110,7 @@ class FakeTunnelChannel(
     override fun connect(timeoutMs: Int): Boolean {
         connectCalls.incrementAndGet()
         connectTimeouts += timeoutMs
+        connectThrows?.let { throw it }
         val gate = connectGate ?: return connectResult && connected
         connectEntered.countDown()
         val released =

@@ -82,7 +82,7 @@ internal fun ServerEditEffects(
     LaunchedEffect(serverId, host, port) {
         if (isNew) return@LaunchedEffect
         delay(FINGERPRINT_DEBOUNCE_MS)
-        viewModel.refreshStoredFingerprint(host, port.toIntOrNull() ?: 0)
+        viewModel.refreshStoredFingerprint(host, port.toIntOrNull() ?: 0, serverId)
     }
 
     UiMessageSnackbar(snackbarHostState, viewModel.error)
@@ -343,6 +343,32 @@ internal fun ServerBasicInfoCard(
     }
 }
 
+/** 指纹区块主行的展示内容 ([fingerprintLine] 的返回值; 纯数据便于 JVM 单测)。 */
+internal sealed interface FingerprintLine {
+    /** 合法指纹原文。 */
+    data class Plain(
+        val value: String,
+    ) : FingerprintLine
+
+    /** 畸形记录: [reason] 由 UI 套既有错误文案 [R.string.server_edit_error_load_fingerprint]。 */
+    data class Error(
+        val reason: String,
+    ) : FingerprintLine
+}
+
+/**
+ * 指纹区块主行: Present → 指纹原文; Malformed → 错误原因; None → null (UI 显示「尚未信任」)。
+ *
+ * 畸形记录不是读取异常, 因此不进 Snackbar, 而是在区块内做成 supporting text,
+ * 重置按钮照常显示 (它是用户清除畸形记录的唯一入口)。
+ */
+internal fun fingerprintLine(state: StoredFingerprintUi): FingerprintLine? =
+    when (state.status) {
+        FingerprintStatus.PRESENT -> state.fingerprint?.let(FingerprintLine::Plain)
+        FingerprintStatus.MALFORMED -> FingerprintLine.Error(state.malformedReason.orEmpty())
+        FingerprintStatus.NONE -> null
+    }
+
 /** 基础信息卡尾部: 密钥选择器 + 错误/提示 + 已信任主机指纹区块 (非新建时)。 */
 @Composable
 internal fun ServerKeySection(
@@ -355,7 +381,7 @@ internal fun ServerKeySection(
     onToggleKeyDropdown: () -> Unit,
     onGenerateKey: () -> Unit,
     keyAliasErrorText: String?,
-    storedFingerprint: String?,
+    storedFingerprint: StoredFingerprintUi,
     onResetHostKey: () -> Unit,
 ) {
     KeyAliasSelector(
@@ -385,16 +411,68 @@ internal fun ServerKeySection(
             fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Text(
-            storedFingerprint ?: stringResource(R.string.server_host_fingerprint_none),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
+        when (val line = fingerprintLine(storedFingerprint)) {
+            null ->
+                // 只有组合状态真的是 NONE 才能说"尚未信任": DB 有钉 (DB_ONLY) 或记录冲突时
+                // known_hosts 可能只是缺行, 说未信任会误导。
+                if (storedFingerprint.trustStatus == TrustRecordStatus.NONE) {
+                    Text(
+                        stringResource(R.string.server_host_fingerprint_none),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            is FingerprintLine.Plain ->
+                Text(
+                    line.value,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            is FingerprintLine.Error ->
+                Text(
+                    stringResource(R.string.server_edit_error_load_fingerprint, line.reason),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+        }
+        // DB 是 check() 的权威源: 文件缺行或两份记录冲突时单独列出, 方便用户带外核对。
+        if (storedFingerprint.trustStatus == TrustRecordStatus.DB_ONLY ||
+            storedFingerprint.trustStatus == TrustRecordStatus.CONFLICT
+        ) {
+            storedFingerprint.dbFingerprint?.let { dbFingerprint ->
+                Text(
+                    stringResource(R.string.server_host_key_db_label),
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    dbFingerprint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+        when (storedFingerprint.trustStatus) {
+            TrustRecordStatus.CONFLICT ->
+                Text(
+                    stringResource(R.string.server_host_key_conflict),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            TrustRecordStatus.DB_ONLY ->
+                Text(
+                    stringResource(R.string.server_host_key_db_only),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            else -> Unit
+        }
         Text(
             stringResource(R.string.server_host_fingerprint_hint),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        // 畸形记录也保留重置按钮: 它是用户清除损坏记录、重新信任的唯一入口。
         OutlinedButton(
             onClick = onResetHostKey,
             modifier = Modifier.fillMaxWidth(),

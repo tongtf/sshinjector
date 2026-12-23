@@ -22,6 +22,22 @@ package cn.srv0.sshinjector.domain.vpn
  * @param tunControlDroppedBytes 同上的字节数
  * @param tunTrailingDropped 定界失败被丢弃的残留字节
  * @param tunNoInterfaceDropped 无 TUN 接口时丢弃的包数
+ * @param logDropped 应用内日志因缓冲满 (慢订阅者) 被丢弃的行数 = `AppLogHub.emitFailureCount()`。
+ *   进程级累计、跨会话不清零 —— 判读看两次快照之差。快照本身也走同一日志出口: 缓冲满时它自己
+ *   也可能被丢, 所以该值只保证"已写出的快照"可见
+ * @param auditLines 审计环当前行数 = `AppLogHub.auditSnapshot().size` (WARNING/ERROR 的独立有界副本,
+ *   进程级、跨会话不清零)。普通日志丢了, 故障证据仍在这里
+ * @param auditDropped 审计环满时被淘汰的故障行数 = `AppLogHub.auditDroppedCount()`。与 [auditLines]
+ *   分两次加锁读取, 并发写入下两值可能差一条 —— 只作诊断, 不参与任何决策
+ * @param dnsTagRejected 当前 TUN 写出口因 DNS 会话代际不符而拒绝的应答数 =
+ *   `TunWriter.tagRejectedCount()`。**按出口实例计数 (会话级)**: 每次 `startTunWriter` 新建出口
+ *   即从 0 开始, 断开重连后归零 (与进程级、跨会话累计的 [logDropped]/[auditLines] 口径相反)。
+ *   生产上必须恒为 0; 非 0 = 旧会话应答被结构性挡在新出口之外 (安全, 但说明有路径没复核干净)。
+ *   只作诊断, 不参与任何决策
+ * @param reconcilerJobs 出口对账 scope 的存活子任务数 =
+ *   `VpnController.reconcilerJobCount()`。该 scope 刻意是**进程级** (不随会话取消), 正常恒为
+ *   1 (对账 collector); 跨 connect/disconnect 不增长。持续增长 = 每次会话多留一条常驻任务
+ *   (对账 scope 泄漏)。只作诊断, 不参与任何决策
  * @param tcpDiagnostics `PacketProcessor.tcpDiagnostics()`
  * @param udpDiagnostics `PacketProcessor.udpDiagnostics()`
  * @param ipv6Diagnostics `PacketProcessor.ipv6Diagnostics()`
@@ -42,6 +58,11 @@ internal data class DataPlaneSnapshot(
     val tunControlDroppedBytes: Long,
     val tunTrailingDropped: Long,
     val tunNoInterfaceDropped: Long,
+    val logDropped: Long,
+    val auditLines: Int,
+    val auditDropped: Long,
+    val dnsTagRejected: Long = 0,
+    val reconcilerJobs: Int = 0,
     val resourceDiagnostics: String,
     val tcpDiagnostics: String,
     val udpDiagnostics: String,
@@ -63,6 +84,20 @@ internal data class DataPlaneSnapshot(
                 add("TUN 写丢弃 $tunControlDropped 个(${tunControlDroppedBytes}B 控制包)")
                 add("TUN 残留未解析 ${tunTrailingDropped}B")
                 add("TUN 接口空丢包 $tunNoInterfaceDropped")
+                // 日志丢弃: AppLogHub.tryEmit 失败数 (慢订阅者占满 replay+extra 缓冲)。
+                // 紧挨 TUN 丢弃计数 = 所有"丢了什么"聚在同一段; 0 也显式打印,
+                // "字段缺失"与"确实是 0" 能区分开。
+                add("日志丢弃 $logDropped")
+                // 审计环: WARNING/ERROR 的第二份有界副本, 普通流丢行时故障证据仍在这里。
+                // 与日志丢弃紧邻且同样 0 也显式打印 (空环 vs 字段缺失必须可分)。
+                add("审计日志 $auditLines(丢弃 $auditDropped)")
+                // DNS 代际拒绝: 按写出口实例计数 (会话级, 换出口即归零), 与上面两个进程级
+                // 计数口径相反。生产上必须恒为 0, 0 也显式打印 (字段缺失与 0 必须可分)。
+                add("DNS 代际拒绝 $dnsTagRejected")
+                // 出口对账 scope 的存活子任务数: 该 scope 是进程级、刻意不随会话取消,
+                // 正常恒为 1 (对账 collector)。0 也显式打印 (字段缺失与 0 必须可分),
+                // 持续增长才是泄漏 (每次会话多留一条常驻任务)。
+                add("reconciler 子任务 $reconcilerJobs")
                 listOf(
                     resourceDiagnostics,
                     tcpDiagnostics,

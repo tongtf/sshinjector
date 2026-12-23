@@ -9,6 +9,7 @@ import org.xbill.DNS.Rcode
 import org.xbill.DNS.Record
 import org.xbill.DNS.Type
 import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 显式中止一条在途查询 (protect 未注入 / protect 失败 / 受保护查询超时)。
@@ -48,22 +49,58 @@ internal fun DnsInterceptor.takePendingQueryOrNull(queryId: Int): DnsInterceptor
 }
 
 /**
+ * 跨会话陈旧应答的拒绝数 (进程级累计)。
+ *
+ * 与队列满丢弃 [DnsInterceptor.droppedDnsResponses] **分开**: 非零只说明会话切换时还有
+ * 在途查询回来 (正常的边界竞争), 不是投递端跟不上。两种成因混在一起时前者会让后者
+ * 看起来比实际更严重, 也无法判断队列本身是否健康。
+ */
+private val staleDnsResponses = AtomicLong(0)
+
+/**
  * 把 DNS 应答放入待投递队列 (唯一入口, 见 [PENDING_RESPONSE_CAPACITY])。
+ *
+ * 代际比对与入队在同一把 [DnsInterceptor.sessionLock] 内完成 (与 [resetSessionState] 互斥):
+ * 两步之间若插入一次 reset (推进代际并排空队列), 旧会话组出的应答就会留在新会话的队列里,
+ * 被新会话投递到新 TUN (旧客户端的 5-tuple, 端口复用时甚至答错查询)。
  *
  * 队列满只**计数 + 节流 WARNING**, 不改变控制流: 调用点分布在上行解析/缓存/错误应答
  * 各路径, 抛异常或阻塞会污染 DNS 处理协程; 丢掉的应答由客户端重试自然补回。
  *
- * @return true = 已入队; false = 队列满, 已计入 [droppedDnsResponses]
+ * @return true = 已入队; false = 跨会话被拒, 或队列满 (已计入 [droppedDnsResponses])
  */
 internal fun DnsInterceptor.offerDnsResponse(resp: DnsInterceptor.DnsResponse): Boolean {
-    if (pendingResponses.trySend(resp).isSuccess) return true
-    val dropped = droppedDnsResponses.incrementAndGet()
+    // 锁内的日志路径是非阻塞的 (AppLogHub 只做 CHM 与 SharedFlow.tryEmit), 不引入等待。
+    synchronized(sessionLock) {
+        if (resp.generation != sessionGeneration.get()) {
+            rejectStaleDnsResponse()
+            return false
+        }
+        if (pendingResponses.trySend(resp).isSuccess) return true
+        val dropped = droppedDnsResponses.incrementAndGet()
+        VpnController.appLogThrottled(
+            "DNS 应答丢弃 · 队列已满 (累计 $dropped)",
+            level = LogLevel.WARNING,
+            throttleKey = "DNS 应答丢弃",
+        )
+        return false
+    }
+}
+
+/**
+ * 记一次跨会话陈旧应答 (代际不符): 计数 + 节流 INFO。
+ *
+ * 调用方必须持 [DnsInterceptor.sessionLock] (与代际比对同临界区), 由 [offerDnsResponse]、
+ * [commitDnsResponse] 与 [acceptForDelivery] 共用 —— 三个拒绝点的口径必须一致, 且
+ * [staleDnsResponses] 与队列满的 [DnsInterceptor.droppedDnsResponses] 始终分开。
+ */
+internal fun DnsInterceptor.rejectStaleDnsResponse() {
+    val stale = staleDnsResponses.incrementAndGet()
     VpnController.appLogThrottled(
-        "DNS 应答丢弃 · 队列已满 (累计 $dropped)",
-        level = LogLevel.WARNING,
-        throttleKey = "DNS 应答丢弃",
+        "DNS 陈旧应答丢弃 · 会话已切换 (累计 $stale)",
+        level = LogLevel.INFO,
+        throttleKey = "DNS 陈旧应答丢弃",
     )
-    return false
 }
 
 /** 仅供单测: 直接调用 [offerDnsResponse] (需要私有队列的满队列语义)。 */
@@ -73,6 +110,10 @@ internal fun DnsInterceptor.offerDnsResponseForTest(resp: DnsInterceptor.DnsResp
 /** 仅供单测: 读应答队列溢出丢弃数 (断言"满队列必须计数")。 */
 @VisibleForTesting
 internal fun DnsInterceptor.droppedDnsResponsesForTest(): Long = droppedDnsResponses.get()
+
+/** 仅供单测: 读跨会话陈旧应答的拒绝数 (断言"reset 之后旧代际应答不得入队")。 */
+@VisibleForTesting
+internal fun DnsInterceptor.staleDnsResponsesForTest(): Long = staleDnsResponses.get()
 
 /** 仅供单测: 把内部查询 ID 计数器推到指定位 (断言 65535 → 1 回绕)。 */
 @VisibleForTesting
@@ -91,6 +132,30 @@ internal fun DnsInterceptor.nextQueryIdForTest(): Int = nextQueryId()
 @Suppress("ktlint:standard:function-signature")
 internal suspend fun DnsInterceptor.pollResponse(): DnsInterceptor.DnsResponse? =
     pendingResponses.receiveCatching().getOrNull()
+
+/**
+ * 投递前复核 (delivery loop 专用): 这条已取出的应答是否仍属于当前会话。
+ *
+ * [pollResponse] 取到条目之后、写 TUN 之前可能插入一次 [resetSessionState] (断开或重连):
+ * reset 能排空队列, 却管不到**已经在手**的那一条。不复核就会把它写进新会话的 TUN
+ * (旧客户端的 5-tuple, 端口复用时甚至答错查询) —— 这是入队侧代际校验之后的残余窗口。
+ *
+ * 返回 false 时已计入 [staleDnsResponses] (与 [offerDnsResponse]/[commitDnsResponse] 同一口径)
+ * 并节流记一条 INFO, 调用方**不得**再写 TUN。
+ *
+ * 比对与计数在 [DnsInterceptor.sessionLock] 内 (短临界区, 与 reset 互斥); **TUN 写必须在
+ * 锁外**: writeBlocking 在队列满时最长等 10s, 持锁会把断开路径的 resetSessionState 一起卡住。
+ * 因此本函数只把窗口缩到"复核之后 → 真正写 TUN"的一瞬, 不是零窗口。
+ */
+internal fun DnsInterceptor.acceptForDelivery(resp: DnsInterceptor.DnsResponse): Boolean {
+    synchronized(sessionLock) {
+        if (resp.generation != sessionGeneration.get()) {
+            rejectStaleDnsResponse()
+            return false
+        }
+    }
+    return true
+}
 
 /**
  * 排空待发送 DNS 响应队列。

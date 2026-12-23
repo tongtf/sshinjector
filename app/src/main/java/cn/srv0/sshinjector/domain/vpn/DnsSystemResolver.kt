@@ -203,6 +203,84 @@ internal fun DnsInterceptor.resolveLocally(
 }
 
 /**
+ * 提交一条已通过报文/QUESTION 校验、且已从 [DnsInterceptor.pendingQueries] 取出的真实应答
+ * (即 [onDnsResponse] 的写阶段)。
+ *
+ * 整段在 [DnsInterceptor.sessionLock] 内完成: 先复查 [DnsInterceptor.DnsPendingQuery.generation],
+ * 再写 [DnsInterceptor.dnsCache] 与 [DnsInterceptor.realIpToDomain], 最后入队。
+ * [takePendingQueryOrNull] 的代际校验与这里之间存在窗口 (take 之后才 resetSessionState),
+ * 不复查就会把旧会话的应答写进新会话的缓存与真实 IP 映射; 写入与入队也必须与 reset 互斥,
+ * 否则 reset 刚清理完又被"随后写回"的旧数据覆盖。
+ *
+ * @return true = 未跨会话 (已尝试入队; 队列满仍按旧语义算 true, 只计入 droppedDnsResponses);
+ *   false = 会话已切换, 什么都没写 (已计入 staleDnsResponses)。
+ */
+internal fun DnsInterceptor.commitDnsResponse(
+    pending: DnsInterceptor.DnsPendingQuery,
+    response: Message,
+    records: List<Record>,
+): Boolean {
+    synchronized(sessionLock) {
+        if (pending.generation != sessionGeneration.get()) {
+            rejectStaleDnsResponse()
+            return false
+        }
+
+        // 缓存结果 (真实 IP 应答固定直连标签)
+        val cacheKey =
+            cacheEntryKey(
+                dnsCacheKey(pending.question.name, pending.question.type),
+                DnsInterceptor.CACHE_TAG_DIRECT,
+            )
+        // 只缓存成功且有答案的响应: NXDOMAIN/SERVFAIL/空 ANSWER 若按 300s 缓存,
+        // 上游一次抖动会让域名在 5 分钟内一直"解析不到"。
+        if (response.header.rcode == Rcode.NOERROR && records.isNotEmpty()) {
+            val minTtl = records.map { it.ttl }.minOrNull() ?: 300
+            cacheDns(
+                cacheKey,
+                DnsInterceptor.CacheEntry(
+                    records = records.toList(),
+                    expireAt = System.currentTimeMillis() + minTtl * 1000,
+                ),
+            )
+        }
+
+        // 建立 IP → 域名映射 (A/AAAA 记录)。
+        // 本函数只由 sendDnsOverProtectedSocket 调用 (SYSTEM / DOMAIN_SPLIT 未命中),
+        // 回包里的**都是真实 IP** —— 必须进 realIpToDomain 而不是假 IP 表,
+        // 否则真实 IP 的巨大基数会把 16384 条假 IP 映射逐出 (策略同 rebuildFakeIpMappings)。
+        val qname = pending.question.name.toString(true)
+        for (record in records) {
+            val addr =
+                when (record) {
+                    is org.xbill.DNS.ARecord -> record.address.hostAddress
+                    is org.xbill.DNS.AAAARecord -> record.address.hostAddress
+                    else -> null
+                }
+            if (addr != null) realIpToDomain.put(addr, qname)
+        }
+
+        // 恢复原始查询 ID
+        response.header.setID(pending.originalQueryId)
+
+        // 放入响应队列 (offerDnsResponse 在本锁内可重入地再比对一次代际, 不会放走旧会话)
+        // pending.dstIp 是 DNS 服务器 IP (对于 SYSTEM 模式是物理网卡的 DNS，对于 REMOTE 是 8.8.8.8 等)
+        offerDnsResponse(
+            DnsInterceptor.DnsResponse(
+                srcIp = pending.dstIp ?: InetAddress.getByName("8.8.8.8"),
+                dstIp = pending.srcIp,
+                dstPort = pending.srcPort,
+                data = response.toWire(),
+                // 用 pending 的代际而非当前值: take 之后 reset 的话当前值已是新会话,
+                // 这条旧 TUN 的应答会被当成新会话的应答投递出去。
+                generation = pending.generation,
+            ),
+        )
+        return true
+    }
+}
+
+/**
  * 处理来自远程 DNS 的响应
  *
  * **必须先解析并校验报文头** (QR 已置位 + header.id == queryId) **并交叉校验 QUESTION 段**
@@ -273,55 +351,9 @@ internal fun DnsInterceptor.onDnsResponse(
 
     try {
         val records = response.getSection(Section.ANSWER)
-
-        // 缓存结果 (真实 IP 应答固定直连标签)
-        val cacheKey =
-            cacheEntryKey(
-                dnsCacheKey(pending.question.name, pending.question.type),
-                DnsInterceptor.CACHE_TAG_DIRECT,
-            )
-        // 只缓存成功且有答案的响应: NXDOMAIN/SERVFAIL/空 ANSWER 若按 300s 缓存,
-        // 上游一次抖动会让域名在 5 分钟内一直"解析不到"。
-        if (response.header.rcode == Rcode.NOERROR && records.isNotEmpty()) {
-            val minTtl = records.map { it.ttl }.minOrNull() ?: 300
-            cacheDns(
-                cacheKey,
-                DnsInterceptor.CacheEntry(
-                    records = records.toList(),
-                    expireAt = System.currentTimeMillis() + minTtl * 1000,
-                ),
-            )
-        }
-
-        // 建立 IP → 域名映射 (A/AAAA 记录)。
-        // 本函数只由 sendDnsOverProtectedSocket 调用 (SYSTEM / DOMAIN_SPLIT 未命中),
-        // 回包里的**都是真实 IP** —— 必须进 realIpToDomain 而不是假 IP 表,
-        // 否则真实 IP 的巨大基数会把 16384 条假 IP 映射逐出 (策略同 rebuildFakeIpMappings)。
-        val qname = pending.question.name.toString(true)
-        for (record in records) {
-            val addr =
-                when (record) {
-                    is org.xbill.DNS.ARecord -> record.address.hostAddress
-                    is org.xbill.DNS.AAAARecord -> record.address.hostAddress
-                    else -> null
-                }
-            if (addr != null) realIpToDomain.put(addr, qname)
-        }
-
-        // 恢复原始查询 ID
-        response.header.setID(pending.originalQueryId)
-
-        // 放入响应队列
-        // pending.dstIp 是 DNS 服务器 IP (对于 SYSTEM 模式是物理网卡的 DNS，对于 REMOTE 是 8.8.8.8 等)
-        offerDnsResponse(
-            DnsInterceptor.DnsResponse(
-                srcIp = pending.dstIp ?: InetAddress.getByName("8.8.8.8"),
-                dstIp = pending.srcIp,
-                dstPort = pending.srcPort,
-                data = response.toWire(),
-            ),
-        )
-
+        // 代际复查 + 缓存/映射写入 + 入队是一个整体 (sessionLock): take 校验之后仍可能
+        // 发生 resetSessionState, 那时旧会话的应答既不能写缓存/真实 IP 映射, 也不能入队。
+        if (!commitDnsResponse(pending, response, records)) return
         queriesResolved.incrementAndGet()
     } catch (e: Exception) {
         Log.e(DnsInterceptor.TAG, ">>> [DnsInterceptor] [$queryId] onDnsResponse 解析失败: ${e.message}", e)

@@ -7,11 +7,14 @@ import cn.srv0.sshinjector.domain.usecase.VpnController
 import org.xbill.DNS.Name
 import org.xbill.DNS.Record
 import org.xbill.DNS.Type
+import java.lang.ref.WeakReference
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -34,6 +37,16 @@ class DnsInterceptor
         companion object {
             internal const val TAG = "DnsInterceptor"
             internal const val CONNECT_TIMEOUT = 5000
+
+            /**
+             * `dns-probe` 探测池的有界队列容量 (R2)。
+             *
+             * 2 条线程 × 单次查询最长 [CONNECT_TIMEOUT]=5s, 所以"排队"本身不构成保护: 64 条
+             * 已是 ~160s 的最坏积压, 远超客户端等待时长, 满队列时由拒绝策略直接结算 (见
+             * `executor` 的 KDoc)。容量只约束内存 (每条任务持有查询报文与客户端地址, 最坏
+             * ~64KB), 量级与 SshIoDispatcher 溢出处 (2 线程 + 64 队列) 一致。
+             */
+            internal const val PROBE_QUEUE_CAPACITY = 64
 
             // IPv4 假 IP 池: 198.18.0.0/15 (RFC 2544 benchmarking range, 不会与真实 IP 冲突)
             internal const val FAKE_IP_BASE = (198 shl 24) or (18 shl 16) // 198.18.0.0
@@ -63,6 +76,24 @@ class DnsInterceptor
             internal const val MAX_DOMAIN_IP_MAP_SIZE = 16384
             internal const val MAX_DNS_CACHE_SIZE = 512
 
+            /** 30s 维护任务的周期 (秒); 首轮同样等一个周期再跑。 */
+            internal const val CLEANUP_INTERVAL_SECONDS = 30L
+
+            /**
+             * 进程级共享的 30s 维护调度器 (单 daemon 线程 `dns-cleanup`)。
+             *
+             * 生命周期 = 进程, **刻意永不 shutdown**: 维护任务只做内存操作, 进程存活期间随时
+             * 可能再排; 每实例各建一个调度器会让线程数随实例数线性增长 (旧实现如此, 测试里
+             * 直接 new 的实例每个都留一条常驻线程)。线程在首个任务提交时按需创建, 之后常驻。
+             * `removeOnCancelPolicy` 让 [DnsInterceptor.close] 的取消立即从队列摘除,
+             * 而不是留到下一个 30s 周期。
+             */
+            private val sharedCleanupScheduler: ScheduledExecutorService by lazy {
+                ScheduledThreadPoolExecutor(1) { r ->
+                    Thread(r, "dns-cleanup").apply { isDaemon = true }
+                }.apply { removeOnCancelPolicy = true }
+            }
+
             /**
              * 假 IP 应答 TTL (秒)。必须短: 进程/会话重启后映射表清空, 而客户端 (Play 等)
              * 仍缓存着旧假 IP 并直接 CONNECT — 收到 SOCKS 0x03 后不会重新解析, 不会重试下载。
@@ -84,7 +115,7 @@ class DnsInterceptor
              * 归零瞬间就删映射 → 这些重试全部拿到 SOCKS 0x03 秒拒 (日志: 假 IP 映射失效),
              * 而客户端不会重新查 DNS 就直接重试 → 反复失败直到它自己的缓存过期,
              * 现场表现为"下载卡连接中 / 点安装无反应"。宽限期内映射完全可用,
-             * 期满由 30s cleanupScheduler 摘除 (另有 16384 LRU 兜底, 池不会被撑满)。
+             * 期满由 30s 维护任务摘除 (另有 16384 LRU 兜底, 池不会被撑满)。
              * 语义 = "最后一次连接关闭后再保留 60s", 取 60s 覆盖 6s 实测值留足余量。
              */
             internal const val FAKE_IP_RELEASE_GRACE_MS = 60_000L
@@ -184,24 +215,84 @@ class DnsInterceptor
             enableIPv6 = enable
         }
 
-        // R5: daemon + 空闲回收 — 等价 newFixedThreadPool(2), 进程退出不被探测线程挂住
+        /**
+         * `dns-probe` 探测池: 2 条 daemon 线程 + **有界**队列 (R2) + 拒绝即结算。
+         *
+         * 旧实现是无界 `LinkedBlockingQueue`: 单条受保护查询最长阻塞 [CONNECT_TIMEOUT], 持续负载下
+         * 队列无界增长 (每条任务持有查询报文与客户端地址), 且排在后面的客户端只能干等到自己的解析
+         * 超时。现在队列最多 [PROBE_QUEUE_CAPACITY] 条, 满时走 [onProbeTaskRejected]。
+         * 未饱和时语义不变: 2 条线程, 核心线程 60s 空闲回收 (R5: daemon, 不挂进程退出)。
+         */
         internal val executor =
             ThreadPoolExecutor(
                 2,
                 2,
                 60L,
                 TimeUnit.SECONDS,
-                LinkedBlockingQueue(),
+                ArrayBlockingQueue(PROBE_QUEUE_CAPACITY),
                 { r -> Thread(r, "dns-probe").apply { isDaemon = true } },
+                { _, _ -> onProbeTaskRejected() },
             ).apply { allowCoreThreadTimeOut(true) }
+
+        /** 探测池拒绝次数 (队列满); 诊断/测试经 [rejectedProbeTaskCount] 读取。 */
+        private val rejectedProbeTasks = AtomicLong(0)
+
+        internal fun rejectedProbeTaskCount(): Long = rejectedProbeTasks.get()
+
+        /**
+         * 探测池拒绝策略 (在**提交线程**上同步执行, 可能就是 packetLoop)。
+         *
+         * 三步, 全部只做内存操作, 不阻塞、不抛异常:
+         * 1. 计数 ([rejectedProbeTasks]);
+         * 2. 一条节流 WARNING (静态节流键: 文案里的累计数不能每条一个窗口);
+         * 3. 结算在途查询: 被拒任务是不透明的 Lambda/FutureTask, 处理器拿不到它的 queryId, 因此按
+         *    "池已饱和 ⇒ 队列里每条查询都排在 ≥2×[CONNECT_TIMEOUT] 之后"整体结算
+         *    ([abortPendingQuery] = 摘除 pending + SERVFAIL)。被拒的那条一定在内, 客户端立即重试;
+         *    排队任务随后因 pending 已摘除而空转退出, 积压自愈。
+         *
+         * 旧行为 (AbortPolicy): RejectedExecutionException 冒到 `processDnsQuery` 被记成
+         * "DNS 查询处理失败" ERROR, 而 pending 仍留到 30s 超时。
+         */
+        private fun onProbeTaskRejected() {
+            val rejected = rejectedProbeTasks.incrementAndGet()
+            VpnController.appLogThrottled(
+                "DNS 探测任务被拒 · 队列已满 (累计 $rejected) — 在途查询已回 SERVFAIL, 客户端可立即重试",
+                level = LogLevel.WARNING,
+                throttleKey = "DNS 探测任务被拒",
+            )
+            for (queryId in pendingQueries.keys) {
+                abortPendingQuery(queryId, "探测队列饱和")
+            }
+        }
+
         internal val pendingQueries = ConcurrentHashMap<Int, DnsPendingQuery>()
 
         /**
          * 会话代际: disconnect/connect 都会自增。在途查询的应答返回时若代际已变, 直接丢弃 ——
          * 否则断连后 5s 内重连, 旧 DNS 应答会投给新 TUN (端口复用时甚至拿到错误 IP)。
+         *
+         * 存储是进程级的 [dnsSessionGeneration]: [DnsResponse] 是嵌套类 (拿不到外层实例),
+         * 而代际由各扩展函数经本别名读写; 生产单例下与实例字段无异。
          */
-        internal val sessionGeneration = AtomicLong(0)
-        internal val dnsCache = ConcurrentHashMap<String, CacheEntry>()
+        internal val sessionGeneration: AtomicLong = dnsSessionGeneration
+
+        /**
+         * 会话边界锁: 代际判定与它保护的状态迁移必须彼此原子 (短临界区, 内部只做内存操作
+         * 与非阻塞日志, 绝不允许挂起或阻塞 IO)。
+         *
+         * 三处状态迁移共用它:
+         * - [resetSessionState]: 推进代际 → 清在途查询/缓存 → 排空待投递队列;
+         * - [offerDnsResponse]: 比对 [DnsResponse.generation] → trySend;
+         * - [commitDnsResponse]: 复查 pending 代际 → 写 dnsCache/realIpToDomain → 入队。
+         *
+         * 没有它时的窗口: 代际比对通过、尚未入队, 此时 reset 推进代际并排空队列,
+         * 旧会话的应答随后入队 → 新会话的投递循环把它写到新 TUN (旧客户端的 5-tuple,
+         * 端口复用时甚至答错查询); onDnsResponse 的缓存/真实 IP 映射写入同理。
+         */
+        internal val sessionLock = Any()
+
+        /** 有界 LRU 应答缓存 (线程安全, 见 [DnsResponseCache]); 容量由 [dnsCacheCapacity] 下发。 */
+        internal val dnsCache = DnsResponseCache()
 
         /** 运行时容量 (P0 档位): 由 `applyMapLimits` 在连接时下发; 默认值与旧常量一致。 */
         @Volatile internal var dnsCacheCapacity = MAX_DNS_CACHE_SIZE
@@ -234,29 +325,94 @@ class DnsInterceptor
         val adBlockCount =
             AtomicLong(0)
 
-        // 定期清理过期待查 (R5: daemon, 不挂进程退出)
-        internal val cleanupScheduler =
-            Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "dns-cleanup").apply { isDaemon = true } }
+        // 30s 维护任务 (R5: daemon, 不挂进程退出)。调度器全进程共享, 每实例只有一个弱引用任务。
+        private val cleanupTask = CleanupTask(WeakReference(this))
 
-        init {
-            cleanupScheduler.scheduleAtFixedRate({
-                val now = System.currentTimeMillis()
-                // 清理超时 pendingQueries
-                pendingQueries.entries.removeIf { (_, query) ->
-                    now - query.timestamp > PENDING_QUERY_TIMEOUT_MS
+        /**
+         * 维护任务在共享调度器上的句柄; [close] 取消它。
+         *
+         * 生产单例**刻意不取消** (见 [close]); 测试在 @After 调 [close]。
+         */
+        private val cleanupFuture: ScheduledFuture<*> =
+            sharedCleanupScheduler
+                .scheduleAtFixedRate(
+                    cleanupTask,
+                    CLEANUP_INTERVAL_SECONDS,
+                    CLEANUP_INTERVAL_SECONDS,
+                    TimeUnit.SECONDS,
+                ).also { cleanupTask.bind(it) }
+
+        /**
+         * 一轮 30s 维护 (旧 init 内联任务逐条搬来, 语义不变): 清超时在途查询、过期缓存、
+         * 宽限期满的假 IP 摘除、三张映射表 LRU 淘汰、假 IP 计数器对齐。
+         *
+         * 由 [CleanupTask] 在共享调度器线程上调用; 单测传确定的 [now] 直接调。
+         * 只做内存操作, 不阻塞、不做 IO。
+         */
+        internal fun runHousekeeping(now: Long) {
+            // 清理超时 pendingQueries
+            pendingQueries.entries.removeIf { (_, query) ->
+                now - query.timestamp > PENDING_QUERY_TIMEOUT_MS
+            }
+            // 清理过期缓存 (过期条目无需等容量压力, 每轮定时清理)
+            dnsCache.removeExpired(now)
+            // 宽限期满的假 IP 才真正摘除 (归零即删会让客户端的重试拿 0x03, 见 FAKE_IP_RELEASE_GRACE_MS)
+            sweepPendingFakeIpRelease(now)
+            // 映射表超限时按 LRU 淘汰最久未访问条目 (不随机清半, 防止客户端
+            // 本地缓存的假 IP 失去映射 → 远端黑洞; 部分表失效互相独立, 下次查询即重建)
+            ipToDomain.trim()
+            realIpToDomain.trim()
+            domainToIp.trim()
+            // 驱逐后把假 IP 计数器对齐到剩余映射的最大值 (updateAndGet 只升不降, 防竞态回拨)
+            resetFakeIpCounters()
+        }
+
+        /**
+         * 取消本实例的周期维护任务 (幂等)。
+         *
+         * **生产单例刻意不调用**: 30s 维护 (过期缓存 / 超时在途查询 / 假 IP 宽限摘除 / LRU 淘汰)
+         * 必须活到进程结束, 单例本身也活到进程结束, 没有可取消的时刻。
+         * 测试必须在 @After 调用, 否则任务会跨用例继续跑并持有实例。
+         */
+        internal fun close() {
+            cleanupFuture.cancel(false)
+        }
+
+        /** 测试钩子: 本实例已排上的周期任务句柄 (断言 [close] 的取消效果)。 */
+        internal fun cleanupFutureForTest(): ScheduledFuture<*> = cleanupFuture
+
+        /** 测试钩子: 真实的维护任务 (含弱引用闸门), 用于确定性地驱动一轮。 */
+        internal fun cleanupTaskForTest(): Runnable = cleanupTask
+
+        /**
+         * 30s 维护任务: 只经弱引用触达 [DnsInterceptor]。
+         *
+         * 共享调度器永久持有本任务, 所以它**绝不能强引用实例** —— 否则每个未 close 的实例
+         * (测试里成百上千) 连同映射表/缓存/线程池一起活到进程结束。
+         *
+         * 实例被回收后 (`owner.get() == null`) 下一次运行取消自己 (self-removal), 不再空转占队列。
+         * [bind] 与 [run] 的竞态由"弱引用一旦清空永不复活"兜住: 要么 run 看到 future 并取消,
+         * 要么 bind 之后看到 owner 已空并取消, 两种交错都不会留下永久任务。
+         */
+        internal class CleanupTask(
+            private val owner: WeakReference<out DnsInterceptor?>,
+        ) : Runnable {
+            @Volatile
+            private var future: ScheduledFuture<*>? = null
+
+            fun bind(scheduled: ScheduledFuture<*>) {
+                future = scheduled
+                if (owner.get() == null) scheduled.cancel(false)
+            }
+
+            override fun run() {
+                val self = owner.get()
+                if (self == null) {
+                    future?.cancel(false)
+                    return
                 }
-                // 清理过期缓存
-                dnsCache.entries.removeIf { it.value.expireAt < now }
-                // 宽限期满的假 IP 才真正摘除 (归零即删会让客户端的重试拿 0x03, 见 FAKE_IP_RELEASE_GRACE_MS)
-                sweepPendingFakeIpRelease(now)
-                // 映射表超限时按 LRU 淘汰最久未访问条目 (不随机清半, 防止客户端
-                // 本地缓存的假 IP 失去映射 → 远端黑洞; 部分表失效互相独立, 下次查询即重建)
-                ipToDomain.trim()
-                realIpToDomain.trim()
-                domainToIp.trim()
-                // 驱逐后把假 IP 计数器对齐到剩余映射的最大值 (updateAndGet 只升不降, 防竞态回拨)
-                resetFakeIpCounters()
-            }, 30, 30, TimeUnit.SECONDS)
+                self.runHousekeeping(System.currentTimeMillis())
+            }
         }
 
         data class DnsPendingQuery(
@@ -285,6 +441,22 @@ class DnsInterceptor
             // VPN 客户端源端口
             val dstPort: Int,
             val data: ByteArray,
+            /**
+             * 组包时的会话代际 (见 [sessionGeneration])。
+             *
+             * **没有默认值, 每个构造点必须显式传入** (默认 `dnsSessionGeneration.get()`
+             * 已删除: 它让"reset 之后才构造的旧查询应答"自动带上新代际, 从而骗过
+             * [offerDnsResponse]/[acceptForDelivery] 的代际比对)。代际的归属:
+             * - 由在途查询派生的应答 (成功/错误/中止) → `pending.generation`
+             *   ([DnsPendingQuery.generation], 查询发出时捕获);
+             * - 非在途路径 (广告拦截 / AAAA 关闭 / 缓存命中 / 假 IP) → `processDnsQuery`
+             *   入口处**一次**捕获的查询代际, 沿途原样传递, 绝不在此刻重读。
+             *
+             * [offerDnsResponse] 在 [sessionLock] 内与该值比对并入队 (与 resetSessionState
+             * 互斥), 关掉 "takePendingQueryOrNull 已校验、resetSessionState 之后才入队"
+             * 的跨会话窗口。
+             */
+            val generation: Long,
         )
 
         // IP → 域名映射: DNS 解析时建立，PacketProcessor 用于 SOCKS5 CONNECT 域名模式
@@ -325,7 +497,7 @@ class DnsInterceptor
         }
 
         /**
-         * 归零但仍在摘除宽限期内的假 IP → 摘除截止时刻; 到期由 cleanupScheduler 真正删除。
+         * 归零但仍在摘除宽限期内的假 IP → 摘除截止时刻; 到期由 30s 维护任务真正删除。
          * 期间映射保持可解析 (客户端可能仍持有这张假 IP), 见 [FAKE_IP_RELEASE_GRACE_MS]。
          */
         internal val pendingFakeIpRelease = ConcurrentHashMap<String, Long>()
@@ -398,6 +570,17 @@ class DnsInterceptor
             val address: InetAddress,
         )
     }
+
+/**
+ * 会话代际的唯一存储 (进程级)。
+ *
+ * [DnsInterceptor.DnsResponse] 是嵌套 (非 inner) 类, 它的 `generation` 由每个构造点
+ * **显式传入** (不再有"构造时读当前值"的默认参数); 代际本身仍集中在这里, 由
+ * [DnsInterceptor.sessionGeneration] 别名读写。生产上 [DnsInterceptor] 是 @Singleton,
+ * 进程内只有一个实例, 所以"进程级代际"与"实例级代际"完全等价; 既有调用点
+ * (扩展函数里的 `sessionGeneration.get()`) 全部不变。
+ */
+internal val dnsSessionGeneration = AtomicLong(0)
 
 data class DnsStats(
     val queriesIntercepted: Long,

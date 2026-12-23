@@ -27,6 +27,8 @@ import java.time.format.DateTimeFormatter
  * - 自动优化不得把手动行降级成 AUTO;
  * - 写库失败不能丢数据 (回填内存, 下次再刷);
  * - 90 天保留/MAX_ROWS 有界清理不被"无新用量"跳过, 失败不置位;
+ * - 单轮淘汰没清完 (上限用尽 / deleteOldestDay 无进展 / 抛异常) 必须留欠账, 下一轮 flush 继续,
+ *   而 90 天删除仍按自然日只跑一次;
  * - 门控日与保留截止日来自同一次时钟读数;
  * - 并发累加不丢更新。
  */
@@ -132,8 +134,13 @@ class AppUsageStoreTest {
         var lastDeleteBefore: Int? = null
         var countAllCalls = 0
         var oldestDayDeletes = 0
+        var trimCalls = 0
+        var lastTrimMaxRows: Int? = null
+        var lastTrimMaxDays: Int? = null
         var failNextAdd = false
         var failDeleteBeforeWith: Throwable? = null
+        var failDeleteOldestWith: Throwable? = null
+        var failTrimWith: Throwable? = null
 
         override suspend fun add(delta: AppUsageDelta) {
             if (failNextAdd) {
@@ -160,8 +167,44 @@ class AppUsageStoreTest {
             return rows
         }
 
+        /**
+         * 在副本上淘汰, 失败一行不提交 —— 与 Room 事务的回滚语义一致。
+         * [oldestDayDeletes] 按"尝试删除一次整天"累加 (含返回 0 / 抛异常的那次),
+         * 与旧假端口径一致。
+         */
+        override suspend fun trimToMaxRows(
+            maxRows: Int,
+            maxDays: Int,
+        ): TrimOutcome {
+            trimCalls++
+            lastTrimMaxRows = maxRows
+            lastTrimMaxDays = maxDays
+            failTrimWith?.let {
+                failTrimWith = null
+                throw it
+            }
+            var remaining = rows
+            var deletedDays = 0
+            while (remaining > maxRows && deletedDays < maxDays) {
+                oldestDayDeletes++
+                failDeleteOldestWith?.let {
+                    failDeleteOldestWith = null
+                    throw it
+                }
+                if (rowsPerOldestDay <= 0) break
+                remaining -= minOf(rowsPerOldestDay, remaining)
+                deletedDays++
+            }
+            rows = remaining
+            return TrimOutcome(deletedDays = deletedDays, remainingRows = remaining)
+        }
+
         override suspend fun deleteOldestDay(): Int {
             oldestDayDeletes++
+            failDeleteOldestWith?.let {
+                failDeleteOldestWith = null
+                throw it
+            }
             val removed = minOf(rowsPerOldestDay, rows)
             rows -= removed
             return removed
@@ -200,6 +243,13 @@ class AppUsageStoreTest {
             .apply { isAccessible = true }
             .setInt(store, day)
     }
+
+    /** `trimBacklog` 是私有的 MAX_ROWS 淘汰欠账标志; 断言"下一轮是否还会继续"只能直接读它。 */
+    private fun trimBacklog(store: AppUsageStore): Boolean =
+        AppUsageStore::class.java
+            .getDeclaredField("trimBacklog")
+            .apply { isAccessible = true }
+            .getBoolean(store)
 
     /** 相对今天的合法 `yyyyMMdd`, 与 store 内部 `todayKey()` 同源 (避免硬编码日期落在保留窗之外)。 */
     private fun dayKey(daysAgo: Long): Int {
@@ -478,12 +528,12 @@ class AppUsageStoreTest {
             // RETENTION_DAYS = 90: 保留最近 90 天 = 删 day < 今天-89。
             assertEquals(dayKey(89), persistence.lastDeleteBefore)
             assertEquals(1, persistence.deleteBeforeCalls)
-            assertEquals(1, persistence.countAllCalls)
+            assertEquals(1, persistence.trimCalls)
             assertEquals("成功后记录当天", AppUsageStore.todayKey(), lastRetentionDay(store))
 
             store.flush()
             assertEquals("同一自然日不得重复清理", 1, persistence.deleteBeforeCalls)
-            assertEquals("门挡住的应是整段清理 (含 countAll)", 1, persistence.countAllCalls)
+            assertEquals("门挡住的应是整段清理 (含淘汰)", 1, persistence.trimCalls)
         }
 
     @Test
@@ -580,6 +630,8 @@ class AppUsageStoreTest {
             // 23500 -> 7 天 × 500 = 20000: 恰好到达上限即停 (判据是 > 而不是 >=)。
             assertEquals(7, persistence.oldestDayDeletes)
             assertEquals(20_000, persistence.rows)
+            assertFalse("回落到上限内必须销账", trimBacklog(store))
+            assertEquals("90 天删除的日门照常置位", AppUsageStore.todayKey(), lastRetentionDay(store))
         }
 
     @Test
@@ -593,9 +645,14 @@ class AppUsageStoreTest {
 
             assertEquals("单次巡检最多淘汰 30 天", 30, persistence.oldestDayDeletes)
             assertEquals("到达单轮上限后即使仍超限也停下", 99_970, persistence.rows)
+            assertTrue("仍超限 = 保留欠账", trimBacklog(store))
 
             store.flush()
-            assertEquals("当天已置位, 剩余淘汰留到下一个自然日", 30, persistence.oldestDayDeletes)
+
+            assertEquals("下一轮 flush 必须继续消化欠账, 不再等下一个自然日", 60, persistence.oldestDayDeletes)
+            assertEquals(99_940, persistence.rows)
+            assertEquals("90 天删除仍是一日一次, 不随淘汰重试重跑", 1, persistence.deleteBeforeCalls)
+            assertTrue("仍未清完, 欠账保留", trimBacklog(store))
         }
 
     @Test
@@ -608,6 +665,47 @@ class AppUsageStoreTest {
             store.flush()
 
             assertEquals("deleteOldestDay 返回 0 必须跳出, 不能空转", 1, persistence.oldestDayDeletes)
+            assertTrue("无进展且仍超限 = 保留欠账", trimBacklog(store))
+
+            store.flush()
+
+            assertEquals("下一轮 flush 必须重试", 2, persistence.oldestDayDeletes)
+            assertEquals("重试前仍无进展", 25_000, persistence.rows)
+
+            persistence.rowsPerOldestDay = 500
+            store.flush()
+
+            assertEquals("恢复可删后清到上限内", 20_000, persistence.rows)
+            assertFalse("清完必须销账", trimBacklog(store))
+
+            store.flush()
+
+            assertEquals("销账后不再无谓删除", 12, persistence.oldestDayDeletes)
+            assertEquals("90 天删除也仍是一日一次", 1, persistence.deleteBeforeCalls)
+        }
+
+    @Test
+    fun `trim failure keeps the backlog for the next flush`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.rows = 25_000
+            persistence.rowsPerOldestDay = 500
+            persistence.failDeleteOldestWith = IllegalStateException("busy")
+
+            // 第一次淘汰抛异常: flush 不得抛出 (它在 disconnect 的清理链上)。
+            store.flush()
+
+            assertEquals(1, persistence.oldestDayDeletes)
+            assertEquals("失败不得删行", 25_000, persistence.rows)
+            assertTrue("淘汰失败也必须保留欠账", trimBacklog(store))
+            assertEquals("90 天删除已成功, 日门已置", AppUsageStore.todayKey(), lastRetentionDay(store))
+
+            store.flush()
+
+            assertEquals("下一轮必须重试", 11, persistence.oldestDayDeletes)
+            assertEquals("重试成功后清到上限内", 20_000, persistence.rows)
+            assertFalse(trimBacklog(store))
+            assertEquals("淘汰重试不得让 90 天删除重跑", 1, persistence.deleteBeforeCalls)
         }
 
     @Test
@@ -624,5 +722,73 @@ class AppUsageStoreTest {
             assertEquals("自然日变化必须重新清理", 2, persistence.deleteBeforeCalls)
             assertEquals(dayKey(89), persistence.lastDeleteBefore)
             assertEquals(AppUsageStore.todayKey(), lastRetentionDay(store))
+        }
+
+    @Test
+    fun `trim is one port call carrying both budgets`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.rows = 20_500
+            persistence.rowsPerOldestDay = 500
+
+            store.flush()
+
+            assertEquals("整段淘汰必须是一次端口调用", 1, persistence.trimCalls)
+            assertEquals(20_000, persistence.lastTrimMaxRows)
+            assertEquals(30, persistence.lastTrimMaxDays)
+            assertEquals("剩余行数取事务返回值", 20_000, persistence.rows)
+            assertFalse("回落到上限内必须销账", trimBacklog(store))
+            assertEquals("store 不再自己 countAll", 0, persistence.countAllCalls)
+        }
+
+    @Test
+    fun `trim at exactly the cap deletes nothing and clears the backlog`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.rows = 20_000
+
+            store.flush()
+
+            assertEquals(1, persistence.trimCalls)
+            assertEquals("恰好等于上限不删 (判据是 > 而不是 >=)", 0, persistence.oldestDayDeletes)
+            assertEquals(20_000, persistence.rows)
+            assertFalse(trimBacklog(store))
+        }
+
+    @Test
+    fun `trim failure leaves the backlog set and is retried next flush`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.rows = 25_000
+            persistence.rowsPerOldestDay = 500
+            persistence.failTrimWith = IllegalStateException("busy")
+
+            store.flush()
+
+            assertEquals(1, persistence.trimCalls)
+            assertEquals("事务失败一行不删", 25_000, persistence.rows)
+            assertTrue("失败必须保留欠账", trimBacklog(store))
+
+            store.flush()
+
+            assertEquals("下一轮必须重试", 2, persistence.trimCalls)
+            assertEquals(20_000, persistence.rows)
+            assertFalse(trimBacklog(store))
+            assertEquals("淘汰重试不得让 90 天删除重跑", 1, persistence.deleteBeforeCalls)
+        }
+
+    @Test
+    fun `trim removes whole days only and never leaves a partial day`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.rows = 21_000
+            persistence.rowsPerOldestDay = 700
+
+            store.flush()
+
+            // 21000 -> 20300 (仍超) -> 19600: 淘汰的是整天, 不会只删 1000 行凑到恰好 20000。
+            assertEquals(2, persistence.oldestDayDeletes)
+            assertEquals(19_600, persistence.rows)
+            assertFalse(trimBacklog(store))
         }
 }

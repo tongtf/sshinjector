@@ -54,8 +54,20 @@ class AppUsageStore
         private val pending = ConcurrentHashMap<Int, Acc>()
         private val peakByUid = ConcurrentHashMap<Int, Int>()
 
+        /** 90 天删除的日门 (上一次成功执行的自然日); 只在 [writeLock] 内读写。 */
         @Volatile
         private var lastRetentionDay: Int = 0
+
+        /**
+         * [MAX_ROWS] 淘汰的欠账标志: 上一轮因单轮上限用尽或 [AppUsagePersistence.trimToMaxRows]
+         * 的剩余行数仍超限而停下时为 true, 下一次 flush 继续淘汰。
+         *
+         * 与 [lastRetentionDay] 分开的理由: 重试淘汰**不能**让 90 天删除重跑 (那条仍是一日一次),
+         * 而只用一个日门时"没清完"与"今天已清过"无法区分 → 表会一直超限到下一个自然日。
+         * 只在 [writeLock] 内读写 (与 [lastRetentionDay] 同)。
+         */
+        @Volatile
+        private var trimBacklog: Boolean = false
 
         /**
          * 连接关闭时调用 (uid 未知 -> -1 直接跳过, 不建条目)。
@@ -121,7 +133,7 @@ class AppUsageStore
 
         /**
          * 把内存累计刷进 Room。失败只记日志 (统计不是功能可用性的一部分, 不能影响隧道)。
-         * 90 天保留策略每天执行一次。
+         * 90 天保留策略每天执行一次; [MAX_ROWS] 淘汰若一轮没清完, 后续 flush 继续 (见 [trimBacklog])。
          */
         suspend fun flush() =
             writeLock.withLock {
@@ -134,8 +146,8 @@ class AppUsageStore
             val today = LocalDate.now()
             val day = dayKey(today)
             // 保留/有界清理**不能**被"本窗口没有新用量"跳过: 否则连续几天没连接时表会长期超限。
-            // 每个自然日至多一次 (writeLock 内串行, lastRetentionDay 只在这里读写)。
-            if (day != lastRetentionDay) {
+            // 90 天删除每个自然日至多一次; MAX_ROWS 淘汰有欠账时每轮都继续 (writeLock 内串行)。
+            if (day != lastRetentionDay || trimBacklog) {
                 pruneRetentionLocked(today)
             }
             val (rows, peaks, now) = drain()
@@ -179,8 +191,7 @@ class AppUsageStore
         }
 
         /**
-         * 90 天保留 + [MAX_ROWS] 有界清理 (每天最多一次, 由 [flushLocked] 的 `lastRetentionDay`
-         * 门控 + `writeLock` 保证串行)。
+         * 90 天保留 + [MAX_ROWS] 有界清理 (由 [flushLocked] 在 `writeLock` 内调用, 串行)。
          *
          * [today] 是 [flushLocked] 已取好的那一次时钟读数: 门控日与截止日都从它派生,
          * 这里**不得**再读时钟 (跨午夜会差一天)。
@@ -189,20 +200,34 @@ class AppUsageStore
          * 1. **无新用量也要跑** —— 调用点在 [drain] / 空表早退之前, 否则连续闲置几天表会长期超限;
          * 2. **失败不置位, 下次重试**; 但 `CancellationException` 必须原样上抛 (它不是"失败",
          *    吞掉会让已取消的 flush 继续往 Room 写)。
+         *
+         * 两条门是独立的:
+         * - 90 天删除按自然日一次 ([lastRetentionDay]), 成功即置位;
+         * - [MAX_ROWS] 淘汰按"是否清完" ([trimBacklog]): [AppUsagePersistence.trimToMaxRows]
+         *   在单轮上限 [MAX_TRIM_DAYS_PER_CYCLE] 用尽、或无可删整天时仍可能超限, 此时**保留欠账**,
+         *   下一次 flush 继续。只有真正回落到上限内才清账。
+         *   不能"留到明天": 表上限是数据层边界, 拖一天就多一天的超限窗口 (行数还会继续增长),
+         *   而每次重试至多 30 次整天删除, 成本有界。
          */
         private suspend fun pruneRetentionLocked(today: LocalDate) {
             try {
-                persistence.deleteBefore(retentionCutoff(today))
+                val day = dayKey(today)
+                if (day != lastRetentionDay) {
+                    persistence.deleteBefore(retentionCutoff(today))
+                    // 立即置位: 后面的淘汰失败/未清完不应让 90 天删除重跑
+                    // (它是一日一次的日门)。
+                    lastRetentionDay = day
+                    // 新的一天至少做一次淘汰 (保持"每天一次巡检"的既有节奏)。
+                    trimBacklog = true
+                }
+                if (!trimBacklog) return
                 // 90 天窗内仍超硬上限时按"最旧的一天"整天淘汰; 单次最多
                 // [MAX_TRIM_DAYS_PER_CYCLE] 天, 避免一次巡检删太多把 flush 拖到超时。
-                var rows = persistence.countAll()
-                var guard = 0
-                while (rows > MAX_ROWS && guard < MAX_TRIM_DAYS_PER_CYCLE) {
-                    if (persistence.deleteOldestDay() <= 0) break
-                    rows = persistence.countAll()
-                    guard++
-                }
-                lastRetentionDay = dayKey(today) // 清理成功后才置位, 失败下次重试
+                // 整段淘汰是端口保证的一笔事务: 中途失败一行不删, 剩余行数即事务结束时的真实值。
+                val outcome = persistence.trimToMaxRows(MAX_ROWS, MAX_TRIM_DAYS_PER_CYCLE)
+                // 只有回落到上限内才算清完; 否则 (单轮用尽 / 无进展 / 两者叠加)
+                // 留欠账给下一轮。
+                trimBacklog = outcome.remainingRows > MAX_ROWS
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

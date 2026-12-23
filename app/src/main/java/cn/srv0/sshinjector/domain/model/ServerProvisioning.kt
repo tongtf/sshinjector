@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.model
 
+import cn.srv0.sshinjector.domain.vpn.HostKeyPresentation
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -46,11 +47,18 @@ object ServerProvisioning {
         /** 完整成功：隧道账号已配置 */
         data class FullSuccess(
             val account: String,
+            /**
+             * 本次 provisioning 各 SSH 会话一致接受的主机密钥 (展示型, 不含密钥材料)。
+             * null = 未采集到 / 多次观测不一致 → 不预置指纹, 首次连接照常要求确认。
+             */
+            val hostKey: HostKeyPresentation? = null,
         ) : Outcome()
 
         /** 无 root/sudo 权限，仅保存本机配置 */
         data class LocalOnly(
             val reason: String,
+            /** 同 [FullSuccess.hostKey]: 本地保存的服务器行也会落库, 能钉就钉。 */
+            val hostKey: HostKeyPresentation? = null,
         ) : Outcome()
 
         /** 脚本完整性校验失败（可能被篡改） */

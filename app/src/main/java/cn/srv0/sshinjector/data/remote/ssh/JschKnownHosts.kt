@@ -2,30 +2,102 @@ package cn.srv0.sshinjector.data.remote.ssh
 
 import android.content.Context
 import android.util.Log
-import cn.srv0.sshinjector.domain.obs.LogLevel
-import cn.srv0.sshinjector.domain.usecase.VpnController
 import com.jcraft.jsch.HostKey
-import com.jcraft.jsch.HostKeyRepository
-import com.jcraft.jsch.UserInfo
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import java.io.File
-import java.io.FileWriter
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Base64
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/** 指纹 token 前缀 (SHA-256, OpenSSH 展示格式)。 */
+private const val FINGERPRINT_PREFIX = "SHA256:"
+
+/** 应用私有 known_hosts 行的最少字段数: `host,port keytype base64key fingerprint`。 */
+internal const val KNOWN_HOSTS_MIN_FIELDS = 4
+
+/**
+ * 原子写的唯一核心 (文本 / 字节 / 加密载荷共用): 同目录临时文件 → [write] 写入 + flush + fsync
+ * → [move] 覆盖目标。rename 之后目标要么是完整旧内容、要么是完整新内容, 崩溃/断电/磁盘满
+ * 都不会留下空文件或半行 (旧 truncate+rewrite 会, 下次连接就把主机当陌生主机静默重 TOFU, TM-02)。
+ * 任何失败都删掉临时文件。fsync 只保证文件内容; 目录项持久化不在 Java 能力范围内。
+ *
+ * @param write 把完整内容写进临时文件流。
+ */
+internal fun atomicWrite(
+    target: File,
+    write: (OutputStream) -> Unit,
+    move: (source: Path, target: Path, atomic: Boolean) -> Unit = ::moveFile,
+) {
+    val tmp = File.createTempFile("${target.name}.", ".tmp", target.absoluteFile.parentFile)
+    try {
+        FileOutputStream(tmp).use { out ->
+            write(out)
+            out.flush()
+            out.fd.sync()
+        }
+        val source = tmp.toPath()
+        val destination = target.toPath()
+        try {
+            move(source, destination, true)
+        } catch (_: AtomicMoveNotSupportedException) {
+            // 少数文件系统不支持 ATOMIC_MOVE: 退回普通 replace, 仍比直接截断目标安全
+            Log.w("KnownHosts", "atomic move unsupported for ${target.name}, falling back to REPLACE_EXISTING")
+            move(source, destination, false)
+        }
+    } catch (e: Exception) {
+        tmp.delete()
+        throw e
+    }
+}
+
+/** 原子写 UTF-8 文本 (known_hosts / 类型旁路表 / 明文 meta)。 */
+internal fun atomicWriteText(
+    target: File,
+    content: String,
+    move: (source: Path, target: Path, atomic: Boolean) -> Unit = ::moveFile,
+) {
+    atomicWrite(target, { out -> out.write(content.toByteArray(Charsets.UTF_8)) }, move)
+}
+
+/** 原子写字节 (私钥 / 加密 meta 这类不可解码的二进制载荷, 字节内容由调用方保证)。 */
+internal fun atomicWriteBytes(
+    target: File,
+    bytes: ByteArray,
+    move: (source: Path, target: Path, atomic: Boolean) -> Unit = ::moveFile,
+) {
+    atomicWrite(target, { out -> out.write(bytes) }, move)
+}
+
+private fun moveFile(
+    source: Path,
+    target: Path,
+    atomic: Boolean,
+) {
+    if (atomic) {
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } else {
+        Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
 /**
  * 计算 SSH 主机密钥的 SHA-256 指纹 (OpenSSH 标准): "SHA256:<base64>"。
- * 文件级私有函数，KnownHostsManager、KnownHostsHostKeyRepository 与 JschSshClient 共用，避免逻辑重复。
- *
- * OpenSSH 公式: 对**原始 key blob 字节**做 SHA-256, digest 再 base64 (**无填充**) —
- * 与 `ssh-keygen -lf /etc/ssh/ssh_host_*.pub` 输出一致, UI 展示的指纹可与服务器侧带外对账。
- * (旧版曾对 base64(blob) 的 ASCII 做摘要 — 那个格式与 OpenSSH 不互通, 带外核对不可行;
- * 存量 DB/known_hosts 里的旧指纹由 [legacyFingerprintOfBlob] 兼容比对, 新写入一律用本公式。)
- * 用 java.util.Base64 (与 android.util.Base64 NO_WRAP 输出一致)，JVM 单测可直接断言。
+ * 对**原始 key blob 字节**做 SHA-256, digest 再 base64 (**无填充**) — 与 `ssh-keygen -lf` 一致,
+ * UI 指纹可与服务器侧带外对账。旧版对 base64(blob) 的 ASCII 做摘要, 存量记录由
+ * [legacyFingerprintOfBlob] 兼容比对, 新写入一律用本公式。JVM 单测可直接断言。
  */
-private fun computeFingerprint(hostKey: HostKey): String = fingerprintOfBlob(keyBlobOf(hostKey))
+internal fun computeFingerprint(hostKey: HostKey): String = fingerprintOfBlob(keyBlobOf(hostKey))
 
 /** HostKey.getKey() = 公钥 base64; 非法输入兜底按 ASCII 字节 (仅防御, 生产不会发生)。 */
 private fun keyBlobOf(hostKey: HostKey): ByteArray =
@@ -49,21 +121,110 @@ private fun legacyFingerprintOfBlob(blob: ByteArray): String {
 }
 
 /** 指纹比对: 新标准格式优先, 兼容旧版非标格式 (升级前入库的指纹)。 */
-private fun fingerprintMatches(
+internal fun fingerprintMatches(
     configured: String,
     blob: ByteArray,
 ): Boolean = configured == fingerprintOfBlob(blob) || configured == legacyFingerprintOfBlob(blob)
 
 /**
- * SSH Host Key 管理工具
- * 使用 OpenSSH 兼容的 known_hosts 文件格式
+ * known_hosts 中 (host, port) 的存储状态 (见 [KnownHostsManager.getStoredFingerprintState])。
+ * 存在的意义是把「没有记录」(首连, 允许 TOFU) 与「有记录但指纹字段损坏」
+ * (必须 fail closed, 绝不能当陌生主机重新信任) 分开。
+ */
+internal sealed interface StoredFingerprint {
+    /** 没有任何匹配行: 正常的首次连接。 */
+    data object Absent : StoredFingerprint
+
+    /** 行带合法指纹 (OpenSSH 标准无填充, 或旧版带填充)。 */
+    data class Present(
+        val fingerprint: String,
+    ) : StoredFingerprint
+
+    /** 行存在但没有可解析的指纹: 记录损坏, 只能由用户显式重置。 */
+    data class Malformed(
+        val reason: String,
+    ) : StoredFingerprint
+}
+
+/** 单行指纹字段的解析结果。 */
+private sealed interface FingerprintToken {
+    data class Valid(
+        val token: String,
+    ) : FingerprintToken
+
+    data class Invalid(
+        val reason: String,
+    ) : FingerprintToken
+}
+
+/**
+ * 解析行尾指纹 token: 只接受 `SHA256:<base64>`。
+ *
+ * OpenSSH 标准 (无填充) 与旧版非标 (带填充) 的载荷都能被 [Base64.getDecoder] 解出,
+ * 所以合法/存量格式不受影响; 该值会展示在服务器编辑页, 畸形行必须 fail closed
+ * —— 不能让任意尾字段 (如 `!!!not-base64`、`MD5:…`) 冒充指纹。
+ */
+private fun parseFingerprintToken(line: String): FingerprintToken {
+    // 格式: host,port keytype base64key SHA256:fingerprint
+    val parts = line.split(" ")
+    if (parts.size < KNOWN_HOSTS_MIN_FIELDS) return FingerprintToken.Invalid("记录字段不足")
+    val token = parts.last()
+    if (!token.startsWith(FINGERPRINT_PREFIX)) return FingerprintToken.Invalid("指纹前缀不是 SHA256:")
+    val payload = token.substring(FINGERPRINT_PREFIX.length)
+    if (payload.isEmpty()) return FingerprintToken.Invalid("指纹载荷为空")
+    return try {
+        Base64.getDecoder().decode(payload)
+        FingerprintToken.Valid(token)
+    } catch (_: IllegalArgumentException) {
+        FingerprintToken.Invalid("指纹载荷不是合法 base64")
+    }
+}
+
+/**
+ * 重写 v2 文件时可安全交回 [KnownHostsV2Codec.encode] 的问题行: 只排除 [V2IssueKind.DUPLICATE]
+ * (被后行覆盖的旧记录, 重发会让旧 key 在胜出行被删/改后“复活”)。其余 issue 行 encode 都原样
+ * 接受 (含与版本头相同的行、内嵌 `\r`/NUL 的行, 见其 KDoc) —— 它们是“迁移不静默丢行”的唯一证据。
+ */
+@Suppress("ktlint:standard:function-signature") // 单行签名 + 长表达式: 两条规则互斥
+internal fun encodablePreserved(issues: List<V2Issue>): List<String> =
+    issues.filter { it.kind != V2IssueKind.DUPLICATE }.map { it.line }
+
+/**
+ * SSH 主机密钥管理工具。
+ *
+ * **落盘格式是应用私有的, 不是 OpenSSH known_hosts**: v1 每行
+ * `host,port keytype base64(key) fingerprint`; host 用 `,port` 而非 `[host]:port`,
+ * 不支持 hashed host/通配/`@cert-authority`/`@revoked`; v1 key 字段是对 JSch base64 的
+ * 二次编码; 指纹 `SHA256:<base64>` (无填充 = 标准公式, 带填充 = 旧版兼容)。
+ * 只能由本应用读写, 不能与 OpenSSH known_hosts 互换。
+ *
+ * **v2 格式** ([KnownHostsV2Codec], 首行 `# sshinjector known_hosts v2`): 遇到非空 v1
+ * 文件会在后台单线程上一次性迁移 (备份 `known_hosts.bak-v1` → 可解析行转 v2, 坏行原样保留 →
+ * 原子替换), 读路径不等待迁移、期间继续按 v1 服务; 失败则保留 v1 继续按 v1 读、下次重试。
+ * 回滚旧版本时恢复备份即可。
+ * 类型旁路表 `known_hosts_types` 同样是私有格式 (`host,port keytype`)。
+ *
+ * **迁移 scope 由外部持有**: 生产注入 [KnownHostsMigrationScope] 的进程级单例 (绑定单线程迁移车道,
+ * 随进程存活、**刻意不取消**); 本类不再为每个实例新建 `CoroutineScope`, 多实例也不会累积 scope。
+ * 测试可自行传入 `TestScope` / 测试调度器上的 scope 保持确定性。
  */
 @Singleton
 class KnownHostsManager
     @Inject
     constructor(
         @ApplicationContext private val context: Context,
+        @KnownHostsMigrationScope scope: CoroutineScope,
     ) {
+        /** 测试/兼容入口: 迁移同步执行 (与迁移前行为一致); 生产一律走注入的进程级 scope。 */
+        internal constructor(context: Context) : this(context, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+
+        /**
+         * 测试入口: 调用方给调度器, 本实例包一个仅测试用的 scope (虚拟时间靠它推进)。
+         * 生产不走这里 —— 生产注入 [KnownHostsMigrationScope] 的进程级单例, 不会每实例新建。
+         */
+        internal constructor(context: Context, migrationDispatcher: CoroutineDispatcher) :
+            this(context, CoroutineScope(SupervisorJob() + migrationDispatcher))
+
         private val knownHostsFile = File(context.filesDir, "known_hosts")
 
         /**
@@ -73,12 +234,30 @@ class KnownHostsManager
          * 只存类型, 不存密钥/指纹, 不参与任何认证判断。
          */
         private val knownHostsTypesFile = File(context.filesDir, "known_hosts_types")
+
+        /** 迁移前的 v1 原文备份; 回滚旧版本时复制回 `known_hosts` 即可 (旧读取器只认 v1)。 */
+        private val knownHostsBackupFile = File(context.filesDir, "known_hosts.bak-v1")
         private val lock = Any()
+        private val migrator =
+            KnownHostsMigrator(knownHostsFile, knownHostsTypesFile, knownHostsBackupFile, lock, scope)
+
+        /** 迁移 scope (测试用): 生产恒为 Hilt 注入的进程级单例, 不是本实例新建的。 */
+        internal val migrationScope: CoroutineScope
+            get() = migrator.scope
+
+        /** 测试钩子 (生产恒为 null): 迁移解析完成、取锁提交之前的插入点。 */
+        internal var beforeMigrationCommit: (() -> Unit)?
+            get() = migrator.beforeCommit
+            set(value) {
+                migrator.beforeCommit = value
+            }
 
         init {
             if (!knownHostsFile.exists()) {
                 knownHostsFile.createNewFile()
             }
+            // 非阻塞: 迁移投递到后台单线程; 读路径在迁移完成前继续按 v1 服务
+            migrator.request()
         }
 
         /** known_hosts 文件路径（HostKeyRepository.getKnownHostsRepositoryID 用）。 */
@@ -86,30 +265,67 @@ class KnownHostsManager
             get() = knownHostsFile.absolutePath
 
         /**
-         * 保存主机密钥到 known_hosts 文件
+         * 保存主机密钥到 known_hosts 文件 (同 host:port 的旧行被替换)。
          */
         fun saveHostKey(
             host: String,
             port: Int,
             hostKey: HostKey,
         ) {
+            val fingerprint = synchronized(lock) { writeHostKeyLocked(host, port, hostKey) }
+            Log.d("KnownHosts", "Saved host key for $host:$port ($fingerprint)")
+        }
+
+        /**
+         * 只在 (host, port) **没有任何记录**时写入, 返回写入的指纹 (未写入 = null)。
+         *
+         * 显式信任确认后, 同一 host:port 的多条并行 KEX 会同时被放行 (协调器把它们合并成一组):
+         * 「检查 + 写入」必须在同一把文件锁内, 否则后到者覆盖先到者或重复触发 onFirstTrust。
+         * 已有记录 (含损坏行) 一律不碰: 损坏行只能由用户在服务器编辑页显式重置。
+         */
+        fun saveIfAbsent(
+            host: String,
+            port: Int,
+            hostKey: HostKey,
+        ): String? =
+            synchronized(lock) {
+                if (readRecord(host, port) != StoredFingerprint.Absent) return@synchronized null
+                writeHostKeyLocked(host, port, hostKey)
+            }
+
+        /** 持 [lock] 调用: 替换该 host:port 的行并同步类型旁路表, 返回写入的指纹。 */
+        private fun writeHostKeyLocked(
+            host: String,
+            port: Int,
+            hostKey: HostKey,
+        ): String {
             val fingerprint = computeFingerprint(hostKey)
             val keyType = hostKey.getType()
-            // JSch HostKey.getKey() 返回公钥 base64 字符串
-            val keyBytes = hostKey.getKey().toByteArray()
-            val keyBlob = Base64.getEncoder().encodeToString(keyBytes)
-            val line = "$host,$port $keyType $keyBlob $fingerprint\n"
-
-            synchronized(lock) {
-                // 移除旧记录
-                val lines = knownHostsFile.readText().lines().filter { !it.startsWith("$host,$port ") }
-                FileWriter(knownHostsFile).use { writer ->
-                    lines.forEach { writer.write("$it\n") }
-                    writer.write(line)
+            migrator.request()
+            val text = knownHostsFile.readText()
+            val prefix = "$host,$port "
+            val content =
+                if (KnownHostsV2Codec.isV2(text)) {
+                    val parsed = KnownHostsV2Codec.decode(text) as V2DecodeResult.Parsed
+                    val entries =
+                        parsed.entries.filterNot { it.host == host && it.port == port } +
+                            V2Entry.of(host, port, keyType, keyBlobOf(hostKey))
+                    // 显式重写 = 清掉该 host:port 的坏行 (与 v1 的前缀过滤同义), 其余原样保留
+                    val preserved = parsed.issues.filterNot { it.line.startsWith(prefix) }.let(::encodablePreserved)
+                    KnownHostsV2Codec.encode(entries, preserved)
+                } else {
+                    // v1 写路径保持原样 (双重 base64 key); 迁移只发生在读取时
+                    val keyBlob = Base64.getEncoder().encodeToString(hostKey.getKey().toByteArray())
+                    val line = "$host,$port $keyType $keyBlob $fingerprint\n"
+                    val lines = text.lines().filter { !it.startsWith(prefix) }
+                    buildString {
+                        lines.forEach { append(it).append('\n') }
+                        append(line)
+                    }
                 }
-                writeHostTypeLocked(host, port, keyType)
-            }
-            Log.d("KnownHosts", "Saved host key for $host:$port ($fingerprint)")
+            atomicWriteText(knownHostsFile, content)
+            writeHostTypeLocked(host, port, keyType)
+            return fingerprint
         }
 
         /**
@@ -122,11 +338,19 @@ class KnownHostsManager
         ): Boolean {
             val prefix = "$host,$port "
             synchronized(lock) {
-                val lines = knownHostsFile.readText().lines()
-                val kept = lines.filter { !it.startsWith(prefix) }
-                if (kept.size == lines.size) return false
-                FileWriter(knownHostsFile).use { writer ->
-                    kept.forEach { writer.write("$it\n") }
+                migrator.request()
+                val text = knownHostsFile.readText()
+                if (KnownHostsV2Codec.isV2(text)) {
+                    val parsed = KnownHostsV2Codec.decode(text) as? V2DecodeResult.Parsed ?: return false
+                    val entries = parsed.entries.filterNot { it.host == host && it.port == port }
+                    val issues = parsed.issues.filterNot { it.line.startsWith(prefix) }
+                    if (entries.size == parsed.entries.size && issues.size == parsed.issues.size) return false
+                    atomicWriteText(knownHostsFile, KnownHostsV2Codec.encode(entries, encodablePreserved(issues)))
+                } else {
+                    val lines = text.lines()
+                    val kept = lines.filter { !it.startsWith(prefix) }
+                    if (kept.size == lines.size) return false
+                    atomicWriteText(knownHostsFile, kept.joinToString("") { "$it\n" })
                 }
                 removeHostTypeLocked(host, port)
             }
@@ -135,29 +359,84 @@ class KnownHostsManager
         }
 
         /**
-         * 获取存储的主机指纹
+         * (host, port) 的记录状态 (v2 感知, [getStoredFingerprintState] 的同义入口): v2 条目 → Present;
+         * 首字段是该 host:port 的 issue 行 (坏 blob / 指纹不匹配…) → Malformed (必须 CHANGED, 绝不 TOFU),
+         * 其它不可归属的垃圾行不影响本 host (Absent); v1 文件 → 旧的行前缀 + 尾指纹解析 (迁移失败时)。
+         * 文件不存在 = Absent; 文件存在但读不出来原样抛出 (fail closed)。
          */
-        fun getStoredFingerprint(
+        internal fun readRecord(
             host: String,
             port: Int,
-        ): String? {
-            val line = findHostLine(host, port)
-            return line?.let { extractFingerprint(it) }
+        ): StoredFingerprint =
+            synchronized(lock) {
+                migrator.request()
+                if (!knownHostsFile.exists()) return@synchronized StoredFingerprint.Absent
+                val text = knownHostsFile.readText()
+                when (val parsed = KnownHostsV2Codec.decode(text)) {
+                    is V2DecodeResult.Parsed -> readV2Record(parsed, host, port)
+                    is V2DecodeResult.NotV2 -> readV1Record(text, host, port)
+                }
+            }
+
+        private fun readV2Record(
+            parsed: V2DecodeResult.Parsed,
+            host: String,
+            port: Int,
+        ): StoredFingerprint {
+            parsed.entryFor(host, port)?.let { return StoredFingerprint.Present(it.fingerprint) }
+            val issue = parsed.issues.firstOrNull { it.line.startsWith("$host,$port ") }
+            return issue?.let { StoredFingerprint.Malformed("${it.kind}: ${it.reason}") } ?: StoredFingerprint.Absent
         }
+
+        private fun readV1Record(
+            text: String,
+            host: String,
+            port: Int,
+        ): StoredFingerprint {
+            val line = text.lines().firstOrNull { it.startsWith("$host,$port ") } ?: return StoredFingerprint.Absent
+            return when (val token = parseFingerprintToken(line)) {
+                is FingerprintToken.Valid -> StoredFingerprint.Present(token.token)
+                is FingerprintToken.Invalid -> StoredFingerprint.Malformed(token.reason)
+            }
+        }
+
+        /** 同 [readRecord]: 区分「没有记录」(首连可 TOFU) 与「记录存在但指纹损坏」(必须 fail closed)。 */
+        internal fun getStoredFingerprintState(
+            host: String,
+            port: Int,
+        ): StoredFingerprint = readRecord(host, port)
 
         /**
          * 读取已存主机密钥，供 HostKeyRepository.getHostKey 的 @revoked 检查；行损坏返回 null。
-         * 行内 key 字段为 base64(base64(blob)) 双重编码（历史格式），解两次还原原始 blob。
+         * v2 行的 key 字段是单次 base64(原始 blob); v1 行是对 JSch base64 的二次编码, 解两次还原。
          */
         fun getStoredHostKey(
             host: String,
             port: Int,
         ): HostKey? {
-            val line = findHostLine(host, port) ?: return null
-            val parts = line.split(" ")
-            if (parts.size < 3) return null
+            val blob =
+                synchronized(lock) {
+                    migrator.request()
+                    if (!knownHostsFile.exists()) return null
+                    val text = knownHostsFile.readText()
+                    if (KnownHostsV2Codec.isV2(text)) {
+                        (KnownHostsV2Codec.decode(text) as? V2DecodeResult.Parsed)
+                            ?.entryFor(host, port)
+                            ?.keyBlob
+                    } else {
+                        val parts = text.lines().firstOrNull { it.startsWith("$host,$port ") }?.split(" ")
+                        if (parts == null || parts.size < 3) {
+                            null
+                        } else {
+                            try {
+                                Base64.getDecoder().decode(Base64.getDecoder().decode(parts[2]))
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                    }
+                } ?: return null
             return try {
-                val blob = Base64.getDecoder().decode(Base64.getDecoder().decode(parts[2]))
                 HostKey(host, blob)
             } catch (_: Exception) {
                 null
@@ -199,7 +478,10 @@ class KnownHostsManager
                     } else {
                         emptyList()
                     }
-                knownHostsTypesFile.writeText((kept + "$prefix$keyType").joinToString("\n", postfix = "\n"))
+                atomicWriteText(
+                    knownHostsTypesFile,
+                    (kept + "$prefix$keyType").joinToString("\n", postfix = "\n"),
+                )
             } catch (e: Exception) {
                 Log.w("KnownHosts", "save host key type failed for $host:$port: ${e.message}")
             }
@@ -213,152 +495,12 @@ class KnownHostsManager
                 if (!knownHostsTypesFile.exists()) return
                 val prefix = "$host,$port "
                 val kept = knownHostsTypesFile.readLines().filterNot { it.startsWith(prefix) }
-                knownHostsTypesFile.writeText(kept.joinToString("\n", postfix = if (kept.isEmpty()) "" else "\n"))
+                atomicWriteText(
+                    knownHostsTypesFile,
+                    kept.joinToString("\n", postfix = if (kept.isEmpty()) "" else "\n"),
+                )
             } catch (e: Exception) {
                 Log.w("KnownHosts", "remove host key type failed for $host:$port: ${e.message}")
             }
         }
-
-        /**
-         * 读取匹配 (host, port) 的 known_hosts 行。
-         *
-         * **只有"文件不存在"才返回 null** (= 正常首连, 可以 TOFU)。文件存在却读不出来
-         * (目录、I/O 错误、权限异常…) 必须**原样抛出**, 由 [KnownHostsHostKeyRepository.check]
-         * 一路冒泡中止 KEX。旧实现 catch-all 返回 null, 会把"主机已固定但记录读不出来"
-         * 伪装成"陌生主机" —— 静默重新 TOFU、改写 known_hosts 并放行, 等于指纹固定被无声绕过。
-         * 写路径持 lock 做 truncate+rewrite, 3 条会话并行 KEX 时读与 TOFU 写入是常态, 所以读也持锁。
-         */
-        private fun findHostLine(
-            host: String,
-            port: Int,
-        ): String? =
-            synchronized(lock) {
-                if (!knownHostsFile.exists()) return null
-                knownHostsFile.readText().lines().firstOrNull { it.startsWith("$host,$port ") }
-            }
-
-        private fun extractFingerprint(line: String): String {
-            // 格式: host,port keytype base64key SHA256:fingerprint
-            return line.split(" ").last()
-        }
     }
-
-/**
- * JSch HostKeyRepository 适配器：主机密钥校验发生在 KEX 内、userauth 之前
- * （Session.checkHost，StrictHostKeyChecking=yes 时校验不过 connect() 直接失败）。
- *
- * - 构造时绑定 (host, port)：JSch 对非 22 端口传入 "[host]:port" 形式的 chost，
- *   绑定值规避解析歧义，与 KnownHostsManager 的 "host,port" 键一致。
- * - shkc=yes 下 JSch 对 NOT_INCLUDED 直接抛异常、不会自动 add——TOFU 保存必须在 check() 内完成。
- * - 配置了 hostKeyFingerprint 时指纹为权威比对（匹配才 OK，否则 CHANGED）。
- */
-internal class KnownHostsHostKeyRepository(
-    private val knownHosts: KnownHostsManager,
-    private val host: String,
-    private val port: Int,
-    private val expectedFingerprint: String?,
-    /**
-     * 应用内日志出口 (默认 = [VpnController.appLog], 测试可注入捕获)。
-     * 首次信任是低频生命周期事件, 用 [VpnController.appLog] 默认键、不加节流。
-     */
-    private val appLog: (message: String, level: LogLevel) -> Unit = { message, level ->
-        VpnController.appLog(message, level)
-    },
-    private val onFirstTrust: (fingerprint: String) -> Unit = {},
-) : HostKeyRepository {
-    override fun check(
-        chost: String,
-        key: ByteArray,
-    ): Int {
-        // 先验证 blob 结构合法 (HostKey 构造失败 = 畸形密钥, 拒绝而非 TOFU 放行)
-        val fingerprint =
-            try {
-                computeFingerprint(HostKey(host, HostKey.GUESS, key))
-            } catch (_: Exception) {
-                return HostKeyRepository.NOT_INCLUDED
-            }
-        val expected = expectedFingerprint
-        if (!expected.isNullOrEmpty()) {
-            // 兼容旧版非标指纹: 升级前配置的指纹仍按旧公式比对, 避免存量服务器全部 CHANGED
-            return if (fingerprintMatches(expected, key)) HostKeyRepository.OK else HostKeyRepository.CHANGED
-        }
-        val stored = knownHosts.getStoredFingerprint(host, port)
-        if (stored == null) {
-            // TOFU：首连保存并信任；JSch 不会代为 add，必须在本函数内落盘
-            saveTofu(key, fingerprint)
-            return HostKeyRepository.OK
-        }
-        return if (fingerprintMatches(stored, key)) HostKeyRepository.OK else HostKeyRepository.CHANGED
-    }
-
-    override fun add(
-        hostkey: HostKey,
-        ui: UserInfo?,
-    ) {
-        val (h, p) = parseChost(hostkey.getHost())
-        knownHosts.saveHostKey(h, p, hostkey)
-    }
-
-    override fun remove(
-        chost: String,
-        type: String,
-    ) {
-        knownHosts.removeHostKey(host, port)
-    }
-
-    override fun remove(
-        chost: String,
-        type: String,
-        key: ByteArray?,
-    ) {
-        knownHosts.removeHostKey(host, port)
-    }
-
-    override fun getKnownHostsRepositoryID(): String = knownHosts.repositoryId
-
-    override fun getHostKey(): Array<HostKey> {
-        val key = knownHosts.getStoredHostKey(host, port) ?: return emptyArray()
-        return arrayOf(key)
-    }
-
-    override fun getHostKey(
-        chost: String?,
-        type: String?,
-    ): Array<HostKey> {
-        val key = knownHosts.getStoredHostKey(host, port) ?: return emptyArray()
-        return if (type == null || key.getType() == type) arrayOf(key) else emptyArray()
-    }
-
-    private fun saveTofu(
-        key: ByteArray,
-        fingerprint: String,
-    ) {
-        try {
-            knownHosts.saveHostKey(host, port, HostKey(host, HostKey.GUESS, key))
-            onFirstTrust(fingerprint)
-            // 首连静默 TOFU 的用户可见面: 指纹与服务器 ssh-keygen -lf 输出一致, 可带外核对
-            appLog(
-                "主机密钥首次信任 · $host:$port — $fingerprint（请与服务器 ssh-keygen -lf 核对）",
-                LogLevel.INFO,
-            )
-        } catch (e: Exception) {
-            Log.w("KnownHosts", "TOFU save failed for $host:$port: ${e.message}")
-            VpnController.appLogThrottled(
-                "主机密钥固定失败 · $host:$port — ${e.message}",
-                level = LogLevel.WARNING,
-                throttleKey = "主机密钥固定失败",
-            )
-        }
-    }
-
-    /** chost 可能为 "[host]:port"（非 22 端口）——剥壳取裸 host/port，裸名回退绑定端口。 */
-    private fun parseChost(chost: String): Pair<String, Int> {
-        if (chost.startsWith("[")) {
-            val sep = chost.indexOf("]:")
-            if (sep > 1) {
-                chost.substring(sep + 2).toIntOrNull()?.let { return chost.substring(1, sep) to it }
-            }
-        }
-        return chost to port
-    }
-}

@@ -9,15 +9,11 @@ import cn.srv0.sshinjector.data.remote.ssh.CredentialCrypto
 import cn.srv0.sshinjector.data.repository.ServerRepositoryImpl
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.WhitelistApp
-import kotlinx.coroutines.Dispatchers
+import cn.srv0.sshinjector.testing.MainDispatcherRule
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.argumentCaptor
@@ -38,6 +34,9 @@ import java.util.Date
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ServerRepositoryTest {
+    @get:Rule
+    val mainRule = MainDispatcherRule()
+
     private lateinit var serverDao: ServerDao
     private lateinit var whitelistDao: WhitelistDao
     private lateinit var credentialCrypto: CredentialCrypto
@@ -52,7 +51,6 @@ class ServerRepositoryTest {
 
     @Before
     fun setUp() {
-        Dispatchers.setMain(StandardTestDispatcher())
         serverDao = mock()
         whitelistDao = mock()
         credentialCrypto = mock()
@@ -103,22 +101,25 @@ class ServerRepositoryTest {
         repository = ServerRepositoryImpl(serverDao, whitelistDao, credentialCrypto)
     }
 
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
-
     private fun config(
         id: Long = 0,
         name: String = "vps",
         host: String = "example.com",
         password: String? = null,
-    ) = ServerConfig(id = id, name = name, host = host, username = "root", keyAlias = "k", password = password)
+        hostKeyFingerprint: String? = null,
+    ) = ServerConfig(
+        id = id,
+        name = name,
+        host = host,
+        username = "root",
+        keyAlias = "k",
+        password = password,
+        hostKeyFingerprint = hostKeyFingerprint,
+    )
 
     @Test
     fun `new server insert encrypts password`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             whenever(serverDao.insert(any())).thenReturn(1L)
 
             repository.saveServerEdit(-1L, config(password = "secret"), setAsDefault = false)
@@ -131,8 +132,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `edit preserves stored password and uneditable fields`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             val stored =
                 ServerEntity(
                     id = 7,
@@ -178,8 +178,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `edit with unchanged endpoint keeps the stored fingerprint`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             whenever(serverDao.getByIdBlocking(7)).thenReturn(
                 ServerEntity(
                     id = 7,
@@ -202,8 +201,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `edit with new password encrypts it before update`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             whenever(serverDao.getByIdBlocking(7)).thenReturn(
                 ServerEntity(id = 7, name = "x", host = "h", username = "u", keyAlias = "k", password = "enc:v1:old"),
             )
@@ -217,8 +215,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `setAsDefault activates the saved server`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             whenever(serverDao.getByIdBlocking(7)).thenReturn(
                 ServerEntity(id = 7, name = "x", host = "h", username = "u", keyAlias = "k"),
             )
@@ -230,8 +227,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `wizard path inserts new server without activating`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             whenever(serverDao.insert(any())).thenReturn(1L)
 
             repository.saveServerEdit(-1L, config(name = "wiz", host = "h.com"), setAsDefault = false)
@@ -244,8 +240,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `zero id is treated as a new server insert`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             whenever(serverDao.insert(any())).thenReturn(1L)
 
             repository.saveServerEdit(0L, config(password = "secret"), setAsDefault = false)
@@ -255,9 +250,43 @@ class ServerRepositoryTest {
         }
 
     @Test
+    fun `wizard insert keeps the provisioned host key fingerprint`() =
+        mainRule.runRuleTest {
+            // 向导在 provisioning 成功后把本次 KEX 接受的主机密钥指纹带进 ServerConfig:
+            // 新建分支必须原样落库 (mergeForEdit 不参与), 否则首次建隧道又弹确认。
+            whenever(serverDao.insert(any())).thenReturn(1L)
+
+            repository.saveServerEdit(-1L, config(hostKeyFingerprint = "SHA256:x"), setAsDefault = false)
+
+            val captor = argumentCaptor<ServerEntity>()
+            verify(serverDao).insert(captor.capture())
+            assertEquals("SHA256:x", captor.firstValue.hostKeyFingerprint)
+            verify(serverDao, never()).clearHostKeyFingerprint(any())
+        }
+
+    @Test
+    fun `saved host key fingerprint round trips back into the domain config`() =
+        mainRule.runRuleTest {
+            // 下次连接读的就是这条往返路径: DB 指纹进 ServerConfig → 信任判定 TRUSTED (不弹框)
+            whenever(serverDao.getByIdBlocking(7)).thenReturn(
+                ServerEntity(
+                    id = 7,
+                    name = "vps",
+                    host = "example.com",
+                    username = "root",
+                    keyAlias = "k",
+                    hostKeyFingerprint = "SHA256:x",
+                ),
+            )
+
+            val loaded = repository.getServerById(7)
+
+            assertEquals("SHA256:x", loaded?.hostKeyFingerprint)
+        }
+
+    @Test
     fun `edit on a concurrently deleted row throws instead of silently succeeding`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             // I-7/R9: 行已被并发删除 (另一个入口删了服务器) → 不能静默返回 id 让 UI 当成功关页
             whenever(serverDao.getByIdBlocking(7)).thenReturn(null)
 
@@ -274,8 +303,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `legacy plaintext password is re-encrypted on save without new password`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             whenever(serverDao.getByIdBlocking(7)).thenReturn(
                 ServerEntity(id = 7, name = "x", host = "h", username = "u", keyAlias = "k", password = "legacy-plain"),
             )
@@ -289,8 +317,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `plaintext that only starts with the encrypted prefix is re-encrypted on save`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             // 前缀相同但解不开: 只看前缀的旧逻辑会原样保留 → 读端永远 decrypt 失败 (凭据被抹掉)
             val prefixOnly = "enc:v1:not-a-real-ciphertext"
             whenever(serverDao.getByIdBlocking(7)).thenReturn(
@@ -307,8 +334,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `migration re-encrypts prefix-only plaintext and skips real ciphertext`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             val prefixOnly = "enc:v1:not-a-real-ciphertext"
             whenever(serverDao.getAllBlocking()).thenReturn(
                 listOf(
@@ -351,8 +377,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `encrypt failure aborts save and never writes plaintext`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        mainRule.runRuleTest {
             whenever(credentialCrypto.encrypt(any())).thenThrow(RuntimeException("keystore down"))
 
             val thrown =
@@ -368,9 +393,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `resetHostKeyFingerprint clears the authoritative db column`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-
+        mainRule.runRuleTest {
             repository.resetHostKeyFingerprint(7)
 
             verify(serverDao).clearHostKeyFingerprint(7)
@@ -378,9 +401,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `resetHostKeyFingerprint ignores non-positive id`() =
-        runTest {
-            Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-
+        mainRule.runRuleTest {
             repository.resetHostKeyFingerprint(-1L)
             repository.resetHostKeyFingerprint(0L)
 
@@ -389,7 +410,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `batch whitelist enable is one write per chunk so the vpn rebuild fires once`() =
-        runTest {
+        mainRule.runRuleTest {
             val apps = (1..1200).map { WhitelistApp("p$it", "A$it") }
 
             repository.setWhitelistPackages(apps, enabled = true)
@@ -402,7 +423,7 @@ class ServerRepositoryTest {
 
     @Test
     fun `batch whitelist disable also writes per chunk`() =
-        runTest {
+        mainRule.runRuleTest {
             val apps = (1..600).map { WhitelistApp("p$it", "A$it") }
 
             repository.setWhitelistPackages(apps, enabled = false)

@@ -212,6 +212,64 @@ MUTATIONS = [
         "}",
         "*TcpWindowGateTest*",
     ),
+    # --- 2026-12-23 资源泄漏波次: 并发评审 (docs/specs/next-phase/2026-12-23-concurrency-review.md)
+    # 修复点对应的回归锚点。每条都要求: 变异必须能编译, 由点名用例的断言 (而非编译失败) 判红。
+    (
+        "SYN path must not revive a Closed connection",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/TcpSynState.kt",
+        "        if (conn.state == TcpConnection.TcpState.Closed) {",
+        "        if (false) { // mutation: Closed guard removed",
+        "*TcpSynStateRaceTest*",
+    ),
+    (
+        "TunWriter stuck-close must close the attached stream",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/TunWriter.kt",
+        "            closeAttachedStream()",
+        "            // mutation: stuck-close stream close removed",
+        "*TunWriterTest*",
+    ),
+    (
+        "TcpSessionScope generation gate",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/TcpHandshake.kt",
+        "            if (generation != this.generation || !currentJob.isActive) {",
+        "            if (false) { // mutation: session generation check removed",
+        "*TcpSessionScopeTest*",
+    ),
+    (
+        "Dns cleanup task self-cancels when its owner is gone",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/DnsInterceptor.kt",
+        "                if (owner.get() == null) scheduled.cancel(false)",
+        "                if (false) scheduled.cancel(false) // mutation: owner-gone self-cancel removed",
+        "*DnsInterceptorSchedulerTest*",
+    ),
+    (
+        "Failed exit startup must drop the plugin entry",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/tunnel/TunnelManager.kt",
+        "                            if (exits.remove(id, entry)) {",
+        "                            if (exits.remove(id, entry) && false) { // mutation: failed entry kept",
+        "*TunnelManagerExitTest*",
+    ),
+    (
+        "ServerDeleter retries the last-id clear once",
+        "app/src/main/java/cn/srv0/sshinjector/domain/usecase/ServerDeleter.kt",
+        "                                    if (firstFailure == null) {",
+        "                                    if (firstFailure != null) { // mutation: retry branch inverted",
+        "*ServerDeleterTest*",
+    ),
+    (
+        "DomainStatsStore clear resets counters under the gate",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/DomainStatsStore.kt",
+        "                trimmedTotalCount.set(0L)",
+        "                if (false) trimmedTotalCount.set(0L) // mutation: counter reset skipped",
+        "*DomainStatsStoreTest*",
+    ),
+    (
+        "Socks5 handleConnectionClosed releases the permit exactly once",
+        "app/src/main/java/cn/srv0/sshinjector/domain/vpn/Socks5ProxyServer.kt",
+        "            runStep { if (budgetHeld.compareAndSet(true, false)) budget?.release() }",
+        "            runStep { budget?.release() } // mutation: ownership CAS dropped",
+        "*Socks5CloseRobustnessTest*",
+    ),
 ]
 
 

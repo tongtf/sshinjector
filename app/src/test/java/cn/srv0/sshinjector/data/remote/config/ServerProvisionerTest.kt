@@ -4,10 +4,15 @@ import cn.srv0.sshinjector.data.remote.ssh.ExecResult
 import cn.srv0.sshinjector.data.remote.ssh.RemoteCommandExecutor
 import cn.srv0.sshinjector.domain.model.LoginCredential
 import cn.srv0.sshinjector.domain.model.ServerProvisioning
+import cn.srv0.sshinjector.domain.obs.AppLogHub
+import cn.srv0.sshinjector.domain.obs.AppMetrics
+import cn.srv0.sshinjector.domain.vpn.HostKeyPresentation
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -70,6 +75,15 @@ class ServerProvisionerTest {
     @Before
     fun setUp() {
         // provisioner 在具体测试中通过 mockExecutor 注入
+        // 主机指纹告警走进程级 AppLogHub: 每例重置, 否则前例的节流窗口/审计环会串到后例
+        AppLogHub.resetForTest()
+        AppMetrics.resetSession()
+    }
+
+    @After
+    fun tearDown() {
+        AppLogHub.resetForTest()
+        AppMetrics.resetSession()
     }
 
     @Test
@@ -426,6 +440,124 @@ class ServerProvisionerTest {
                 assertFalse("must not build a double sudo prefix: $cmd", cmd.contains("sudo -S -p '' sudo"))
             }
         }
+
+    // ---- 主机指纹采集: 跨会话折叠、透传与失败可见性 ----
+
+    /** 完整成功路径的处理器, 每条 exec 都带同一把主机密钥 (null = 未采集)。 */
+    private fun successHandler(hostKey: HostKeyPresentation?): (String, ByteArray?) -> ExecResult =
+        { cmd, _ ->
+            when {
+                cmd == "id -u" -> ExecResult(0, "0\n", "", hostKey)
+                cmd.contains("sha256sum") && cmd.contains("cat > /tmp/sshinjector_setup_") ->
+                    ExecResult(0, "${sha256(scriptContent)}  /tmp/sshinjector_setup_hash.sh\n", "", hostKey)
+                cmd.startsWith("sh /tmp/sshinjector_setup_") && cmd.endsWith(".pub") ->
+                    ExecResult(0, "complete\n", "", hostKey)
+                else -> ExecResult(0, "", "", hostKey)
+            }
+        }
+
+    private fun finishedOutcome(events: List<ServerProvisioning.ProvisionEvent>): ServerProvisioning.Outcome =
+        events.filterIsInstance<ServerProvisioning.ProvisionEvent.Finished>().last().outcome
+
+    private fun provisionerWith(handler: (String, ByteArray?) -> ExecResult): ServerProvisioner =
+        ServerProvisioner(Mockito.mock(android.content.Context::class.java), mockExecutor(handler)).also {
+            it.scriptLoader = { scriptContent }
+        }
+
+    @Test
+    fun `full success carries the host key accepted by every session`() =
+        runBlocking {
+            val hostKey = HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:pin")
+
+            val outcome =
+                finishedOutcome(provisionerWith(successHandler(hostKey)).provision(login, validPubKey).toList())
+
+            assertEquals(hostKey, (outcome as ServerProvisioning.Outcome.FullSuccess).hostKey)
+        }
+
+    @Test
+    fun `conflicting host keys across sessions are not pinned and are logged`() =
+        runBlocking {
+            val first = HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:one")
+            val second = HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:two")
+            var call = 0
+            val alternating: (String, ByteArray?) -> ExecResult = { cmd, stdin ->
+                successHandler(if (call++ % 2 == 0) first else second)(cmd, stdin)
+            }
+
+            val outcome = finishedOutcome(provisionerWith(alternating).provision(login, validPubKey).toList())
+
+            assertNull((outcome as ServerProvisioning.Outcome.FullSuccess).hostKey)
+            // 冲突必须可见: 应用日志 WARNING, 节流键固定 (动态 host 不进键)
+            assertTrue(
+                AppLogHub.auditSnapshot().any { it.message.contains("向导主机密钥不一致") },
+            )
+        }
+
+    @Test
+    fun `missing host key keeps the outcome successful but unpinned and logs a warning`() =
+        runBlocking {
+            val outcome = finishedOutcome(provisionerWith(successHandler(null)).provision(login, validPubKey).toList())
+
+            assertTrue(outcome is ServerProvisioning.Outcome.FullSuccess)
+            assertNull((outcome as ServerProvisioning.Outcome.FullSuccess).hostKey)
+            assertTrue(
+                AppLogHub.auditSnapshot().any { it.message.contains("向导未能记录主机指纹") },
+            )
+        }
+
+    @Test
+    fun `collector keeps the first value when later sessions agree`() {
+        val key = HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:pin")
+        val collector = HostKeyCollector()
+
+        collector.observe(key)
+        collector.observe(key.copy())
+
+        assertEquals(key, collector.pin)
+        assertFalse(collector.conflict)
+    }
+
+    @Test
+    fun `collector drops the pin and flags conflict on a different key`() {
+        val collector = HostKeyCollector()
+
+        collector.observe(HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:one"))
+        collector.observe(HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:two"))
+
+        assertNull(collector.pin)
+        assertTrue(collector.conflict)
+    }
+
+    @Test
+    fun `collector treats a different key type as conflict even with the same fingerprint`() {
+        val collector = HostKeyCollector()
+
+        collector.observe(HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:same"))
+        collector.observe(HostKeyPresentation("example.com", 22, "rsa-sha2-512", "SHA256:same"))
+
+        assertNull(collector.pin)
+        assertTrue(collector.conflict)
+    }
+
+    @Test
+    fun `collector ignores null observations and never recovers from conflict`() {
+        val key = HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:pin")
+        val collector = HostKeyCollector()
+
+        collector.observe(null)
+        assertNull(collector.pin)
+        collector.observe(key)
+        collector.observe(null)
+        assertEquals(key, collector.pin)
+
+        collector.observe(key.copy(fingerprintSha256 = "SHA256:other"))
+        assertTrue(collector.conflict)
+        // conflict 之后新的观测不得把 pin 翻回来 (无法区分哪把才是真的)
+        collector.observe(key)
+        assertNull(collector.pin)
+        assertTrue(collector.conflict)
+    }
 
     private fun sha256(data: String): String {
         val md = java.security.MessageDigest.getInstance("SHA-256")

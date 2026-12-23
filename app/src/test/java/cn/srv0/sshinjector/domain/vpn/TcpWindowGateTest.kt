@@ -2,9 +2,11 @@ package cn.srv0.sshinjector.domain.vpn
 
 import cn.srv0.sshinjector.domain.model.AppCategory
 import cn.srv0.sshinjector.domain.model.ResourceTier
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelConfig
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
-import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
+import cn.srv0.sshinjector.testing.FakeTunSink
+import cn.srv0.sshinjector.testing.TcpStateMachineFixture
+import cn.srv0.sshinjector.testing.awaitNever
+import cn.srv0.sshinjector.testing.awaitUntil
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -15,14 +17,10 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * P1 (回程 TCP 客户端窗口流控闸门) + P2 (SYN-ACK Window Scale 回显)。
@@ -34,6 +32,7 @@ import java.util.concurrent.atomic.AtomicLong
  * 阻塞类用例的注入线程一律 daemon + 有界等待 (本仓库曾有无界循环挂死 CI 26min 的前科)。
  */
 class TcpWindowGateTest {
+    private val fixture = TcpStateMachineFixture()
     private val clientIp = InetAddress.getByName("10.0.0.2")
     private val serverIp = InetAddress.getByName("93.184.216.34")
     private val clientIp6 = InetAddress.getByName("fd00::2")
@@ -41,18 +40,23 @@ class TcpWindowGateTest {
     private val srcPort = 41000
     private val dstPort = 443
 
+    @After
+    fun tearDown() {
+        fixture.close()
+    }
+
     @Test
     fun `zero window blocks return payload until window update arrives (P1)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             sendSyn(sm, clientIp, serverIp)
-            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
-            assertTrue("tun callback must register", awaitUntil { plugin.tunCallback != null })
+            awaitUntil(5_000, "handshake must reach SYN-ACK") { tun.packets().any(::isSynAck) }
+            awaitUntil(5_000, "tun callback must register") { plugin.tunCallback != null }
             assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
-            val isn = readIsn(tunPackets.first(::isSynAck), ipHeader = 20)
+            val isn = readIsn(tun.packets().first(::isSynAck), ipHeader = 20)
 
             // 客户端通告窗口 = 0: 回程必须停住 (否则 = 旧行为, 超窗注入丢包无重传)
             sendAckWindow(sm, clientIp, serverIp, ack = isn + 1, window = 0)
@@ -65,13 +69,13 @@ class TcpWindowGateTest {
             )
             assertTrue(
                 "no payload may reach TUN while window is 0",
-                tunPackets.none(::hasTcpPayload),
+                tun.packets().none(::hasTcpPayload),
             )
 
             // window update: 闸门放开, 数据一次性送达
             sendAckWindow(sm, clientIp, serverIp, ack = isn + 1, window = 10000)
             assertTrue("payload must be delivered after window update", done.await(5, TimeUnit.SECONDS))
-            assertEquals(500, tcpPayloadSum(tunPackets, ipHeader = 20))
+            assertEquals(500, tcpPayloadSum(tun.packets(), ipHeader = 20))
         } finally {
             server.close()
         }
@@ -81,14 +85,14 @@ class TcpWindowGateTest {
     fun `window scale offered in SYN is echoed and scales advertised window (P2)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             // 客户端 SYN: MSS + NOP + WScale 9 (典型大窗口客户端)
             sendSyn(sm, clientIp, serverIp, options = mssOptions() + byteArrayOf(0x01, 0x03, 0x03, 0x09))
-            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
+            awaitUntil(5_000, "handshake must reach SYN-ACK") { tun.packets().any(::isSynAck) }
 
-            val synAck = tunPackets.first(::isSynAck)
+            val synAck = tun.packets().first(::isSynAck)
             assertEquals("SYN-ACK with WS must carry 28B TCP header", 48, synAck.size)
             assertEquals("dataOffset=7", 0x70, synAck[32].toInt() and 0xFF)
             assertEquals("flags = SYN+ACK", 0x12, synAck[33].toInt() and 0xFF)
@@ -98,7 +102,7 @@ class TcpWindowGateTest {
             assertEquals("WS option kind", 0x03, synAck[45].toInt() and 0xFF)
             assertEquals("WS echo must be shift-3 (uplink window 512KB)", 0x03, synAck[47].toInt() and 0xFF)
 
-            assertTrue("tun callback must register", awaitUntil { plugin.tunCallback != null })
+            awaitUntil(5_000, "tun callback must register") { plugin.tunCallback != null }
             assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
             val isn = readIsn(synAck, ipHeader = 20)
             // 通告窗口原值 65535 << scale 9 ≈ 33.5MB: 无 WS 协商时容量只有 65535 → 100KB 必卡死
@@ -110,10 +114,10 @@ class TcpWindowGateTest {
                 "100KB payload must pass under scaled window (64KB cap regression)",
                 done.await(10, TimeUnit.SECONDS),
             )
-            assertEquals(100_000, tcpPayloadSum(tunPackets, ipHeader = 20))
+            assertEquals(100_000, tcpPayloadSum(tun.packets(), ipHeader = 20))
             assertTrue(
                 "IPv4 data segments must fit MTU 1500",
-                tunPackets.filter(::hasTcpPayload).all { it.size <= 1500 },
+                tun.packets().filter(::hasTcpPayload).all { it.size <= 1500 },
             )
         } finally {
             server.close()
@@ -124,14 +128,14 @@ class TcpWindowGateTest {
     fun `wscale from absurd SYN value is clamped so the gate cannot stall (B1)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             sendSyn(sm, clientIp, serverIp, options = mssOptions() + byteArrayOf(0x01, 0x03, 0x03, 0xFF.toByte()))
-            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
-            assertTrue("tun callback must register", awaitUntil { plugin.tunCallback != null })
+            awaitUntil(5_000, "handshake must reach SYN-ACK") { tun.packets().any(::isSynAck) }
+            awaitUntil(5_000, "tun callback must register") { plugin.tunCallback != null }
             assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
-            val isn = readIsn(tunPackets.first(::isSynAck), ipHeader = 20)
+            val isn = readIsn(tun.packets().first(::isSynAck), ipHeader = 20)
             sendAckWindow(sm, clientIp, serverIp, ack = isn + 1, window = 65535)
 
             // shift 255 未 clamp 时: Long.shl 对 255 取 6 位 → 65535L<<63 为负 → 闸门恒闭 → 卡死
@@ -141,7 +145,7 @@ class TcpWindowGateTest {
                 "payload must pass with clamped wscale=14",
                 done.await(10, TimeUnit.SECONDS),
             )
-            assertEquals(100_000, tcpPayloadSum(tunPackets, ipHeader = 20))
+            assertEquals(100_000, tcpPayloadSum(tun.packets(), ipHeader = 20))
         } finally {
             server.close()
         }
@@ -151,15 +155,15 @@ class TcpWindowGateTest {
     fun `malformed SYN options terminate parsing without hanging packetLoop (D2)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             // case 1: kind=9 长度 0 (len<2) —— 畸形, 必须有界退出并按无 WS 处理
             val start1 = System.currentTimeMillis()
             sendSyn(sm, clientIp, serverIp, options = mssOptions() + byteArrayOf(0x09, 0x00, 0x00, 0x00))
             assertTrue("packetLoop must not hang on zero-len option", System.currentTimeMillis() - start1 < 2000)
-            assertTrue("SYN-ACK must still be emitted", awaitUntil { tunPackets.any(::isSynAck) })
-            val synAck1 = tunPackets.first(::isSynAck)
+            awaitUntil(5_000, "SYN-ACK must still be emitted") { tun.packets().any(::isSynAck) }
+            val synAck1 = tun.packets().first(::isSynAck)
             assertEquals("malformed SYN must fall back to headerless-WS SYN-ACK", 0x60, synAck1[32].toInt() and 0xFF)
             assertEquals(44, synAck1.size)
 
@@ -171,10 +175,9 @@ class TcpWindowGateTest {
             val start2 = System.currentTimeMillis()
             sendSyn(sm, clientIp, serverIp, options = mssOptions() + byteArrayOf(0x09, 0x63, 0x01, 0x02))
             assertTrue("packetLoop must not hang on overlong option", System.currentTimeMillis() - start2 < 2000)
-            assertTrue(
-                "entry must be free and second SYN-ACK emitted",
-                awaitUntil { tunPackets.count(::isSynAck) >= 2 },
-            )
+            awaitUntil(5_000, "entry must be free and second SYN-ACK emitted") {
+                tun.packets().count(::isSynAck) >= 2
+            }
         } finally {
             server.close()
         }
@@ -184,14 +187,14 @@ class TcpWindowGateTest {
     fun `connection close unblocks a gated sender (B3)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             sendSyn(sm, clientIp, serverIp)
-            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
-            assertTrue("tun callback must register", awaitUntil { plugin.tunCallback != null })
+            awaitUntil(5_000, "handshake must reach SYN-ACK") { tun.packets().any(::isSynAck) }
+            awaitUntil(5_000, "tun callback must register") { plugin.tunCallback != null }
             assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
-            val isn = readIsn(tunPackets.first(::isSynAck), ipHeader = 20)
+            val isn = readIsn(tun.packets().first(::isSynAck), ipHeader = 20)
             sendAckWindow(sm, clientIp, serverIp, ack = isn + 1, window = 0)
 
             val payload = ByteArray(500) { 9 }
@@ -203,7 +206,7 @@ class TcpWindowGateTest {
             injector.join(3000)
             assertFalse("gated sender must exit after close", injector.isAlive)
             assertTrue(done.await(1, TimeUnit.SECONDS))
-            assertTrue("gated payload must not be written after close", tunPackets.none(::hasTcpPayload))
+            assertTrue("gated payload must not be written after close", tun.packets().none(::hasTcpPayload))
         } finally {
             server.close()
         }
@@ -213,15 +216,15 @@ class TcpWindowGateTest {
     fun `IPv6 return segments fit MTU 1500 with 1440 payload cap`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             sendSyn(sm, clientIp6, serverIp6)
-            assertTrue("handshake must reach IPv6 SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
-            val synAck = tunPackets.first(::isSynAck)
+            awaitUntil(5_000, "handshake must reach IPv6 SYN-ACK") { tun.packets().any(::isSynAck) }
+            val synAck = tun.packets().first(::isSynAck)
             assertEquals("IPv6 SYN-ACK = 40 + 24B TCP (no WS)", 64, synAck.size)
             assertEquals("IPv6 payload length = 24B TCP header", 24, be16(synAck, 4))
-            assertTrue("tun callback must register", awaitUntil { plugin.tunCallback != null })
+            awaitUntil(5_000, "tun callback must register") { plugin.tunCallback != null }
             assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
             val isn = readIsn(synAck, ipHeader = 40)
             sendAckWindow(sm, clientIp6, serverIp6, ack = isn + 1, window = 65535)
@@ -229,8 +232,8 @@ class TcpWindowGateTest {
             val payload = ByteArray(3000) { 5 }
             val (_, done) = injectAsync(plugin, payload)
             assertTrue("payload must be delivered", done.await(10, TimeUnit.SECONDS))
-            assertEquals(3000, tcpPayloadSum(tunPackets, ipHeader = 40))
-            val dataSegments = tunPackets.filter(::hasTcpPayload)
+            assertEquals(3000, tcpPayloadSum(tun.packets(), ipHeader = 40))
+            val dataSegments = tun.packets().filter(::hasTcpPayload)
             assertTrue("IPv6 data segments must fit MTU 1500", dataSegments.all { it.size <= 1500 })
             assertEquals("1440 cap → 1440 + 1440 + 120", 1440, dataSegments.maxOf { it.size - 60 })
         } finally {
@@ -247,35 +250,35 @@ class TcpWindowGateTest {
     fun `failed return batch closes the connection instead of leaving a seq hole (F4)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sink = FailingBatchSink(tunPackets)
-        val sm = newStateMachine(plugin, tunPackets, sink = sink)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             sendSyn(sm, clientIp, serverIp)
-            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
-            assertTrue("tun callback must register", awaitUntil { plugin.tunCallback != null })
+            awaitUntil(5_000, "handshake must reach SYN-ACK") { tun.packets().any(::isSynAck) }
+            awaitUntil(5_000, "tun callback must register") { plugin.tunCallback != null }
             assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
-            val isn = readIsn(tunPackets.first(::isSynAck), ipHeader = 20)
+            val isn = readIsn(tun.packets().first(::isSynAck), ipHeader = 20)
             sendAckWindow(sm, clientIp, serverIp, ack = isn + 1, window = 65535)
 
-            sink.failBatch = true
-            tunPackets.clear()
+            tun.failBatchWrites = true
+            tun.clear()
             val payload = ByteArray(500) { 4 }
             val (_, done) = injectAsync(plugin, payload)
             assertTrue("injection must return after the batch failure", done.await(5, TimeUnit.SECONDS))
-            assertTrue(
+            awaitUntil(
+                5_000,
                 "failed batch must close the connection with RST (otherwise the seq hole is permanent)",
-                awaitUntil { tunPackets.any(::isRst) },
-            )
+            ) {
+                tun.packets().any(::isRst)
+            }
 
             // 条目必须释放: 同五元组新 SYN 重建并补发 SYN-ACK
-            tunPackets.clear()
-            sink.failBatch = false
+            tun.clear()
+            tun.failBatchWrites = false
             sendSyn(sm, clientIp, serverIp)
-            assertTrue(
-                "entry must be removed after a failed-batch close so a new SYN rebuilds",
-                awaitUntil { tunPackets.any(::isSynAck) },
-            )
+            awaitUntil(5_000, "entry must be removed after a failed-batch close so a new SYN rebuilds") {
+                tun.packets().any(::isSynAck)
+            }
         } finally {
             server.close()
         }
@@ -292,8 +295,8 @@ class TcpWindowGateTest {
     fun `malformed TCP dataOffset is dropped before option parsing (F5)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             // dataOffset = 0 (< 20)
             val zeroOffset = rawTcpSegment(flags = 0x02, seq = 12345, dataOffsetNibble = 0)
@@ -313,8 +316,8 @@ class TcpWindowGateTest {
                 )
             assertFalse("dataOffset>payloadLength must be rejected", accepted2)
 
-            Thread.sleep(200)
-            assertTrue("malformed segments must not create a connection or emit packets", tunPackets.isEmpty())
+            awaitNever(200, "malformed segments must not emit packets") { tun.packets().isNotEmpty() }
+            assertTrue("malformed segments must not create a connection or emit packets", tun.packets().isEmpty())
             val diag = sm.diagnostics()
             assertTrue("malformed drops must be counted in the snapshot: $diag", !diag.contains("畸形 TCP 0"))
         } finally {
@@ -356,41 +359,42 @@ class TcpWindowGateTest {
     fun `gap segment after out-of-order data is still forwarded (reorder regression)`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
 
         try {
             sendSyn(sm, clientIp, serverIp)
-            assertTrue("握手必须到达 SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
-            assertTrue("tun 回调必须注册", awaitUntil { plugin.tunCallback != null })
+            awaitUntil(5_000, "握手必须到达 SYN-ACK") { tun.packets().any(::isSynAck) }
+            awaitUntil(5_000, "tun 回调必须注册") { plugin.tunCallback != null }
             assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
 
             val acked = 12345 + 1 // SYN 之后期望的首个 seq
 
             // 1) 按序首段 → 必须转发, ACK 覆盖它
             sendDataSegment(sm, acked, SEG)
-            assertTrue("首段必须被转发", awaitUntil { server.received() >= SEG })
-            assertEquals("首段 ACK 必须覆盖已转发字节", acked + SEG, latestAck(tunPackets))
+            awaitUntil(5_000, "首段必须被转发") { server.received() >= SEG }
+            assertEquals("首段 ACK 必须覆盖已转发字节", acked + SEG, latestAck(tun.packets()))
 
             // 2) 乱序段 (跳过缺口) → 不推进 ACK 基准
             sendDataSegment(sm, acked + 2 * SEG, SEG)
-            Thread.sleep(200)
+            awaitNever(200, "out-of-order segment must not advance the ACK") {
+                latestAck(tun.packets()) != acked + SEG
+            }
             assertEquals(
                 "乱序段不得推进 ACK 基准",
                 acked + SEG,
-                latestAck(tunPackets),
+                latestAck(tun.packets()),
             )
 
             // 3) 缺口段重传 → 必须被按序转发, 而不是被 dup 分支误判丢弃
             val before = server.received()
             sendDataSegment(sm, acked + SEG, SEG)
-            assertTrue(
-                "缺口段必须被转发到隧道 (不得被当作 dup 丢弃)",
-                awaitUntil { server.received() >= before + SEG },
-            )
+            awaitUntil(5_000, "缺口段必须被转发到隧道 (不得被当作 dup 丢弃)") {
+                server.received() >= before + SEG
+            }
 
             // 4) 补齐后 ACK 必须覆盖两段
-            val ackAfter = latestAck(tunPackets)
+            val ackAfter = latestAck(tun.packets())
             assertTrue(
                 "补齐缺口后 ACK 必须推进到 ${acked + 2 * SEG}, 实际 $ackAfter",
                 ackAfter >= acked + 2 * SEG,
@@ -429,8 +433,8 @@ class TcpWindowGateTest {
     }
 
     /** 最近一个纯 ACK 包的 ack 号 (IP 头 20 字节 → TCP 头偏移 20+4=24…ack 在 +32/+33 相对 IP 头)。 */
-    private fun latestAck(tunPackets: List<ByteArray>): Int =
-        tunPackets
+    private fun latestAck(packets: List<ByteArray>): Int =
+        packets
             .lastOrNull { p -> isPureAck(p) }
             ?.let { p ->
                 val ipHeader = if (p[0].toInt() shr 4 == 6) 40 else 20
@@ -466,11 +470,13 @@ class TcpWindowGateTest {
         // 压住 CONNECT 应答 → 握手不完成 (synAckWritten=false), 回程只能走 pendingReturn
         server.stallConnectReply = true
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             sendSyn(sm, clientIp, serverIp)
-            assertTrue("tun 回调必须在通道就绪前注册 (回程缓存入口)", awaitUntil { plugin.tunCallback != null })
+            awaitUntil(5_000, "tun 回调必须在通道就绪前注册 (回程缓存入口)") {
+                plugin.tunCallback != null
+            }
 
             val older = ByteArray(400) { 0xAA.toByte() }
             val newer = ByteArray(400) { 0xBB.toByte() }
@@ -478,18 +484,17 @@ class TcpWindowGateTest {
             plugin.tunCallback!!.invoke(newer, 0, newer.size)
             assertTrue(
                 "SYN-ACK 之前一个字节都不得写出 (只能排队)",
-                tunPackets.none(::hasTcpPayload),
+                tun.packets().none(::hasTcpPayload),
             )
 
             // 放行 CONNECT 应答: 通道就绪 → SYN-ACK → 缓存的回程按 FIFO flush
             server.releaseConnectReply()
-            assertTrue("握手完成后必须补发 SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
-            assertTrue(
-                "缓存的两块数据都必须送达 TUN",
-                awaitUntil { tcpPayloadSum(tunPackets, ipHeader = 20) >= older.size + newer.size },
-            )
+            awaitUntil(5_000, "握手完成后必须补发 SYN-ACK") { tun.packets().any(::isSynAck) }
+            awaitUntil(5_000, "缓存的两块数据都必须送达 TUN") {
+                tcpPayloadSum(tun.packets(), ipHeader = 20) >= older.size + newer.size
+            }
 
-            val seq: List<Byte> = tunPackets.flatMap { p -> payloadBytes(p, ipHeader = 20).toList() }
+            val seq: List<Byte> = tun.packets().flatMap { p -> payloadBytes(p, ipHeader = 20).toList() }
             assertEquals("no payload may be lost or duplicated", older.size + newer.size, seq.size)
             assertTrue(
                 "先入队的 A(0xAA) 必须先于后入队的 B(0xBB) 写出 (实际 ${seq.size}B)",
@@ -516,11 +521,11 @@ class TcpWindowGateTest {
         // 不回 CONNECT 应答 → 握手永不完成 (synAckWritten=false), 回程数据必然全部走缓存路径
         server.stallConnectReply = true
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             sendSyn(sm, clientIp, serverIp)
-            assertTrue("callback must register", awaitUntil { plugin.tunCallback != null })
+            awaitUntil(5_000, "callback must register") { plugin.tunCallback != null }
             val total = 600 * 1024
             val block = ByteArray(64 * 1024) { 7 }
             var sent = 0
@@ -548,9 +553,9 @@ class TcpWindowGateTest {
     fun `fake ip mapping is released only after the last concurrent connection closes`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
+        val tun = FakeTunSink()
         val dns = DnsInterceptor()
-        val sm = newStateMachine(plugin, tunPackets, dns)
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun, dnsInterceptor = dns)
         // 假 IP 目标 (198.18.0.2 = DnsInterceptor 分配段), 与真实域名用例区分开
         val fakeIp = InetAddress.getByName("198.18.0.2")
         val ip = requireNotNull(fakeIp.hostAddress)
@@ -559,9 +564,9 @@ class TcpWindowGateTest {
             // 两条不同源端口 → 同一假 IP 的并发连接
             // 逐条发, 每条都要等自己的 SYN-ACK 出来再发下一条 (并发握手有先后, 避免抢同一 fake IP 的建立时序)
             sendSyn(sm, clientIp, fakeIp)
-            assertTrue(awaitUntil { tunPackets.any(::isSynAck) })
+            awaitUntil(5_000, "handshake must reach SYN-ACK") { tun.packets().any(::isSynAck) }
             sendSyn(sm, InetAddress.getByName("10.0.0.3"), fakeIp, fromPort = 51000)
-            assertTrue("both handshakes must reach SYN-ACK", awaitUntil { tunPackets.count(::isSynAck) >= 2 })
+            awaitUntil(5_000, "both handshakes must reach SYN-ACK") { tun.packets().count(::isSynAck) >= 2 }
             assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
             assertEquals("both connections must be counted as active", 2, sm.fakeIpActiveConnCount(ip))
             assertNotNull("seeded mapping must be visible", dns.lookupDomain(ip))
@@ -601,7 +606,7 @@ class TcpWindowGateTest {
                 dns.lookupDomain(ip),
             )
 
-            // 宽限期满 (30s cleanupScheduler 扫一次) 才真正摘除: 映射必须真的删掉,
+            // 宽限期满 (30s 维护任务 DnsInterceptor.runHousekeeping 扫一次) 才真正摘除: 映射必须真的删掉,
             // 不能只清 refcount —— 旧实现里 releaseFakeIp 因 counter==0 提前 return 成死代码,
             // 映射永远留在表里 (池 16384 打满)。
             dns.sweepPendingFakeIpReleaseForTest(Long.MAX_VALUE)
@@ -626,15 +631,15 @@ class TcpWindowGateTest {
     fun `acquiring a fake ip during the release grace cancels the pending removal`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
+        val tun = FakeTunSink()
         val dns = DnsInterceptor()
-        val sm = newStateMachine(plugin, tunPackets, dns)
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun, dnsInterceptor = dns)
         val fakeIp = InetAddress.getByName("198.18.0.6")
         val ip = requireNotNull(fakeIp.hostAddress)
         dns.seedFakeIpMappingForTest(ip, "grace.test")
         try {
             sendSyn(sm, clientIp, fakeIp)
-            assertTrue(awaitUntil { tunPackets.any(::isSynAck) })
+            awaitUntil(5_000, "handshake must reach SYN-ACK") { tun.packets().any(::isSynAck) }
             assertTrue(server.awaitConnect(5, TimeUnit.SECONDS))
             sm.closeForTest(connSrcPort = srcPort)
             assertEquals("归零后计数必须为 0", 0, sm.fakeIpActiveConnCount(ip))
@@ -642,11 +647,10 @@ class TcpWindowGateTest {
 
             // 宽限期内新连接复用同一张假 IP → acquire 必须撤销待摘除
             sendSyn(sm, InetAddress.getByName("10.0.0.5"), fakeIp, fromPort = 53000)
-            assertTrue("second handshake must reach SYN-ACK", awaitUntil { tunPackets.count(::isSynAck) >= 2 })
-            assertTrue(
-                "second connection must acquire the same fake ip",
-                awaitUntil { sm.fakeIpActiveConnCount(ip) == 1 },
-            )
+            awaitUntil(5_000, "second handshake must reach SYN-ACK") { tun.packets().count(::isSynAck) >= 2 }
+            awaitUntil(5_000, "second connection must acquire the same fake ip") {
+                sm.fakeIpActiveConnCount(ip) == 1
+            }
 
             dns.sweepPendingFakeIpReleaseForTest(Long.MAX_VALUE)
             assertNotNull(
@@ -674,7 +678,7 @@ class TcpWindowGateTest {
     fun `category permit is acquired on establish and released on close`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
+        val tun = FakeTunSink()
         val limits =
             ResourceLimits().also {
                 it.apply(
@@ -693,19 +697,34 @@ class TcpWindowGateTest {
                 usage = mock(),
                 classifier = classifier,
             )
-        val sm = newStateMachineWithResources(plugin, tunPackets, resource, uid = 10_001)
+        val resolver =
+            object : AppUidResolver {
+                override fun enqueue(
+                    srcIp: ByteArray,
+                    srcPort: Int,
+                    dstIp: ByteArray,
+                    dstPort: Int,
+                ): UidRequest = UidRequest.completed(10_001)
+
+                override fun diagnostics(): String = ""
+            }
+        val sm =
+            fixture.newStateMachine(
+                plugin = plugin,
+                tunSink = tun,
+                appUidResolver = resolver,
+                resource = resource,
+            )
         try {
             sendSyn(sm, clientIp, serverIp)
-            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
-            assertTrue(
-                "establish must acquire one category permit",
-                awaitUntil { arbiter.activeOf(AppCategory.BROWSER) == 1 },
-            )
+            awaitUntil(5_000, "handshake must reach SYN-ACK") { tun.packets().any(::isSynAck) }
+            awaitUntil(5_000, "establish must acquire one category permit") {
+                arbiter.activeOf(AppCategory.BROWSER) == 1
+            }
             sm.closeForTest(connSrcPort = srcPort)
-            assertTrue(
-                "closing must release the category permit (permit leak = 名额只增不减)",
-                awaitUntil { arbiter.activeTotal() == 0 },
-            )
+            awaitUntil(5_000, "closing must release the category permit (permit leak = 名额只增不减)") {
+                arbiter.activeTotal() == 0
+            }
         } finally {
             server.close()
         }
@@ -715,13 +734,13 @@ class TcpWindowGateTest {
     fun `session mtu drives SYN-ACK MSS instead of hardcoded 1500`() {
         val server = FakeSocksServer()
         val plugin = FakeSocksPlugin(server.port)
-        val tunPackets = CopyOnWriteArrayList<ByteArray>()
-        val sm = newStateMachine(plugin, tunPackets)
+        val tun = FakeTunSink()
+        val sm = fixture.newStateMachine(plugin = plugin, tunSink = tun)
         try {
             sm.setMtu(1400)
             sendSyn(sm, clientIp, serverIp)
-            assertTrue("handshake must reach SYN-ACK", awaitUntil { tunPackets.any(::isSynAck) })
-            val synAck = tunPackets.first(::isSynAck)
+            awaitUntil(5_000, "handshake must reach SYN-ACK") { tun.packets().any(::isSynAck) }
+            val synAck = tun.packets().first(::isSynAck)
             // IPv4 头20 + TCP 头20 + MSS kind/len 2 => 值在偏移 42
             val mss = be16(synAck, 20 + 20 + 2)
             assertEquals("全局 MTU=1400 → MSS 必须 1360 (旧实现写死 1460)", 1360, mss)
@@ -732,52 +751,6 @@ class TcpWindowGateTest {
 
     private companion object {
         const val SEG = 1000
-    }
-
-    private fun newStateMachine(
-        plugin: TunnelPlugin,
-        tunPackets: CopyOnWriteArrayList<ByteArray>,
-        dnsInterceptor: DnsInterceptor? = null,
-        sink: TunSink? = null,
-    ): TcpStateMachine {
-        val tunnelManager = mock<TunnelManager>()
-        whenever(tunnelManager.getActiveOrFallback()).thenReturn(plugin)
-        return TcpStateMachine(
-            tunnelManager,
-            { sink ?: tunSinkOf { p: ByteArray -> tunPackets.add(p) } },
-            PacketStats(),
-            SshIoDispatcher(),
-        ).also { if (dnsInterceptor != null) it.setDnsInterceptor(dnsInterceptor) }
-    }
-
-    /** 带资源协作者的状态机 (P1 分类配额用例)。 */
-    private fun newStateMachineWithResources(
-        plugin: TunnelPlugin,
-        tunPackets: CopyOnWriteArrayList<ByteArray>,
-        resource: ResourceContext,
-        uid: Int,
-    ): TcpStateMachine {
-        val tunnelManager = mock<TunnelManager>()
-        whenever(tunnelManager.getActiveOrFallback()).thenReturn(plugin)
-        val resolver =
-            object : AppUidResolver {
-                override fun enqueue(
-                    srcIp: ByteArray,
-                    srcPort: Int,
-                    dstIp: ByteArray,
-                    dstPort: Int,
-                ): UidRequest = UidRequest.completed(uid)
-
-                override fun diagnostics(): String = ""
-            }
-        return TcpStateMachine(
-            tunnelManager = tunnelManager,
-            tunWriterProvider = { tunSinkOf { p: ByteArray -> tunPackets.add(p) } },
-            stats = PacketStats(),
-            sshIoDispatcher = SshIoDispatcher(),
-            appUidResolver = resolver,
-            resource = resource,
-        )
     }
 
     /** 在 daemon 线程里注入回程 payload (闸门可能阻塞, 绝不能跑在测试主线程)。 */
@@ -906,29 +879,6 @@ class TcpWindowGateTest {
         return (p[ipHeader + 13].toInt() and 0x04) != 0
     }
 
-    /** F4 替身: `writeBlockingBatch` 可以整体失败 (等价于 TUN 写线程会话关闭/写失败)。 */
-    private class FailingBatchSink(
-        private val captured: MutableList<ByteArray>,
-    ) : TunSink {
-        @Volatile var failBatch: Boolean = false
-
-        override fun write(data: ByteArray): Boolean {
-            captured.add(data)
-            return true
-        }
-
-        override fun writeBlocking(data: ByteArray): Boolean {
-            captured.add(data)
-            return true
-        }
-
-        override fun writeBlockingBatch(packets: List<ByteArray>): Boolean {
-            if (failBatch) return false
-            captured.addAll(packets)
-            return true
-        }
-    }
-
     /** 有 TCP payload 的数据段 (排除 SYN/RST/FIN 与纯 ACK)。IPv4/IPv6 布局: TCP 头在 ipHeader 偏移。 */
     private fun hasTcpPayload(p: ByteArray): Boolean {
         val ipHeader = if (p[0].toInt() shr 4 == 6) 40 else 20
@@ -941,163 +891,4 @@ class TcpWindowGateTest {
         packets: List<ByteArray>,
         ipHeader: Int,
     ): Int = packets.filter(::hasTcpPayload).sumOf { it.size - (ipHeader + 20) }
-
-    private fun awaitUntil(
-        timeoutMs: Long = 5000,
-        cond: () -> Boolean,
-    ): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (cond()) return true
-            Thread.sleep(20)
-        }
-        return cond()
-    }
-
-    /** 最小可用 SOCKS5 服务端: 用户名/密码认证 + CONNECT, 支持多连接。 */
-    private class FakeSocksServer : AutoCloseable {
-        private val serverSocket = ServerSocket(0)
-        val port: Int get() = serverSocket.localPort
-        private val connectLatch = CountDownLatch(1)
-        private val receivedBytes = AtomicLong(0)
-
-        /**
-         * 吞掉 CONNECT 应答 (不回 success): 让被测连接永远停在握手未就绪态。
-         * 回程缓存溢出用例靠它保证数据必然走缓存路径 (synAckWritten=false), 不依赖时序运气。
-         *
-         * 用例可用 [releaseConnectReply] 放行 (语义仍是"放行前不回 success"): 排队顺序用例要先
-         * 在 SYN-ACK 之前把回程数据灌进 pendingReturn, 再放行握手完成 flush。
-         */
-        @Volatile var stallConnectReply: Boolean = false
-
-        /** 让被 [stallConnectReply] 拦住的 CONNECT 应答继续 (幂等; close 也会放行以退出处理线程)。 */
-        private val connectReplyGate = CountDownLatch(1)
-
-        fun releaseConnectReply() {
-            connectReplyGate.countDown()
-        }
-
-        /** 服务端实际收到的上游字节数 (SOCKS 解封装之后)。 */
-        fun received(): Long = receivedBytes.get()
-
-        fun awaitConnect(
-            timeout: Long,
-            unit: TimeUnit,
-        ): Boolean = connectLatch.await(timeout, unit)
-
-        init {
-            Thread {
-                try {
-                    while (true) {
-                        val s = serverSocket.accept()
-                        // 每连接独立线程: handle() 末尾会一直读到 EOF, 串行处理会让第二条
-                        // 并发连接的 SOCKS 握手永远排不上队 (连接就绪用例需要并发)。
-                        Thread {
-                            handle(s)
-                        }.apply {
-                            isDaemon = true
-                            start()
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }.apply {
-                isDaemon = true
-                start()
-            }
-        }
-
-        private fun handle(s: Socket) {
-            try {
-                s.soTimeout = 5000
-                val inp = s.getInputStream()
-                val out = s.getOutputStream()
-
-                // 方法选择: VER NM METHODS...
-                inp.read()
-                val nm = inp.read()
-                repeat(nm) { inp.read() }
-                out.write(byteArrayOf(0x05, 0x02))
-                out.flush()
-
-                // RFC 1929 认证
-                inp.read()
-                val ul = inp.read()
-                repeat(ul) { inp.read() }
-                val pl = inp.read()
-                repeat(pl) { inp.read() }
-                out.write(byteArrayOf(0x01, 0x00))
-                out.flush()
-
-                // CONNECT: VER CMD RSV ATYP ADDR PORT
-                inp.read()
-                inp.read()
-                inp.read()
-                when (inp.read()) {
-                    0x01 -> repeat(6) { inp.read() }
-                    0x04 -> repeat(18) { inp.read() }
-                    0x03 -> {
-                        val l = inp.read()
-                        repeat(l + 2) { inp.read() }
-                    }
-                    else -> return
-                }
-                connectLatch.countDown()
-                if (stallConnectReply) {
-                    // 保持连接但先不回应 (被测侧停在握手未就绪); 测试放行后照常走下面的
-                    // success 应答 + 上行消费逻辑。有界等待: 用例不 release 时处理线程
-                    // 最多占用 10s 后自行退出, 不会把 JVM 挂死。
-                    connectReplyGate.await(10, TimeUnit.SECONDS)
-                }
-                out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                out.flush()
-                // 消费浏览器→服务端数据并累计字节 (上行是否真正送达隧道的唯一证据)
-                val chunk = ByteArray(64 * 1024)
-                while (true) {
-                    val n = inp.read(chunk)
-                    if (n <= 0) break
-                    receivedBytes.addAndGet(n.toLong())
-                }
-            } catch (_: Exception) {
-            } finally {
-                try {
-                    s.close()
-                } catch (_: Exception) {
-                }
-            }
-        }
-
-        override fun close() {
-            try {
-                serverSocket.close()
-            } catch (_: Exception) {
-            }
-            // 放行被 stall 的 CONNECT 应答 (处理线程随后写失败/自然退出, 不留 10s 残留线程)
-            connectReplyGate.countDown()
-        }
-    }
-
-    private class FakeSocksPlugin(
-        override val localSocksPort: Int,
-    ) : TunnelPlugin {
-        @Volatile var tunCallback: ((ByteArray, Int, Int) -> Unit)? = null
-
-        override val id = "fake-socks"
-        override val socksAuth: Pair<String, String> = "user" to "pass"
-
-        override suspend fun connect(config: TunnelConfig): Result<Unit> = Result.success(Unit)
-
-        override suspend fun disconnect() = Unit
-
-        override fun registerTunCallback(
-            clientPort: Int,
-            callback: (ByteArray, Int, Int) -> Unit,
-        ) {
-            tunCallback = callback
-        }
-
-        override fun removeTunCallback(clientPort: Int) {
-            tunCallback = null
-        }
-    }
 }
