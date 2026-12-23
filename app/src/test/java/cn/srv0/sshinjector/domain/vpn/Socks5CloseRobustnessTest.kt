@@ -351,11 +351,11 @@ class Socks5CloseRobustnessTest {
     private fun closeWarnings() = AppLogHub.auditSnapshot().filter { it.message.startsWith(CLOSE_FAILURE_KEY) }
 
     /** onClosed 执行体写出的失败汇总行 (静态前缀, 节流 key 同一来源)。 */
-    private fun connectionCloseWarnings() = AppLogHub.auditSnapshot().filter { it.message.startsWith(CONNECTION_CLOSE_FAILURE_KEY) }
+    private fun connectionCloseWarnings() = AppLogHub.auditSnapshot().filter { it.message.startsWith(CLOSE_FAIL_KEY) }
 
     private companion object {
         const val CLOSE_FAILURE_KEY = "本地代理关闭异常"
-        const val CONNECTION_CLOSE_FAILURE_KEY = "本地代理连接关闭异常"
+        const val CLOSE_FAIL_KEY = "本地代理连接关闭异常"
         const val EOF_CALLBACK_KEY = 4711
     }
 }
