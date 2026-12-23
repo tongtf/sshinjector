@@ -74,6 +74,10 @@ class LogRedactionTest {
                 "[fe80::1%wlan0]:53" to "[***]:53",
                 "fe80::1%wlan0:53" to "***:53",
                 "http://[fe80::1%25wlan0]/" to "http://[***]/",
+                // 纯尾压缩 (单组 + `::`) 同样必须整体遮掉
+                "1::" to "***",
+                "fe80::" to "***",
+                "[1::]:53" to "[***]:53",
                 // 占位符带分隔符相邻时不影响后续地址
                 "*** [fd00::2]:53" to "*** [***]:53",
                 "[fd00::2]:53 ***" to "[***]:53 ***",
@@ -114,6 +118,42 @@ class LogRedactionTest {
         // 反过来让 `*` 做边界, 相邻 token 的 `***` 会在重复导出时被越遮越多。
         assertEquals("2001:db8::1*", redactForExport("2001:db8::1*"))
         assertEquals("*2001:db8::1", redactForExport("*2001:db8::1"))
+    }
+
+    @Test
+    fun `cpp scope operators are not mistaken for ipv6`() {
+        // 尾边界早期只挡 hex 字符: `std::map` 的 `d::`、`std::cout` 的 `d::c`、
+        // `foo::bar` 的 `::ba` 都被当成地址片段遮掉。非 hex 字母或 `_` 说明后面是
+        // 更长的标识符, 不是地址的延续。
+        val cases =
+            linkedMapOf(
+                "std::map" to "std::map",
+                "std::vector" to "std::vector",
+                "std::cout" to "std::cout",
+                "std::array" to "std::array",
+                "std::string" to "std::string",
+                "std::deque" to "std::deque",
+                "std::__1::vector" to "std::__1::vector",
+                "std::map<int, std::vector<int>>" to "std::map<int, std::vector<int>>",
+                "using namespace std::chrono_literals;" to "using namespace std::chrono_literals;",
+                "foo::bar" to "foo::bar",
+            )
+        for ((input, expected) in cases) {
+            assertEquals("C++ 标识符不得被当成 IPv6 ($input)", expected, redactForExport(input))
+        }
+    }
+
+    @Test
+    fun `ipv6 followed directly by an identifier letter keeps both`() {
+        // 同一收紧的取舍: 地址后直接粘非 hex 字母时整体不遮。这些都不是合法地址
+        // (`x` / `ms` 不是 hex group, 也没有 `%` zone id)。
+        assertEquals("1::x", redactForExport("1::x"))
+        assertEquals("fe80::1ms", redactForExport("fe80::1ms"))
+        // 合法形态 (hex 续写 / 标点 / zone id) 不受影响
+        assertEquals("***", redactForExport("1::2"))
+        assertEquals("***", redactForExport("fe80::1"))
+        assertEquals("***:53", redactForExport("fe80::1%wlan0:53"))
+        assertEquals("[***]:53", redactForExport("[1::]:53"))
     }
 
     // ---- 3. 域名 ----

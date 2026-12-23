@@ -3,6 +3,7 @@ package cn.srv0.sshinjector.domain.vpn
 import cn.srv0.sshinjector.domain.obs.AppLogHub
 import cn.srv0.sshinjector.domain.obs.AppMetrics
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -448,6 +449,92 @@ class DnsOnResponseTest {
         assertEquals("正常路径不得累计陈旧计数", staleBefore, dns.staleDnsResponsesForTest())
     }
 
+    /**
+     * 锁外准备的报文必须与旧实现逐字节一致: 恢复客户端原始查询 ID, 序列化结果不变。
+     *
+     * 期望值用同一份上行字节走同样的 parse→setID→toWire 得到 (只依赖 dnsjava 的确定性,
+     * 不假设它重新压缩后与原始字节相同)。
+     */
+    @Test
+    fun `commit restores the original query id and keeps the wire bytes identical`() {
+        val ip = "203.0.113.42"
+        dns.seedPendingQueryForTest(queryId = 7282, qname = "wire.example")
+        val pending = dns.takePendingQueryOrNull(7282)!!
+        val upstream = response("wire.example", id = 7282, answers = listOf(aRecord("wire.example", ip)))
+        val expected = Message(upstream).apply { header.setID(0x1234) }.toWire()
+        // 探测序列化时的锁持有情况: toWire 只碰本地报文, 必须在 sessionLock 之外完成
+        val lockHeld = booleanArrayOf(true)
+        val message =
+            object : Message(upstream) {
+                override fun toWire(): ByteArray {
+                    lockHeld[0] = Thread.holdsLock(dns.sessionLock)
+                    return super.toWire()
+                }
+            }
+
+        assertTrue(dns.commitDnsResponse(pending, message, message.getSection(Section.ANSWER)))
+
+        val resp = nextQueuedResponse()
+        assertNotNull("正常提交必须入队", resp)
+        assertFalse("序列化必须在 sessionLock 外完成 (否则拉长 reset 要等的临界区)", lockHeld[0])
+        assertEquals("必须恢复客户端原始查询 ID", 0x1234, Message(resp!!.data).header.id)
+        assertArrayEquals("除 ID 外序列化必须逐字节一致", expected, resp.data)
+    }
+
+    /**
+     * 队列满不是跨会话: [commitDnsResponse] 的旧契约照样返回 true (调用方据此累计已解析),
+     * 缓存/映射照写, 只计一次 dropped, 绝不混入 stale。
+     */
+    @Test
+    fun `queue full during commit keeps the session-matched return and counts one drop`() {
+        val ip = "203.0.113.43"
+        dns.seedPendingQueryForTest(queryId = 7283, qname = "commit-full.example")
+        val pending = dns.takePendingQueryOrNull(7283)!!
+        fillPendingResponses()
+        val droppedBefore = dns.droppedDnsResponsesForTest()
+        val staleBefore = dns.staleDnsResponsesForTest()
+        val message =
+            Message(
+                response(
+                    "commit-full.example",
+                    id = 7283,
+                    answers = listOf(aRecord("commit-full.example", ip)),
+                ),
+            )
+
+        val committed = dns.commitDnsResponse(pending, message, message.getSection(Section.ANSWER))
+
+        assertTrue("队列满不属于跨会话: 旧契约仍返回 true", committed)
+        assertEquals("队列满仍必须写缓存", setOf("d|commit-full.example.${Type.A}"), dns.dnsCache.keys)
+        assertEquals("队列满仍必须写映射", "commit-full.example", dns.lookupDomain(ip))
+        assertEquals("满队列丢弃必须恰好 +1", droppedBefore + 1, dns.droppedDnsResponsesForTest())
+        assertEquals("队列满绝不算跨会话", staleBefore, dns.staleDnsResponsesForTest())
+        dns.clearPendingResponses()
+    }
+
+    /** 队列满时 onDnsResponse 仍算"已解析" (旧口径): 只有跨会话才不累计。 */
+    @Test
+    fun `onDnsResponse still counts a resolved query when the queue is full`() {
+        dns.seedPendingQueryForTest(queryId = 7284, qname = "full-path.example")
+        fillPendingResponses()
+        val droppedBefore = dns.droppedDnsResponsesForTest()
+        val resolvedBefore = dns.getStats().queriesResolved
+
+        dns.onDnsResponse(
+            7284,
+            response(
+                "full-path.example",
+                id = 7284,
+                answers = listOf(aRecord("full-path.example", "203.0.113.44")),
+            ),
+        )
+
+        assertEquals("在途查询已被消费", 0, dns.getStats().pendingQueries)
+        assertEquals("队列满不影响已解析计数 (旧口径)", resolvedBefore + 1, dns.getStats().queriesResolved)
+        assertEquals("满队列丢弃必须恰好 +1", droppedBefore + 1, dns.droppedDnsResponsesForTest())
+        dns.clearPendingResponses()
+    }
+
     // ---- 7. 代际原子的提交: 计算之后、提交之前 reset 不得留下缓存/映射 ----
 
     /**
@@ -623,6 +710,24 @@ class DnsOnResponseTest {
 
     /** 非阻塞取一条待投递应答 (onDnsResponse 不是挂起函数, 无需 runTest)。 */
     private fun nextQueuedResponse(): DnsInterceptor.DnsResponse? = dns.pendingResponses.tryReceive().getOrNull()
+
+    /**
+     * 填满有界应答队列。最后一次失败的 offer 本身也会计一次 dropped,
+     * 所以 dropped 基线必须在调用之后取。容量固定, 循环必然结束。
+     */
+    private fun fillPendingResponses() {
+        val filler =
+            DnsInterceptor.DnsResponse(
+                srcIp = serverIp,
+                dstIp = clientIp,
+                dstPort = 1,
+                data = ByteArray(0),
+                generation = dns.sessionGenerationForTest(),
+            )
+        while (dns.offerDnsResponseForTest(filler)) {
+            // 填到拒绝为止
+        }
+    }
 
     private fun aRecord(
         qname: String,

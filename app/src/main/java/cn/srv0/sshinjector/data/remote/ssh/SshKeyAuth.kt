@@ -191,7 +191,11 @@ internal fun SshKeyManager.listKeyAliases(): List<String> {
         importedKeysDir
             .listFiles()
             ?.asSequence()
-            ?.filter { it.isFile && !it.name.endsWith(".meta") }
+            // 原子写先在同目录落 `<目标名>.<random>.tmp` 再 rename (JschKnownHosts.atomicWrite):
+            // 在途写或崩溃残留的 .tmp 不是密钥, 列成别名会让 UI 出现幽灵条目, 且对它执行
+            // 删除会与待执行的 rename 竞态 (源文件被删 → 那次写入必然失败)。
+            // 合法别名只可能是 key_<hex> / imported_<millis> / server_key_<hex>, 不会以 .tmp 结尾。
+            ?.filter { it.isFile && !it.name.endsWith(".meta") && !it.name.endsWith(".tmp") }
             ?.map {
                 val name = if (it.name.endsWith(".pub")) it.name.removeSuffix(".pub") else it.name
                 name.substring(aliasPrefix.length)

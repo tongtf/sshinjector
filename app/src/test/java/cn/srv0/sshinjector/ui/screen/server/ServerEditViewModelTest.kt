@@ -10,10 +10,12 @@ import cn.srv0.sshinjector.domain.usecase.ServerDeleter
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import cn.srv0.sshinjector.testing.MainDispatcherRule
 import cn.srv0.sshinjector.ui.component.UiMessage
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,9 +27,11 @@ import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.doSuspendableAnswer
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
+import org.mockito.kotlin.stub
 import org.mockito.kotlin.timeout
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
@@ -437,7 +441,7 @@ class ServerEditViewModelTest {
         }
 
     @Test
-    fun `refreshStoredFingerprint read failure emits the error message and clears the state`() =
+    fun `refreshStoredFingerprint read failure emits the error message and fails closed`() =
         runTest(mainRule.testDispatcher) {
             whenever(knownHostsManager.getStoredFingerprintState(any(), any()))
                 .thenThrow(IllegalStateException("known_hosts 不可读"))
@@ -460,6 +464,89 @@ class ServerEditViewModelTest {
                 ),
                 messages,
             )
-            assertEquals(StoredFingerprintUi(), viewModel.storedFingerprint.value)
+            val state = viewModel.storedFingerprint.value
+            // 文件侧未知按畸形处理 (fail closed), 但绝不是"尚未信任"的默认值。
+            assertEquals(FingerprintStatus.MALFORMED, state.status)
+            assertNull(state.fingerprint)
+            assertNull(state.dbFingerprint)
+            assertEquals(TrustRecordStatus.MALFORMED, state.trustStatus)
+            assertEquals(FingerprintLine.Error("known_hosts 不可读"), fingerprintLine(state))
         }
+
+    @Test
+    fun `refresh read failure keeps the db pin and never shows the server as untrusted`() =
+        runTest(mainRule.testDispatcher) {
+            // 进程恢复场景: load 被页面守卫跳过, DB 快照只能由刷新补读。
+            whenever(serverRepository.getServerById(7))
+                .thenReturn(config(id = 7).copy(hostKeyFingerprint = "SHA256:dbvalue"))
+            whenever(knownHostsManager.getStoredFingerprintState(any(), any()))
+                .thenThrow(IllegalStateException("known_hosts 不可读"))
+
+            viewModel.refreshStoredFingerprint("example.com", 22, serverId = 7).join()
+
+            val state = viewModel.storedFingerprint.value
+            // DB 是 check() 的权威源: 瞬时读失败只能让文件侧变成未知, 不能连 DB 钉一起抹掉。
+            // 旧实现写默认值 → trustStatus=NONE → UI 显示"尚未信任", 对已固定的服务器是误导。
+            assertEquals("SHA256:dbvalue", state.dbFingerprint)
+            assertEquals(TrustRecordStatus.CONFLICT, state.trustStatus)
+            assertEquals(FingerprintStatus.MALFORMED, state.status)
+            assertEquals(FingerprintLine.Error("known_hosts 不可读"), fingerprintLine(state))
+            // 补读一次 DB 后标记已加载, 后续刷新不再查
+            verify(serverRepository, times(1)).getServerById(7)
+        }
+
+    @Test
+    fun `reset during a suspended load is not overwritten by the stale db snapshot`() =
+        runTest(mainRule.testDispatcher) {
+            // load 在 Room 读取上挂起时用户点了重置: 旧配置读回后不得把刚清掉的 DB 钉复活。
+            val dbRead = CompletableDeferred<ServerConfig?>()
+            serverRepository.stub {
+                onBlocking { getServerById(7) } doSuspendableAnswer { dbRead.await() }
+                onBlocking { resetHostKeyFingerprint(7) } doSuspendableAnswer { Unit }
+            }
+            whenever(knownHostsManager.getStoredFingerprintState("example.com", 22))
+                .thenReturn(StoredFingerprint.Absent)
+
+            viewModel.load(7) {}
+            runCurrent() // load 停在 DB 读取上
+            viewModel.resetHostKey(serverId = 7, host = "example.com", port = 22)
+            runCurrent() // 重置完成: DB 快照已清空
+            dbRead.complete(config(id = 7).copy(hostKeyFingerprint = "SHA256:stale"))
+            runCurrent() // 旧读取恢复
+
+            // 旧快照不得复活: 下一次刷新仍是 NONE, 且不会因 load 的新结论再查一次 DB。
+            viewModel.refreshStoredFingerprint("example.com", 22, serverId = 7).join()
+            assertEquals(TrustRecordStatus.NONE, viewModel.storedFingerprint.value.trustStatus)
+            assertNull(viewModel.storedFingerprint.value.dbFingerprint)
+            verify(serverRepository, times(1)).getServerById(7)
+        }
+
+    @Test
+    fun `fingerprintLine explains a present record without a usable token`() {
+        // Present 却没有 token = 畸形行: 旧实现返回 null, 主行什么都没有。
+        assertEquals(
+            FingerprintLine.Error(""),
+            fingerprintLine(StoredFingerprintUi(FingerprintStatus.PRESENT, fingerprint = null)),
+        )
+        assertEquals(
+            FingerprintLine.Error(""),
+            fingerprintLine(StoredFingerprintUi(FingerprintStatus.PRESENT, fingerprint = "   ")),
+        )
+        // 归一化: 两端空白被去掉, 不改变 digest 本身。
+        assertEquals(
+            FingerprintLine.Plain("SHA256:abc123"),
+            fingerprintLine(StoredFingerprintUi(FingerprintStatus.PRESENT, fingerprint = " SHA256:abc123 ")),
+        )
+        // 有原因时透传 (与 MALFORMED 分支同口径)。
+        assertEquals(
+            FingerprintLine.Error("记录字段不足"),
+            fingerprintLine(
+                StoredFingerprintUi(
+                    FingerprintStatus.PRESENT,
+                    fingerprint = " ",
+                    malformedReason = "记录字段不足",
+                ),
+            ),
+        )
+    }
 }

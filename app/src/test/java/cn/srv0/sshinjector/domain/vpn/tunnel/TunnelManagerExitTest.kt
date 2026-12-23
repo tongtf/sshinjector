@@ -503,7 +503,10 @@ class TunnelManagerExitTest {
         }
 
     /** 可切换 "下一次启动失败/成功" 的工厂: 验证 Failed 记录保留 + 同会话重建。 */
-    private class FlakyFactory : TunnelPluginFactory {
+    private class FlakyFactory(
+        /** 非 null 时 `connect()` 挂在它上面: 把"启动中"变成确定的可观测状态 (合并快照用例)。 */
+        private val gate: CompletableDeferred<Unit>? = null,
+    ) : TunnelPluginFactory {
         override val protocolId = "socks5"
 
         @Volatile var failNext = true
@@ -513,6 +516,9 @@ class TunnelManagerExitTest {
         val created = CopyOnWriteArrayList<TunnelPlugin>()
         val disconnects = CopyOnWriteArrayList<String>()
 
+        /** 第一次 `connect()` 已经开始 (可能已挂在 [gate] 上)。 */
+        val connectStarted = CompletableDeferred<Unit>()
+
         override fun create(
             exitId: String,
             label: String,
@@ -521,12 +527,15 @@ class TunnelManagerExitTest {
                 override val id = "socks5"
                 override val exitId: String = exitId
 
-                override suspend fun connect(config: TunnelConfig): Result<Unit> =
-                    if (failNext) {
+                override suspend fun connect(config: TunnelConfig): Result<Unit> {
+                    connectStarted.complete(Unit)
+                    gate?.await()
+                    return if (failNext) {
                         Result.failure(IllegalStateException(failMessage))
                     } else {
                         Result.success(Unit)
                     }
+                }
 
                 override suspend fun disconnect() {
                     disconnects += exitId
@@ -844,6 +853,65 @@ class TunnelManagerExitTest {
         }
 
     /**
+     * 失败记录也必须被禁用回收收口: `exit(id)` 只看活动出口, 不查失败快照的话
+     * 一条 Failed 会一直挂到会话结束 (`stopAll`)。
+     *
+     * 退役风险: 记录不收 → 禁用出口在 UI 上永远显示 Failed; 误断开 → 已断开的插件被二次 disconnect。
+     */
+    @Test
+    fun `reclaim drops a failed record of a disabled exit without touching the plugin`() =
+        runTest {
+            val factory = FlakyFactory()
+            val manager = TunnelManager(mapOf("socks5" to factory))
+            manager.startTestExit("hk") // 启动失败 → 只留无插件的 Failed 记录
+            assertEquals(listOf("hk"), manager.failedExitsSnapshot().map { it.id })
+            val controller = newReclaimController(manager, disabledRouting())
+            controller.markRunningForTest()
+
+            controller.reclaimDisabledExit("hk")
+
+            // 日志在 stopExit 之后写: 等到它就是等到快照已发布
+            assertEquals(LogLevel.INFO, lastLog("失败记录已清理").level)
+            assertTrue("失败记录必须被回收", manager.failedExitsSnapshot().isEmpty())
+            assertTrue("快照里不得再留 Failed", manager.exitsState.value.isEmpty())
+            assertNull(manager.exit("hk"))
+            assertEquals("失败插件早已断开, 回收不得再碰它", 1, factory.disconnects.size)
+        }
+
+    /**
+     * 出口对账也必须看失败 id: 服务器/出口行删除后, 只剩 Failed 记录 (无插件) 的出口
+     * 不在 `exitsSnapshot()` 里, 不并进 running 就永远收不掉, 挂到会话结束。
+     *
+     * 退役风险: 只并活动出口 → 失败记录跨会话残留并占着 UI chip; 误把 DEFAULT 并进来 →
+     * 主出口的失败记录每轮对账都被清掉 (它不是 proxy_exits 行, 永远"过期")。
+     */
+    @Test
+    fun `reconciliation drops a failed record whose exit row is gone`() =
+        runTest {
+            val factory = FlakyFactory()
+            val manager = TunnelManager(mapOf("socks5" to factory))
+            manager.startTestExit("hk")
+            assertEquals(listOf("hk"), manager.failedExitsSnapshot().map { it.id })
+            val exitsFlow = MutableSharedFlow<List<ProxyExit>>(replay = 1)
+            val controller =
+                controllerFixture.newController(
+                    tunnelManager = manager,
+                    routingTableStore = disabledRouting(),
+                    proxyExitRepository =
+                        mock<ProxyExitRepository>().also { whenever(it.allExitsFlow).thenReturn(exitsFlow) },
+                )
+            controller.markRunningForTest()
+
+            exitsFlow.emit(emptyList()) // hk 的行已删除
+
+            // 日志在 stopExit 之后写: 等到它就是等到快照已发布
+            assertEquals(LogLevel.INFO, lastLog("出口对账 · 已回收 1 个").level)
+            assertTrue("失败记录必须被对账回收", manager.failedExitsSnapshot().isEmpty())
+            assertTrue("快照里不得再留 Failed", manager.exitsState.value.isEmpty())
+            assertEquals("失败插件早已断开, 对账不得再碰它", 1, factory.disconnects.size)
+        }
+
+    /**
      * 断开失败不再静默: 条目照样摘除、标 Stopped (停止是一次性的, 不重试),
      * 回收照常打 INFO, 另有一条带出口 id 的 WARNING 让"端口/SSH 池可能仍在"可见。
      */
@@ -1081,6 +1149,64 @@ class TunnelManagerExitTest {
             assertEquals("取消必须原样上抛 (消息不得被改写)", "停止被取消", thrown?.message)
             assertTrue("条目在断开前已摘除", manager.exitsSnapshot().isEmpty())
             assertNull(manager.exit("hk"))
+            assertEquals("取消不是失败, 不得进 WARNING 归因", 0, disconnectFailureWarnings())
+        }
+
+    /** 指定 id 的 disconnect 抛 [CancellationException] (模拟会话取消), 其余正常; 记录全部断开尝试。 */
+    private class SelectiveCancellationFactory(
+        private val cancellingExitIds: Set<String>,
+    ) : TunnelPluginFactory {
+        override val protocolId = "socks5"
+        val disconnectAttempts = CopyOnWriteArrayList<String>()
+
+        override fun create(
+            exitId: String,
+            label: String,
+        ): TunnelPlugin =
+            object : TunnelPlugin {
+                override val id = "socks5"
+                override val exitId: String = exitId
+
+                override suspend fun connect(config: TunnelConfig): Result<Unit> = Result.success(Unit)
+
+                override suspend fun disconnect() {
+                    disconnectAttempts += exitId
+                    if (exitId in cancellingExitIds) throw CancellationException("停止被取消: $exitId")
+                }
+            }
+    }
+
+    /**
+     * 一个出口的断开被取消: 其余出口仍必须全部断开, 首个取消在循环结束后原样上抛。
+     *
+     * 退役风险: 旧实现 catch 到 CancellationException 立即 rethrow → 条目已整表摘除,
+     * 它之后的插件再也没人可达 (端口/SSH 池泄漏到进程结束), 且日志里没有任何痕迹。
+     */
+    @Test
+    fun `stopAll still disconnects remaining exits when one disconnect is cancelled`() =
+        runBlocking {
+            val factory = SelectiveCancellationFactory(cancellingExitIds = setOf("hk"))
+            val manager = TunnelManager(mapOf("socks5" to factory))
+            withTimeout(5_000) {
+                manager.startExit("hk", "socks5", "hk", "hk.example.com", config())
+                manager.startExit("jp", "socks5", "jp", "jp.example.com", config())
+                manager.startExit("sg", "socks5", "sg", "sg.example.com", config())
+            }
+
+            val thrown =
+                runCatching {
+                    withTimeout(5_000) { manager.stopAll() }
+                }.exceptionOrNull()
+
+            assertTrue("首个取消必须原样上抛: $thrown", thrown is CancellationException)
+            assertEquals("取消的消息不得被改写", "停止被取消: hk", thrown?.message)
+            assertEquals(
+                "一个出口的取消不得中断其余出口的断开 (顺序 = 字典序)",
+                listOf("hk", "jp", "sg"),
+                factory.disconnectAttempts.toList(),
+            )
+            assertTrue("条目在断开前已摘除", manager.exitsSnapshot().isEmpty())
+            assertTrue("快照必须为空", manager.exitsState.value.isEmpty())
             assertEquals("取消不是失败, 不得进 WARNING 归因", 0, disconnectFailureWarnings())
         }
 
@@ -1381,6 +1507,72 @@ class TunnelManagerExitTest {
 
             withTimeout(5_000) { manager.stopAll() }
             assertTrue("全停必须清空失败快照", manager.failedExitsSnapshot().isEmpty())
+        }
+
+    // ------------------------------------------------------------------ 单次读取的合并快照 (S12 残留)
+
+    /**
+     * 合并快照 = 活动 + 失败: 活动在前、失败映射为 Failed、按 id 去重。
+     *
+     * 退役风险: 走两次独立读取 ([exitsSnapshot] / [failedExitsSnapshot]) 时, 两次之间出口
+     * 可能正好在两张表之间搬动 → 同一个 id 在诊断段里双现 (活动 + 失败各一条) 或整体消失。
+     */
+    @Test
+    fun `diagnosticsExitsSnapshot merges active and failed exits without duplicates`() =
+        runBlocking {
+            val factory = FlakyFactory()
+            val manager = TunnelManager(mapOf("socks5" to factory))
+            factory.failNext = false
+            withTimeout(5_000) { manager.startExit("jp", "socks5", "jp", "jp.example.com", config()) }
+            factory.failNext = true
+            withTimeout(5_000) { manager.startExit("hk", "socks5", "hk", "hk.example.com", config()) }
+
+            val merged = manager.diagnosticsExitsSnapshot()
+
+            assertEquals("活动出口在前, 失败记录在后", listOf("jp", "hk"), merged.map { it.id })
+            assertEquals(listOf(ExitHealth.Ready, ExitHealth.Failed), merged.map { it.health })
+            assertEquals("同一 id 只能出现一次", merged.map { it.id }, merged.map { it.id }.distinct())
+            // 两个旧访问器的语义保持不变 (其它调用方仍按各自口径消费)
+            assertEquals(listOf("jp"), manager.exitsSnapshot().map { it.id })
+            assertEquals(listOf("hk"), manager.failedExitsSnapshot().map { it.id })
+        }
+
+    /**
+     * 强制走完 "启动中 → 失败 → 同 id 重建成功" 三次搬动, 每次读取都恰好一条。
+     *
+     * 可闩锁的 `connect()` 把"过渡中"变成确定状态: 每次读取都发生在已知的表状态下,
+     * 不用 sleep 赌时序。
+     */
+    @Test
+    fun `diagnosticsExitsSnapshot lists an id exactly once across forced transitions`() =
+        runBlocking {
+            val gate = CompletableDeferred<Unit>()
+            val factory = FlakyFactory(gate)
+            val manager = TunnelManager(mapOf("socks5" to factory))
+
+            // ① 启动中: connect 挂在闸门上 → 活动表里是 Starting
+            val starting =
+                launch {
+                    manager.startExit("hk", "socks5", "hk", "hk.example.com", config())
+                }
+            withTimeout(5_000) { factory.connectStarted.await() }
+            val duringStart = manager.diagnosticsExitsSnapshot()
+            assertEquals(listOf("hk"), duringStart.map { it.id })
+            assertEquals(ExitHealth.Starting, duringStart.single().health)
+
+            // ② 失败: 同一个 id 从活动表搬进失败表 → 仍恰好一条
+            gate.complete(Unit)
+            withTimeout(5_000) { starting.join() }
+            val afterFailure = manager.diagnosticsExitsSnapshot()
+            assertEquals(listOf("hk"), afterFailure.map { it.id })
+            assertEquals(ExitHealth.Failed, afterFailure.single().health)
+
+            // ③ 同 id 重建成功: 失败记录摘除 + 活动条目登记 → 仍恰好一条
+            factory.failNext = false
+            withTimeout(5_000) { manager.startExit("hk", "socks5", "hk", "hk.example.com", config()) }
+            val afterRebuild = manager.diagnosticsExitsSnapshot()
+            assertEquals(listOf("hk"), afterRebuild.map { it.id })
+            assertEquals(ExitHealth.Ready, afterRebuild.single().health)
         }
 }
 

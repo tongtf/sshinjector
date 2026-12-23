@@ -24,77 +24,81 @@ internal fun DnsInterceptor.sendDnsOverProtectedSocket(
     queryData: ByteArray,
     queryId: Int,
 ) {
-    executor.submit {
-        val pending = pendingQueries[queryId]
-        if (pending == null) {
-            Log.w(DnsInterceptor.TAG, "[$queryId] No pending query found")
-            return@submit
-        }
-
-        // 获取系统真实 DNS 服务器 (pending.dstIp 是 VPN 网关 10.0.0.2，不是真实 DNS)
-        val dnsServer =
-            systemDnsServers.firstOrNull()
-                ?: pending.dstIp?.hostAddress?.takeIf { it != VpnNetwork.TUN_IP }
-                ?: "8.8.8.8"
-
-        try {
-            Log.d(DnsInterceptor.TAG, "[$queryId] >>> SYSTEM 模式: 准备查询 $dnsServer:53")
-
-            // protectSocket 未注入 (未连接 / 平台拒绝) 时, 未保护的 socket 会把查询送回本 VPN
-            // 的 TUN (自环) 或被物理网络黑洞 —— 两者都只是白等一个超时。必须**终止该查询**
-            // (pending 已在表里, abortPendingQuery 回 SERVFAIL 让客户端快速失败), 不能只警告一条
-            // 然后照发: 白名单模式下发出的查询会绕回本栈自己的 TUN。
-            val protect = protectSocket
-            if (protect == null) {
-                Log.e(DnsInterceptor.TAG, "[$queryId] protectSocket 为 null！VPN 保护函数未设置")
-                VpnController.appLogThrottled(
-                    "DNS 保护函数未设置 · 查询已放弃 (未保护的 socket 会绕回 VPN)",
-                    level = LogLevel.WARNING,
-                    throttleKey = "DNS 保护函数未设置",
-                )
-                abortPendingQuery(queryId, "protectSocket 未设置")
-                return@submit
+    // execute(ProbeTask) 而不是 submit: submit 会把 lambda 包进 FutureTask, 拒绝处理器
+    // 认不出被拒的 queryId, 只能整体结算全部在途查询 (见 DnsInterceptor.onProbeTaskRejected)。
+    executor.execute(
+        DnsInterceptor.ProbeTask(queryId) task@{
+            val pending = pendingQueries[queryId]
+            if (pending == null) {
+                Log.w(DnsInterceptor.TAG, "[$queryId] No pending query found")
+                return@task
             }
 
-            val socket = DatagramSocket()
+            // 获取系统真实 DNS 服务器 (pending.dstIp 是 VPN 网关 10.0.0.2，不是真实 DNS)
+            val dnsServer =
+                systemDnsServers.firstOrNull()
+                    ?: pending.dstIp?.hostAddress?.takeIf { it != VpnNetwork.TUN_IP }
+                    ?: "8.8.8.8"
+
             try {
-                // 关键：使用 VpnService.protect() 让此 socket 绕过 VPN。
-                // 返回 false = socket 仍挂在 VPN 上, 发出去只会打到本机 TUN (自环) 或
-                // 物理网卡上不存在的上游 → 静默超时, 因此不发送。
-                if (!protect(socket)) {
-                    Log.w(DnsInterceptor.TAG, "[$queryId] VpnService.protect() 返回 false，socket 仍走 VPN")
+                Log.d(DnsInterceptor.TAG, "[$queryId] >>> SYSTEM 模式: 准备查询 $dnsServer:53")
+
+                // protectSocket 未注入 (未连接 / 平台拒绝) 时, 未保护的 socket 会把查询送回本 VPN
+                // 的 TUN (自环) 或被物理网络黑洞 —— 两者都只是白等一个超时。必须**终止该查询**
+                // (pending 已在表里, abortPendingQuery 回 SERVFAIL 让客户端快速失败), 不能只警告一条
+                // 然后照发: 白名单模式下发出的查询会绕回本栈自己的 TUN。
+                val protect = protectSocket
+                if (protect == null) {
+                    Log.e(DnsInterceptor.TAG, "[$queryId] protectSocket 为 null！VPN 保护函数未设置")
                     VpnController.appLogThrottled(
-                        "DNS protect 失败 · $dnsServer — 查询已放弃 (未保护的 socket 会绕回 VPN)",
+                        "DNS 保护函数未设置 · 查询已放弃 (未保护的 socket 会绕回 VPN)",
                         level = LogLevel.WARNING,
-                        throttleKey = "DNS protect 失败",
+                        throttleKey = "DNS 保护函数未设置",
                     )
-                    abortPendingQuery(queryId, "protect 失败")
-                    return@submit
+                    abortPendingQuery(queryId, "protectSocket 未设置")
+                    return@task
                 }
 
-                socket.soTimeout = DnsInterceptor.CONNECT_TIMEOUT
-                val dstAddr = java.net.InetAddress.getByName(dnsServer)
-                val packet = java.net.DatagramPacket(queryData, queryData.size, dstAddr, 53)
-                socket.send(packet)
+                val socket = DatagramSocket()
+                try {
+                    // 关键：使用 VpnService.protect() 让此 socket 绕过 VPN。
+                    // 返回 false = socket 仍挂在 VPN 上, 发出去只会打到本机 TUN (自环) 或
+                    // 物理网卡上不存在的上游 → 静默超时, 因此不发送。
+                    if (!protect(socket)) {
+                        Log.w(DnsInterceptor.TAG, "[$queryId] VpnService.protect() 返回 false，socket 仍走 VPN")
+                        VpnController.appLogThrottled(
+                            "DNS protect 失败 · $dnsServer — 查询已放弃 (未保护的 socket 会绕回 VPN)",
+                            level = LogLevel.WARNING,
+                            throttleKey = "DNS protect 失败",
+                        )
+                        abortPendingQuery(queryId, "protect 失败")
+                        return@task
+                    }
 
-                val responseBuf = ByteArray(4096)
-                val responsePacket = java.net.DatagramPacket(responseBuf, responseBuf.size)
-                socket.receive(responsePacket)
-                val responseData = responseBuf.copyOfRange(0, responsePacket.length)
-                onDnsResponse(queryId, responseData)
-            } finally {
-                socket.close()
+                    socket.soTimeout = DnsInterceptor.CONNECT_TIMEOUT
+                    val dstAddr = java.net.InetAddress.getByName(dnsServer)
+                    val packet = java.net.DatagramPacket(queryData, queryData.size, dstAddr, 53)
+                    socket.send(packet)
+
+                    val responseBuf = ByteArray(4096)
+                    val responsePacket = java.net.DatagramPacket(responseBuf, responseBuf.size)
+                    socket.receive(responsePacket)
+                    val responseData = responseBuf.copyOfRange(0, responsePacket.length)
+                    onDnsResponse(queryId, responseData)
+                } finally {
+                    socket.close()
+                }
+            } catch (e: Exception) {
+                Log.e(DnsInterceptor.TAG, "[$queryId] SYSTEM 模式 DNS 查询失败: ${e.message}", e)
+                VpnController.appLogThrottled(
+                    "系统 DNS 查询失败 · $dnsServer — ${e.message}",
+                    level = LogLevel.WARNING,
+                    throttleKey = "系统 DNS 查询失败",
+                )
+                abortPendingQuery(queryId, "受保护查询失败")
             }
-        } catch (e: Exception) {
-            Log.e(DnsInterceptor.TAG, "[$queryId] SYSTEM 模式 DNS 查询失败: ${e.message}", e)
-            VpnController.appLogThrottled(
-                "系统 DNS 查询失败 · $dnsServer — ${e.message}",
-                level = LogLevel.WARNING,
-                throttleKey = "系统 DNS 查询失败",
-            )
-            abortPendingQuery(queryId, "受保护查询失败")
-        }
-    }
+        },
+    )
 }
 
 /**
@@ -206,11 +210,16 @@ internal fun DnsInterceptor.resolveLocally(
  * 提交一条已通过报文/QUESTION 校验、且已从 [DnsInterceptor.pendingQueries] 取出的真实应答
  * (即 [onDnsResponse] 的写阶段)。
  *
- * 整段在 [DnsInterceptor.sessionLock] 内完成: 先复查 [DnsInterceptor.DnsPendingQuery.generation],
+ * 代际复查、缓存/映射写入与入队经 [commitDnsResponseAtomically] 在同一个
+ * [DnsInterceptor.sessionLock] 临界区内完成: 先复查 [DnsInterceptor.DnsPendingQuery.generation],
  * 再写 [DnsInterceptor.dnsCache] 与 [DnsInterceptor.realIpToDomain], 最后入队。
  * [takePendingQueryOrNull] 的代际校验与这里之间存在窗口 (take 之后才 resetSessionState),
  * 不复查就会把旧会话的应答写进新会话的缓存与真实 IP 映射; 写入与入队也必须与 reset 互斥,
  * 否则 reset 刚清理完又被"随后写回"的旧数据覆盖。
+ *
+ * 锁外只准备本地对象: 恢复客户端原始查询 ID 并序列化出报文。`setID`/`toWire` 不碰任何会话
+ * 状态, 留在锁里只会拉长 [DnsInterceptor.resetSessionState] (断开/重连路径) 要等的临界区;
+ * 即使随后因跨会话被拒绝, 被改的也只是这条随即丢弃的本地报文。
  *
  * @return true = 未跨会话 (已尝试入队; 队列满仍按旧语义算 true, 只计入 droppedDnsResponses);
  *   false = 会话已切换, 什么都没写 (已计入 staleDnsResponses)。
@@ -220,11 +229,16 @@ internal fun DnsInterceptor.commitDnsResponse(
     response: Message,
     records: List<Record>,
 ): Boolean {
-    synchronized(sessionLock) {
-        if (pending.generation != sessionGeneration.get()) {
-            rejectStaleDnsResponse()
-            return false
-        }
+    // 锁外: 只碰本地 Message, 不读写任何会话状态 (见 KDoc)。
+    response.header.setID(pending.originalQueryId)
+    val wire = response.toWire()
+
+    // offerDnsResponse 在队列满时返回 false, 但本函数的契约是"未跨会话即 true"
+    // (队列满只计入 droppedDnsResponses) —— sessionMatched 保留这个口径,
+    // 不把入队结果当成会话判定。
+    var sessionMatched = false
+    commitDnsResponseAtomically(pending.generation) {
+        sessionMatched = true
 
         // 缓存结果 (真实 IP 应答固定直连标签)
         val cacheKey =
@@ -260,24 +274,19 @@ internal fun DnsInterceptor.commitDnsResponse(
             if (addr != null) realIpToDomain.put(addr, qname)
         }
 
-        // 恢复原始查询 ID
-        response.header.setID(pending.originalQueryId)
-
-        // 放入响应队列 (offerDnsResponse 在本锁内可重入地再比对一次代际, 不会放走旧会话)
+        // 放入响应队列 (offerDnsResponse 在同一临界区内再比对一次代际, 不会放走旧会话)
         // pending.dstIp 是 DNS 服务器 IP (对于 SYSTEM 模式是物理网卡的 DNS，对于 REMOTE 是 8.8.8.8 等)
-        offerDnsResponse(
-            DnsInterceptor.DnsResponse(
-                srcIp = pending.dstIp ?: InetAddress.getByName("8.8.8.8"),
-                dstIp = pending.srcIp,
-                dstPort = pending.srcPort,
-                data = response.toWire(),
-                // 用 pending 的代际而非当前值: take 之后 reset 的话当前值已是新会话,
-                // 这条旧 TUN 的应答会被当成新会话的应答投递出去。
-                generation = pending.generation,
-            ),
+        DnsInterceptor.DnsResponse(
+            srcIp = pending.dstIp ?: InetAddress.getByName("8.8.8.8"),
+            dstIp = pending.srcIp,
+            dstPort = pending.srcPort,
+            data = wire,
+            // 用 pending 的代际而非当前值: take 之后 reset 的话当前值已是新会话,
+            // 这条旧 TUN 的应答会被当成新会话的应答投递出去。
+            generation = pending.generation,
         )
-        return true
     }
+    return sessionMatched
 }
 
 /**

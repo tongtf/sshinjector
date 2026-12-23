@@ -3,6 +3,7 @@ package cn.srv0.sshinjector.domain.vpn
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * [DataPlaneSnapshot] 的文案与速率算术。
@@ -202,6 +203,35 @@ class DataPlaneSnapshotTest {
             snapshot(logDropped = 42, auditLines = 3, auditDropped = 1, dnsTagRejected = 9, reconcilerJobs = 3)
                 .render()
         assertEquals(mixed, bumped.replace("reconciler 子任务 3", "reconciler 子任务 2"))
+    }
+
+    @Test
+    fun `dns tag rejected and reconciler jobs have no constructor defaults`() {
+        // KDoc 承诺 "0 也显式打印 (字段缺失与 0 必须可分)": 一旦带默认值, 采样点漏传就会静默
+        // 渲染成健康的 0, 承诺失效。去掉默认值后由编译器强制每个采样点显式取值
+        // (生产采样点见 VpnStatsPublisher.emitDataPlaneSnapshot)。
+        val decls =
+            snapshotSource()
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("val dnsTagRejected:") || it.startsWith("val reconcilerJobs:") }
+                .toList()
+        assertEquals("两个字段都必须仍是构造参数 (实际: $decls)", 2, decls.size)
+        decls.forEach { decl ->
+            assertTrue("不得再有默认值 (采样点必须显式传入): $decl", !decl.contains("="))
+        }
+    }
+
+    private fun snapshotSource(): String {
+        val candidates =
+            listOf(
+                File("src/main/java/cn/srv0/sshinjector/domain/vpn/DataPlaneSnapshot.kt"),
+                File("app/src/main/java/cn/srv0/sshinjector/domain/vpn/DataPlaneSnapshot.kt"),
+            )
+        val file =
+            candidates.firstOrNull { it.isFile }
+                ?: throw AssertionError("找不到 DataPlaneSnapshot.kt: $candidates")
+        return file.readText()
     }
 
     @Test

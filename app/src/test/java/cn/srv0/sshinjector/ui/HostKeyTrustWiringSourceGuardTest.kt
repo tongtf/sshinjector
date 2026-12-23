@@ -13,7 +13,8 @@ import java.io.File
  * 行为面由 `data/remote/ssh/HostKeyTrustWiringTest` (闸门语义) 与
  * `ui/component/HostKeyTrustDialogStringsTest` (文案资源) 覆盖; 这里锁的是接线本身:
  * - `MainViewModel.pendingHostKeyTrust` 是 getter 委托, 不是构造期快照;
- * - 批准/拒绝只转发精确的 `requestId`, 闸门为 null 时是安全 no-op (fail closed);
+ * - 批准/拒绝/取消委托 `VpnController` 的信任门面 (闸门为 null 时安全 no-op, fail closed);
+ * - 闸门唯一的直接访问点是 `setHostKeyTrustUiAvailable` (门面没有 setUiAvailable 等价方法);
  * - 根级 `HostKeyTrustDialog` 渲染在 `MainScreen` 的根 Box 内, 由 `collectAsState` 驱动;
  * - `onDecision(true)` = 批准, `onDecision(false)` / `onDismiss` = 拒绝;
  * - 通知栏没有第二条确认路径;
@@ -49,29 +50,27 @@ class HostKeyTrustWiringSourceGuardTest {
     }
 
     @Test
-    fun `approve and reject forward the exact request id and require a true answer`() {
+    fun `approve and reject delegate to the controller facade with the exact request id`() {
         val flat = normalized(source(MAIN_VIEW_MODEL))
         val approve =
-            "fun approveHostKey(requestId: Long): Boolean = " +
-                "vpnController.hostKeyTrustGate?.approve(requestId) == true"
+            "fun approveHostKey(requestId: Long): Boolean = vpnController.approveHostKeyTrust(requestId)"
         val reject =
-            "fun rejectHostKey(requestId: Long): Boolean = " +
-                "vpnController.hostKeyTrustGate?.reject(requestId) == true"
+            "fun rejectHostKey(requestId: Long): Boolean = vpnController.rejectHostKeyTrust(requestId)"
 
         assertTrue(
-            "approveHostKey 必须原样转发入参 requestId, 且只有闸门返回 true 才算成功 " +
-                "(null = false): $approve",
+            "approveHostKey 必须原样转发入参 requestId 到 VpnController 门面 " +
+                "(null 安全与 `== true` 归门面负责): $approve",
             approve in flat,
         )
         assertTrue(
-            "rejectHostKey 必须原样转发入参 requestId, 且只有闸门返回 true 才算成功 " +
-                "(null = false): $reject",
+            "rejectHostKey 必须原样转发入参 requestId 到 VpnController 门面 " +
+                "(null 安全与 `== true` 归门面负责): $reject",
             reject in flat,
         )
     }
 
     @Test
-    fun `cancelHostKeyTrust cancels all and every gate access stays null safe`() {
+    fun `cancel delegates to the facade and the only direct gate access is setUiAvailable`() {
         val text = source(MAIN_VIEW_MODEL)
         val flat = normalized(text)
         val region =
@@ -81,12 +80,17 @@ class HostKeyTrustWiringSourceGuardTest {
             )
 
         assertTrue(
-            "cancelHostKeyTrust 必须调用 cancelAll (断开时让等待组失败, 否则对话框永远挂着)",
-            "fun cancelHostKeyTrust() { vpnController.hostKeyTrustGate?.cancelAll() }" in flat,
+            "cancelHostKeyTrust 必须委托 VpnController 门面 (断开时让等待组失败, 否则对话框永远挂着)",
+            "fun cancelHostKeyTrust() { vpnController.cancelPendingHostKeyTrust() }" in flat,
+        )
+        assertFalse(
+            "批准/拒绝/取消不得绕过门面直接访问闸门 (门面才是唯一入口): $region",
+            Regex("hostKeyTrustGate\\?\\.(approve|reject|cancelAll)").containsMatchIn(region),
         )
         assertEquals(
-            "闸门只允许在这四个函数里各访问一次 (新增访问点必须重新评审)",
-            4,
+            "闸门只允许在 setHostKeyTrustUiAvailable 里访问一次 (门面没有 setUiAvailable " +
+                "等价方法; 其余入口一律走门面, 新增访问点必须重新评审): $region",
+            1,
             Regex("hostKeyTrustGate\\?\\.").findAll(region).count(),
         )
         assertFalse(

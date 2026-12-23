@@ -5,6 +5,7 @@ import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.testing.TcpStateMachineFixture
 import cn.srv0.sshinjector.testing.awaitCount
 import cn.srv0.sshinjector.testing.awaitLatch
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -29,6 +30,9 @@ import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
+import org.mockito.kotlin.times
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -37,11 +41,13 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.SocketChannel
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 
 /**
  * L1 会话子协程生命周期: [TcpStateMachine.reset] 必须取消本会话在 `scope` 里派生的全部
@@ -288,6 +294,70 @@ class TcpSessionScopeTest {
             assertNotNull("the new session must accept launches", job)
             withTimeout(5_000) { job?.join() }
             assertTrue("the new session's launch must run", ran.get())
+        }
+
+    /**
+     * OCR 14 (LOW): [TcpSessionScope.launch] 返回 Job 只代表协程**被受理**。
+     *
+     * 缝在哪: launch 在锁内把协程派发出去就返回, 协程体要到 IO 线程上才真正开始。
+     * [TcpStateMachine.reset] 的 `rotate()` 若落在这两步之间, Job 被取消而协程体从未执行:
+     * [forwardSynToTunnel] 里的 CancellationException catch 与 launch==null 的收尾都跑不到 →
+     * 连接停在 SynSent, 同五元组重连被它挡住, 直到 300s 陈旧清理。
+     *
+     * 确定性构造: 会话 scope 换到 [HeldDispatcher] (先换调度器, 再 rotate 重建), 握手派发后被闩在
+     * 队列里; 从线程断言它确实"已派发、未启动", 然后 reset 取消会话。**取消不同步完成协程**:
+     * Job 只是 cancelling, 要等派发的任务被执行时才以 JobCancellationException 完成, 完成回调
+     * 也才在那时运行 —— 所以先 [HeldDispatcher.runAll] 排空队列再断言。放行时 Job 已取消,
+     * 协程体不执行 (隧道插件一次都不会被读); 完成回调幂等收尾。
+     * 连接**刻意不入表**: 那正是 reset 的弱一致快照看不到它的现场 (入表的话 reset 的关闭循环会
+     * 直接关掉它, 用例就失去判别力)。
+     *
+     * 判别力: 去掉完成回调兜底, reset 之后 conn 仍是 SynSent、recordClose 一次都没有 → 红。
+     */
+    @Test
+    fun `a handshake cancelled before it starts is still settled exactly once`() =
+        runBlocking<Unit> {
+            val held = HeldDispatcher()
+            val domainStats = mock<DomainStatsStore>()
+            val sm = fixture.newStateMachine(domainStats = domainStats)
+            // rotate 用当前 dispatcher 重建 scope: 先换调度器, 再让会话转一代。
+            sm.session.dispatcher = held
+            sm.reset()
+
+            val conn =
+                TcpConnection(
+                    id = 11L,
+                    srcIp = InetAddress.getByName("10.0.0.2"),
+                    dstIp = InetAddress.getByName("93.184.216.34"),
+                    srcPort = 41006,
+                    dstPort = 443,
+                )
+            sm.forwardSynToTunnel(conn)
+
+            assertEquals("the handshake must be dispatched but not started", 1, held.pending())
+            assertEquals(TcpConnection.TcpState.SynSent, conn.state)
+
+            sm.reset() // rotate 取消会话: 已派发的协程永远不会启动
+
+            // 取消只把 Job 置为 cancelling; 协程以 JobCancellationException 完成 (完成回调随之运行)
+            // 要等派发的任务被执行。HeldDispatcher 只有这里排空, 所以这一步是确定性的门槛。
+            held.runAll() // 放行: 任务看到 Job 已取消, 协程体不执行
+            assertEquals(
+                "the completion handler must settle a handshake that never started",
+                TcpConnection.TcpState.Closed,
+                conn.state,
+            )
+            verify(domainStats, times(1)).recordClose(
+                any(),
+                anyBoolean(),
+                anyInt(),
+                anyLong(),
+                anyLong(),
+                anyLong(),
+                any(),
+                anyLong(),
+            )
+            verify(fixture.tunnelManager, never()).getActiveOrFallback()
         }
 
     @Test
@@ -696,5 +766,30 @@ private class EofObservingSocksServer : AutoCloseable {
 
     override fun close() {
         runCatching { serverSocket.close() }
+    }
+}
+
+/**
+ * 可闩住的调度器: 派发的任务只入队, 由用例显式 [runAll] 放行。
+ * 用它把"已 launch、尚未启动"变成可断言的确定性状态 (真实 `Dispatchers.IO` 停不住)。
+ */
+private class HeldDispatcher : CoroutineDispatcher() {
+    private val tasks = ConcurrentLinkedQueue<Runnable>()
+
+    override fun dispatch(
+        context: CoroutineContext,
+        block: Runnable,
+    ) {
+        tasks.add(block)
+    }
+
+    /** 已派发但尚未执行的任务数。 */
+    fun pending(): Int = tasks.size
+
+    /** 按派发顺序执行已入队任务, 直到队列为空。 */
+    fun runAll() {
+        while (true) {
+            (tasks.poll() ?: return).run()
+        }
     }
 }

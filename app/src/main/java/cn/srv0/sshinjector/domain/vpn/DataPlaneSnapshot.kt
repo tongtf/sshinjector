@@ -33,11 +33,11 @@ package cn.srv0.sshinjector.domain.vpn
  *   `TunWriter.tagRejectedCount()`。**按出口实例计数 (会话级)**: 每次 `startTunWriter` 新建出口
  *   即从 0 开始, 断开重连后归零 (与进程级、跨会话累计的 [logDropped]/[auditLines] 口径相反)。
  *   生产上必须恒为 0; 非 0 = 旧会话应答被结构性挡在新出口之外 (安全, 但说明有路径没复核干净)。
- *   只作诊断, 不参与任何决策
+ *   只作诊断, 不参与任何决策。**无默认值**: 采样点漏传会被编译器拦下, 而不是静默渲染成健康的 0
  * @param reconcilerJobs 出口对账 scope 的存活子任务数 =
  *   `VpnController.reconcilerJobCount()`。该 scope 刻意是**进程级** (不随会话取消), 正常恒为
  *   1 (对账 collector); 跨 connect/disconnect 不增长。持续增长 = 每次会话多留一条常驻任务
- *   (对账 scope 泄漏)。只作诊断, 不参与任何决策
+ *   (对账 scope 泄漏)。只作诊断, 不参与任何决策。**无默认值**: 同 [dnsTagRejected]
  * @param tcpDiagnostics `PacketProcessor.tcpDiagnostics()`
  * @param udpDiagnostics `PacketProcessor.udpDiagnostics()`
  * @param ipv6Diagnostics `PacketProcessor.ipv6Diagnostics()`
@@ -61,8 +61,8 @@ internal data class DataPlaneSnapshot(
     val logDropped: Long,
     val auditLines: Int,
     val auditDropped: Long,
-    val dnsTagRejected: Long = 0,
-    val reconcilerJobs: Int = 0,
+    val dnsTagRejected: Long,
+    val reconcilerJobs: Int,
     val resourceDiagnostics: String,
     val tcpDiagnostics: String,
     val udpDiagnostics: String,

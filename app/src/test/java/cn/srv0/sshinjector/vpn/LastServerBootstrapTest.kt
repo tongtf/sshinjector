@@ -1,16 +1,23 @@
 package cn.srv0.sshinjector.vpn
 
+import cn.srv0.sshinjector.domain.model.ServerConfig
+import cn.srv0.sshinjector.domain.model.WhitelistApp
+import cn.srv0.sshinjector.domain.repository.ServerStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * 开机自启前的 lastServerId 校验 (纯策略护栏)。
  *
- * BootReceiver 的"清记录 + 跳过自连"由本策略决定; 真正的 I/O (读 lastServerId、查服务器列表、
- * 清记录、启动服务) 需要 Android runtime, JVM 单测覆盖不到 —— 本文件只锁决策本身:
+ * BootReceiver 的"清记录 + 跳过自连"由本策略决定; 真正的 I/O (读 lastServerId、按 id 单查、
+ * 清记录、启动服务) 需要 Android runtime, JVM 单测覆盖不到 —— 本文件只锁决策本身
+ * (含查询次数: 开机校验只允许一次 getServerById, 绝不读全表):
  * - 没有记录 → NoOp (**不写盘**);
  * - 0/负数脏值 → Clear (不自连, 自愈成"无记录");
  * - id 存在 → Keep (原行为);
@@ -116,4 +123,100 @@ class LastServerBootstrapTest {
             }
         }
     }
+
+    @Test
+    fun `boot validates a dangling id with a single lookup`() =
+        runBlocking {
+            val store = RecordingServerStore(listOf(server(1L), server(2L)))
+
+            assertEquals(LastServerResolution.Clear(7L), resolveLastServerById(7L, store))
+            assertEquals("悬空 id 只查一次, 且绝不读全表", listOf("getServerById(7)"), store.calls())
+        }
+
+    @Test
+    fun `boot keeps an existing id with a single lookup`() =
+        runBlocking {
+            val store = RecordingServerStore(listOf(server(7L), server(8L)))
+
+            assertEquals(LastServerResolution.Keep(7L), resolveLastServerById(7L, store))
+            assertEquals("存在性只判一次, 不需要整表", listOf("getServerById(7)"), store.calls())
+        }
+
+    @Test
+    fun `boot never touches the store for a missing or dirty id`() =
+        runBlocking {
+            val store = RecordingServerStore(listOf(server(1L)))
+
+            assertEquals(LastServerResolution.NoOp, resolveLastServerById(null, store))
+            assertEquals(LastServerResolution.Clear(0L), resolveLastServerById(0L, store))
+            assertEquals(LastServerResolution.Clear(-7L), resolveLastServerById(-7L, store))
+            assertTrue("null/非正数不得查库: ${store.calls()}", store.calls().isEmpty())
+        }
+
+    private fun server(id: Long) =
+        ServerConfig(
+            id = id,
+            name = "server-$id",
+            host = "10.0.0.$id",
+            username = "user",
+            keyAlias = "alias-$id",
+        )
 }
+
+/**
+ * 记录调用流水的最小 [ServerStore] 假件: 开机校验只允许 `getServerById`, 一旦有人
+ * 退回 `getAllServers` (逐行 Keystore 解密), 流水断言就会红。
+ */
+private class RecordingServerStore(
+    private val servers: List<ServerConfig>,
+) : ServerStore {
+    private val calls = mutableListOf<String>()
+
+    fun calls(): List<String> = synchronized(calls) { calls.toList() }
+
+    override suspend fun getAllServers(): List<ServerConfig> {
+        synchronized(calls) { calls += "getAllServers" }
+        return servers
+    }
+
+    override suspend fun getServerById(id: Long): ServerConfig? {
+        synchronized(calls) { calls += "getServerById($id)" }
+        return servers.firstOrNull { it.id == id }
+    }
+
+    // 开机校验不使用其余成员, 显式拒绝以暴露误用。
+    override val allServersFlow: Flow<List<ServerConfig>> get() = unused()
+
+    override val activeServerFlow: Flow<ServerConfig?> get() = unused()
+
+    override suspend fun saveServerEdit(
+        existingId: Long,
+        incoming: ServerConfig,
+        setAsDefault: Boolean,
+    ): Long = unused()
+
+    override suspend fun migrateLegacyPlaintextPasswords(): Int = unused()
+
+    override suspend fun resetHostKeyFingerprint(serverId: Long) = unused()
+
+    override suspend fun deleteServer(id: Long) = unused()
+
+    override suspend fun setActiveServer(id: Long) = unused()
+
+    override suspend fun deactivateAllServers() = unused()
+
+    override val enabledWhitelistFlow: Flow<List<WhitelistApp>> get() = unused()
+
+    override suspend fun addToWhitelist(app: WhitelistApp) = unused()
+
+    override suspend fun removeFromWhitelist(packageName: String) = unused()
+
+    override suspend fun setWhitelistPackages(
+        apps: List<WhitelistApp>,
+        enabled: Boolean,
+    ) = unused()
+
+    override suspend fun getEnabledPackageNames(): List<String> = unused()
+}
+
+private fun unused(): Nothing = error("member not used by boot validation")

@@ -71,6 +71,13 @@ class TunnelManager
             val degradeTotal: Long,
             val lastError: String,
             val startedAt: Long,
+            /**
+             * 发布瞬间的会话累计流量 (诊断段渲染的 `↑↓`); null = 插件不提供 (失败记录/测试替身)。
+             *
+             * 放进快照而不是让渲染方回头读插件: 消费方拿到的就是一份冻结值, 出口在读取与渲染
+             * 之间被摘除也不会让整条诊断行跟着丢字段 (P0-2 同一纪律)。
+             */
+            val sessionTraffic: SessionTraffic? = null,
         )
 
         private val exits = ConcurrentHashMap<String, ActiveExit>()
@@ -190,6 +197,7 @@ class TunnelManager
                 degradeTotal = degradeTotal,
                 lastError = lastError,
                 startedAt = startedAt,
+                sessionTraffic = plugin.sessionTraffic,
             )
 
         /**
@@ -456,6 +464,26 @@ class TunnelManager
          */
         fun failedExitsSnapshot(): List<ExitSnapshot> = failedExits.values.sortedBy { it.id }.map { it.toSnapshot() }
 
+        /**
+         * 活动 + 失败出口的**单次读取**合并快照 (诊断专用): 两张表在同一把 [stateLock] 内读出,
+         * 调用方拿到的必然是**某一瞬间**的一致视图。
+         *
+         * 为什么需要它: [exitsSnapshot] 与 [failedExitsSnapshot] 是两次独立读取, 两次之间出口
+         * 可能在两张表之间搬动 ([startExit] 的"摘失败记录 → 登记活动条目", 失败分支的反向两步),
+         * 诊断段就会把同一个 id 列两次 (活动 + 失败各一条), 或者一次都不列 ("消失": 先读的那张
+         * 表已摘、后读的那张表还没登记)。
+         *
+         * 顺序与去重: 活动出口在前 ([ExitSnapshot] 由插件实时值冻结), 失败记录按 id 稳定排序
+         * 追加并映射为 `health = Failed`; 最后按 id 去重 (**活动优先**), 兜住任何遗留的重叠。
+         * 纯只读诊断, 不参与选路; 不要拿它替换 [exitsSnapshot] (后者要给出可读插件的条目)。
+         */
+        fun diagnosticsExitsSnapshot(): List<ExitSnapshot> =
+            synchronized(stateLock) {
+                val active = exits.values.map { it.toSnapshot() }
+                val failed = failedExits.values.sortedBy { it.id }.map { it.toSnapshot() }
+                (active + failed).distinctBy { it.id }
+            }
+
         /** 当前主出口的插件; null = 隧道未就绪/已拆除 (插件不再有"未连接实例"兜底)。 */
         fun getActiveOrFallback(): TunnelPlugin? = activePlugin.value
 
@@ -465,7 +493,9 @@ class TunnelManager
          *
          * 单个出口断开失败**不中断**其余出口: 条目在断开前已整表摘除 (与 [stopExit] 同一终态契约),
          * 失败只让"端口/SSH 池可能仍在泄漏"可见 (一条带出口 id 与原因的 WARNING, 静态 throttleKey),
-         * 然后继续停下一个。[CancellationException] 原样上抛 (取消不是单个出口的失败, 与 [stopExit] 一致)。
+         * 然后继续停下一个。[CancellationException] 也**不中断**其余出口: 记下第一个, 全部断完后
+         * 原样上抛 (取消不是单个出口的失败, 与 [stopExit] 的单出口契约一致; 立即上抛会让剩下的插件
+         * 再也没人可达, 因为条目此刻已整表摘除)。
          *
          * 断开顺序按出口 id 字典序: 断开顺序本身没有语义 (每个出口相互独立, 排序前后断开的集合
          * 与次数完全相同), 但静态 throttleKey 意味着窗口内只有**第一条**失败 WARNING 可见 ——
@@ -485,12 +515,15 @@ class TunnelManager
                     publishExits()
                     current
                 }
-            snapshot.forEach { exit ->
+            var firstCancellation: CancellationException? = null
+            for (exit in snapshot) {
                 exit.health = ExitHealth.Stopped
                 try {
                     exit.plugin.disconnect()
                 } catch (e: CancellationException) {
-                    throw e
+                    // 条目已整表摘除: 这里一走了之, 剩下的插件就再也没人可达 (端口/SSH 池泄漏)。
+                    // 只记首个取消, 继续断开其余出口, 循环结束后原样上抛 (与 SessionTeardown 同语义)。
+                    if (firstCancellation == null) firstCancellation = e
                 } catch (e: Exception) {
                     // 条目已整表摘除, 但不能假装插件一定停了 (端口/SSH 池可能仍在):
                     // 继续停其它出口, 把这一条记成 WARNING。throttleKey 必须是静态前缀,
@@ -503,5 +536,6 @@ class TunnelManager
                     )
                 }
             }
+            firstCancellation?.let { throw it }
         }
     }

@@ -81,6 +81,16 @@ class ServerEditViewModel
         /** [dbHostKeyFingerprint] 是否已有结论 (含"确实没有"); 防止每次刷新都查一次 DB。 */
         private var dbFingerprintLoaded = false
 
+        /**
+         * DB 指纹快照的代际, [load] 与 [ensureDbFingerprintLoaded] 共享。
+         *
+         * 两个读取点都会在挂起期间被 [resetHostKey] 抢先给出"已清空"的结论 (用户在 Room 读取
+         * 完成前点了重置): 读回后只有代际未变才允许落值, 否则旧快照会把刚清掉的指纹复活。
+         * 与 [fingerprintRequestId] 分工: 后者管 known_hosts 读取与 UI 落值, 前者只管
+         * [dbHostKeyFingerprint] 这一份 DB 快照。只在主线程读写。
+         */
+        private var dbFingerprintGeneration = 0
+
         init {
             // 不在 init 里异步加载密钥: 页面进入时会显式 refreshKeys() (LaunchedEffect/下拉),
             // 避免构造期把协程挂在旧 Main dispatcher 上 (测试/旋转竞态)。
@@ -143,9 +153,9 @@ class ServerEditViewModel
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        // 只有仍是最新请求才提示/清值: 过期请求讲的是旧 host/port, 会误导当前输入。
-                        // 清值保留原语义 (读失败 = 未知), 但只允许最新请求清, 且 resetHostKey
-                        // 已把在途请求作废, 不会出现"重置后又被清掉/复活"。
+                        // 只有仍是最新请求才提示/落值: 过期请求讲的是旧 host/port, 会误导当前输入。
+                        // 读失败 = 文件侧未知, 但 DB 快照是权威源, 不能跟着一起清 (见
+                        // fingerprintReadFailureUi); 且 resetHostKey 已把在途请求作废。
                         if (requestId == fingerprintRequestId) {
                             _error.tryEmit(
                                 UiMessage.Res(
@@ -153,7 +163,12 @@ class ServerEditViewModel
                                     listOf(e.message.orEmpty()),
                                 ),
                             )
-                            _storedFingerprint.value = StoredFingerprintUi()
+                            // 读失败也要补读 DB 快照 (进程恢复时 load 被页面守卫跳过),
+                            // 否则"保留 DB 钉"只在 load 跑过的页面成立。
+                            ensureDbFingerprintLoaded(serverId)
+                            if (requestId == fingerprintRequestId) {
+                                _storedFingerprint.value = fingerprintReadFailureUi(e.message.orEmpty())
+                            }
                         }
                         return@launch
                     }
@@ -173,6 +188,7 @@ class ServerEditViewModel
          */
         private suspend fun ensureDbFingerprintLoaded(serverId: Long) {
             if (dbFingerprintLoaded || serverId <= 0) return
+            val generation = dbFingerprintGeneration
             val db =
                 try {
                     serverRepository.getServerById(serverId)?.hostKeyFingerprint
@@ -182,10 +198,29 @@ class ServerEditViewModel
                     // 读失败只影响这一列展示; known_hosts 侧照常, 不误报成"已信任"
                     return
                 }
-            // 读取期间 load/resetHostKey 可能已给出更新的结论 (它们会置 loaded): 不得覆盖
-            if (dbFingerprintLoaded) return
+            // 读取期间 load/resetHostKey 可能已给出更新的结论 (置 loaded / 推进代际): 不得覆盖
+            if (dbFingerprintLoaded || generation != dbFingerprintGeneration) return
             dbHostKeyFingerprint = db
             dbFingerprintLoaded = true
+        }
+
+        /**
+         * known_hosts 读取失败时的展示状态: fail closed, 但保留 DB 钉。
+         *
+         * 旧实现直接写 [StoredFingerprintUi] 默认值, 连 DB 快照一起抹掉; 而 UI 只在
+         * trustStatus == [TrustRecordStatus.NONE] 时才显示"尚未信任", 于是一次瞬时读失败就把
+         * 已固定的服务器显示成未信任。现在文件侧记为未知 ([FingerprintStatus.MALFORMED],
+         * 原因进错误行): 有 DB 钉 → [TrustRecordStatus.CONFLICT], 无钉 → [TrustRecordStatus.MALFORMED],
+         * 两者都不会落到 NONE。
+         */
+        private fun fingerprintReadFailureUi(reason: String): StoredFingerprintUi {
+            val db = normalizedFingerprint(dbHostKeyFingerprint)
+            return StoredFingerprintUi(
+                status = FingerprintStatus.MALFORMED,
+                malformedReason = reason,
+                dbFingerprint = db,
+                trustStatus = if (db == null) TrustRecordStatus.MALFORMED else TrustRecordStatus.CONFLICT,
+            )
         }
 
         /**
@@ -221,7 +256,9 @@ class ServerEditViewModel
                     // 原 dispatcher 以免测试/调用方需要额外的 IO 同步点。
                     knownHostsManager.removeHostKey(host.trim(), port)
                     serverRepository.resetHostKeyFingerprint(serverId)
-                    // 两处都清完后, VM 里的 DB 快照也必须同步清空, 否则下一次刷新会从旧值复活 DB_ONLY
+                    // 两处都清完后, VM 里的 DB 快照也必须同步清空, 否则下一次刷新会从旧值复活 DB_ONLY。
+                    // 先推进代际再写结论: 在途的 load/补读读回的是重置前的旧值, 不得覆盖这里。
+                    ++dbFingerprintGeneration
                     dbHostKeyFingerprint = null
                     dbFingerprintLoaded = true
                     // T-11: 重置后 UI 立即回到「尚未信任」, 无需等下次进页
@@ -267,11 +304,15 @@ class ServerEditViewModel
             if (serverId == -1L) return
             viewModelScope.launch {
                 try {
+                    // 读取前记代际: 挂起期间 resetHostKey 可能已完成, 旧配置不得覆盖它的结论
+                    val generation = dbFingerprintGeneration
                     val config = serverRepository.getServerById(serverId)
                     config?.let {
-                        // DB 指纹是 check() 的权威源, 先记进 VM 再回调页面 (刷新指纹时要用到它)
-                        dbHostKeyFingerprint = it.hostKeyFingerprint
-                        dbFingerprintLoaded = true
+                        if (generation == dbFingerprintGeneration) {
+                            // DB 指纹是 check() 的权威源, 先记进 VM 再回调页面 (刷新指纹时要用到它)
+                            dbHostKeyFingerprint = it.hostKeyFingerprint
+                            dbFingerprintLoaded = true
+                        }
                         onLoaded(it)
                     }
                 } catch (e: CancellationException) {
@@ -424,6 +465,7 @@ internal fun trustRecordStatus(
 data class StoredFingerprintUi(
     val status: FingerprintStatus = FingerprintStatus.NONE,
     val fingerprint: String? = null,
+    /** 记录损坏或读取失败的原因 (错误行文案的参数); 与 [status] 一起决定主行内容。 */
     val malformedReason: String? = null,
     /** DB 中固定的指纹原文 (已 trim); null = DB 没有记录。 */
     val dbFingerprint: String? = null,

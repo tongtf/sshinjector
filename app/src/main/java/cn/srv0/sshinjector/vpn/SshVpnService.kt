@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -59,8 +60,7 @@ class SshVpnService : VpnService() {
 
     @Inject lateinit var tunnelManager: TunnelManager
 
-    // SupervisorJob: 某个 launch 逃逸异常只取消该协程, 不连坐健康监测/状态镜像/池失败重连
-    // (普通 Job 下兄弟协程全部被取消, 且 UI 仍显示已连接, 无任何可见迹象)
+    // SupervisorJob: 逃逸异常不连坐健康监测/状态镜像/池失败重连 (普通 Job 会全部取消)
     internal val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     internal var currentServer: ServerConfig? = null
@@ -119,10 +119,7 @@ class SshVpnService : VpnService() {
         observers.registerUnlockReconnectReceiver()
     }
 
-    /**
-     * 系统内存压力: 只裁缓存 (DNS 应答缓存/映射表 LRU/域名统计), 不拆连接。
-     * 后台下载时被拆连接 = 用户可见中断, 而缓存本就可以重建。
-     */
+    /** 内存压力只裁缓存 (DNS 应答/映射表/域名统计), 不拆连接: 拆 = 用户可见中断。 */
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         try {
@@ -185,10 +182,8 @@ class SshVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        // 每个 unregister 单独 try: 任一抛异常 (如注册阶段失败后 unregister) 不得
-        // 跳过后面的取消/清理 (scope.cancel 与 cleanupScope 里的会话拆除)
-        // 等待中的主机密钥确认先取消: 下面的清理会调 vpnController.disconnect(),
-        // 它不能先被卡在 120s 的确认等待上。
+        // 每个 unregister 单独 try: 任一抛出都不得跳过后面的取消/清理 (scope.cancel 与
+        // cleanupScope 的会话拆除); 主机密钥确认先取消, 否则 disconnect 卡在 120s 等待上。
         vpnController.cancelPendingHostKeyTrust()
         networkMonitor.unregister()
         observers.unregisterUnlockReconnectReceiver()
@@ -196,8 +191,7 @@ class SshVpnService : VpnService() {
         reconnectScheduler.cancelPendingReconnect()
         reconnectScheduler.cancelPoolFailRetry()
         scope.cancel()
-        // 系统销毁服务时（非用户主动断开）仍持有 VPN/SSH 会话,
-        // 用独立 scope 完成清理, 避免会话泄漏与服务重建后状态卡死
+        // 系统销毁服务时 (非用户主动断开) 仍持有会话: 独立 scope 清理, 避免泄漏与重建卡死
         cleanupScope.launch {
             try {
                 vpnController.disconnect()
@@ -212,8 +206,8 @@ class SshVpnService : VpnService() {
 
     @Suppress("ThrowsCount") // 配置/establish/controller 三层各有自己的失败原因, 统一抛出后由 catch 收敛
     private suspend fun connect(serverId: Long) {
-        // 已连接时点另一台服务器 = 切换, 不是静默 no-op。
-        // 注意: switchServer → autoReconnect 自己会取 connectMutex, 这条快速路径必须在锁外。
+        // 已连接时点另一台服务器 = 切换, 不是静默 no-op; switchServer → autoReconnect 自己会取
+        // connectMutex, 所以这条快速路径必须在锁外。
         if (vpnController.isVpnRunning()) {
             when (connectIntent(true, currentServer?.id, serverId)) {
                 ConnectIntent.ALREADY_CONNECTED -> {
@@ -235,9 +229,8 @@ class SshVpnService : VpnService() {
                 ConnectIntent.CONNECT -> Unit
             }
         }
-        // 进锁后必须复查: 双击 / BootReceiver 与手动点击并发时, 第二次若直接往下走,
-        // 会先关掉第一次刚建好的 TUN, 再被 "VPN already running" 拒绝 → 连上又断。
-        // 不同服务器的请求不能在锁内调 autoReconnect (Mutex 不可重入), 先记下、出锁后再切。
+        // 进锁后必须复查: 并发双击 / 开机自启与手动点击时, 第二次直接往下走会先关掉第一次
+        // 刚建好的 TUN 再被拒绝 → 连上又断; 锁内不能调 autoReconnect, 先记下出锁后再切。
         var switchAfterUnlock: Long? = null
         connectMutex.withLock {
             if (vpnController.isVpnRunning()) {
@@ -380,16 +373,22 @@ class SshVpnService : VpnService() {
 
     /** 会话断开入口 (事件源: ACTION_DISCONNECT/onRevoke/onTaskRemoved/失败观察者): 持锁串行。 */
     private suspend fun disconnect(userInitiated: Boolean = true) {
-        connectMutex.withLock { disconnectInternal(userInitiated) }
+        // 单次 cancelPendingHostKeyTrust 有窗口: confirm 在入口才快照取消代际, 取消之后才进入
+        // 的确认仍会发布新提示, connect 最长挂满 120s; 等锁期间按窗口反复取消。
+        lockCancellingPrompts(connectMutex, vpnController::cancelPendingHostKeyTrust)
+        try {
+            disconnectInternal(userInitiated)
+        } finally {
+            connectMutex.unlock()
+        }
     }
 
     /**
-     * 断开实现。**只允许已持 connectMutex 的路径调用** (connect/autoReconnect 的 catch,
-     * 或 disconnect 持锁包装器内部) — 自己再拿锁会自死锁 (Mutex 不可重入)。
+     * 断开实现。**只允许已持 connectMutex 的路径调用** (connect/autoReconnect 的 catch 或
+     * disconnect 包装器内部) — 自己再拿锁会自死锁 (Mutex 不可重入)。
      *
-     * @param userInitiated true = 用户主动断开 (ACTION_DISCONNECT/onTaskRemoved):
-     *   清除激活状态与 lastServerId, 开机自启不再触发。false = 连接失败/系统回收等
-     *   非用户意图的清理, 保留 lastServerId 供重启后 BootReceiver 续连。
+     * @param userInitiated true = 用户主动断开 (ACTION_DISCONNECT/onTaskRemoved): 清除激活状态
+     * 与 lastServerId, 开机自启不再触发; false = 失败/回收清理, 保留 lastServerId 供开机续连。
      */
     internal suspend fun disconnectInternal(userInitiated: Boolean = true) {
         Log.d("SshVpnService", "Starting disconnect... userInitiated=$userInitiated")
@@ -451,9 +450,8 @@ class SshVpnService : VpnService() {
      * vpnController.forceReset 覆盖 isRunning=false 时 disconnect 早退跳过的清理段;
      * 服务层状态/通知/前台与 disconnectInternal 对齐, 之后 stopSelf。
      *
-     * 抢锁走 [acquireLockBounded] (tryLock 轮询): 返回 true 才算持有、返回 false 一定未持有。
-     * 曾有 `withTimeoutOrNull { lock() }` 在"已获得锁"与"超时返回 null"的边界上把锁永久占住,
-     * 之后所有 connect/disconnect/rebuild 死锁 (T-06)。
+     * 抢锁走 [acquireLockBounded] (tryLock 轮询: true 才算持有, false 一定未持有): 曾有
+     * `withTimeoutOrNull { lock() }` 在获得锁与超时的边界把锁永久占住, 之后全部死锁 (T-06)。
      */
     private suspend fun forceDisconnect() {
         val lockAcquired = acquireLockBounded(connectMutex, FORCE_DISCONNECT_LOCK_WAIT_MS)
@@ -585,3 +583,16 @@ class SshVpnService : VpnService() {
         private const val FORCE_DISCONNECT_LOCK_WAIT_MS = 3_000L // 强制断开抢锁限时, 超时降级为无锁强拆
     }
 }
+
+/** 等 [mutex] 时反复取消主机密钥确认: confirm 在入口快照代际, 单次取消盖不住晚到的确认。 */
+internal suspend fun lockCancellingPrompts(
+    mutex: Mutex,
+    cancelPrompts: () -> Unit,
+) {
+    while (!mutex.tryLock()) {
+        cancelPrompts()
+        delay(PROMPT_CANCEL_RETRY_MS)
+    }
+}
+
+private const val PROMPT_CANCEL_RETRY_MS = 500L

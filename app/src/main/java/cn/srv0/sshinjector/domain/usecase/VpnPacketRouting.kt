@@ -216,6 +216,9 @@ internal class VpnPacketRouting(
     /**
      * SYSTEM 模式 DNS 绕过: 通过受保护 socket 转发 DNS 查询到物理网卡
      *
+     * 任务在池里可能排队很久: 真正开 socket 之前会再比对一次出口标签, 代际已变 (单调递增)
+     * 就直接放弃 —— 旧会话的应答已作废, 不该再占一条线程等满 5s。
+     *
      * @param writeTaggedToTun 回程应答的带标签写出口 (与 DNS 应答共用
      *   [VpnController.writeBypassDnsResponseTagged] → `writePacketToTunTagged` →
      *   `TunWriter.writeBlockingTagged`)。标签 = 进入本函数时的 DNS 会话代际; 出口创建时绑定
@@ -240,6 +243,16 @@ internal class VpnPacketRouting(
         executor.submit {
             var socket: DatagramSocket? = null
             try {
+                // 排队期间会话已切换: 代际单调递增, 旧代际的应答已作废 (resetSessionState 的语义),
+                // 出口通常也已换新标签 → 投递只会被拒绝。提前返回省掉 socket、查询与最长 5s 等待,
+                // 也避免那条误导性的代际不符 WARNING (真正的闸仍在 deliverBypassResponse/TunWriter)。
+                if (deliveryTag != dnsSessionGeneration.get()) {
+                    log(
+                        "DNS 绕过转发 · 跳过旧会话任务 dstIp=$dstIp (标签 $deliveryTag 已过期)",
+                        LogLevel.DEBUG,
+                    )
+                    return@submit
+                }
                 if (IS_DEBUG) {
                     log(
                         "DNS 绕过转发 · 发起 dstIp=$dstIp version=$version size=${packetData.size}",
@@ -264,25 +277,10 @@ internal class VpnPacketRouting(
                 }
                 datagramSocket.soTimeout = SOCKET_TIMEOUT_MS
 
-                // DNS 消息 = IP 载荷 − IP 头 − **8 字节 UDP 头**。
-                // 少减 8 会把 UDP 头一起当 DNS 发出去 (dstPort=0x0035 被对端当成 QDCOUNT
-                // → 丢包 → 5s 超时), 而日志只报 "DNS 响应超时", 排障方向被完全带偏。
-                val ipHeaderLen = IpPacketParser.ipHeaderLength(packetData, version)
-                val payloadStart = IpPacketParser.udpPayloadOffset(packetData, version)
-                if (payloadStart < 0) {
-                    VpnController.appLogThrottled(
-                        "DNS 绕过转发失败 · UDP 载荷偏移非法 (ipHeaderLen=$ipHeaderLen)",
-                        level = LogLevel.WARNING,
-                        throttleKey = "DNS 绕过转发失败",
-                    )
-                    return@submit
-                }
-
-                val payload = packetData.copyOfRange(payloadStart, packetData.size)
-                // F8: 请求的 DNS 事务 ID (DNS 报文前 2 字节)。响应必须回同一个 ID ——
-                // 受保护 socket 上可能收到上一次查询的迟到应答/串包, 不校验就会把**别的查询的
-                // 答案**当成这次的结果写回 TUN (客户端看到解析结果错乱且毫无线索)。
-                val queryId = IpPacketParser.readU16(payload, 0)
+                val parsed = dnsPayload(packetData, version) ?: return@submit
+                val payload = parsed.payload
+                val queryId = parsed.queryId
+                val ipHeaderLen = parsed.ipHeaderLen
 
                 val dnsServer = dstIp.hostAddress
                 val packet =
@@ -397,6 +395,43 @@ internal class VpnPacketRouting(
                 }
             }
         }
+    }
+
+    /** [forward] 从 TUN 包里切出的 DNS 载荷、事务 ID 与 IP 头长度。 */
+    private class DnsPayload(
+        val payload: ByteArray,
+        val queryId: Int,
+        val ipHeaderLen: Int,
+    )
+
+    /**
+     * 从 TUN 的 DNS 包中切出 DNS 载荷、事务 ID 与 IP 头长度。
+     *
+     * DNS 消息 = IP 载荷 − IP 头 − **8 字节 UDP 头**: 少减 8 会把 UDP 头一起当 DNS 发出去
+     * (dstPort=0x0035 被对端当成 QDCOUNT → 丢包 → 5s 超时), 而日志只报 "DNS 响应超时",
+     * 排障方向被完全带偏。
+     *
+     * @return null = UDP 载荷偏移非法 (已记节流 WARNING), 调用方直接放弃本包。
+     */
+    private fun dnsPayload(
+        packetData: ByteArray,
+        version: Int,
+    ): DnsPayload? {
+        val ipHeaderLen = IpPacketParser.ipHeaderLength(packetData, version)
+        val payloadStart = IpPacketParser.udpPayloadOffset(packetData, version)
+        if (payloadStart < 0) {
+            VpnController.appLogThrottled(
+                "DNS 绕过转发失败 · UDP 载荷偏移非法 (ipHeaderLen=$ipHeaderLen)",
+                level = LogLevel.WARNING,
+                throttleKey = "DNS 绕过转发失败",
+            )
+            return null
+        }
+        val payload = packetData.copyOfRange(payloadStart, packetData.size)
+        // F8: 请求的 DNS 事务 ID (DNS 报文前 2 字节)。响应必须回同一个 ID ——
+        // 受保护 socket 上可能收到上一次查询的迟到应答/串包, 不校验就会把**别的查询的
+        // 答案**当成这次的结果写回 TUN (客户端看到解析结果错乱且毫无线索)。
+        return DnsPayload(payload, IpPacketParser.readU16(payload, 0), ipHeaderLen)
     }
 
     /**

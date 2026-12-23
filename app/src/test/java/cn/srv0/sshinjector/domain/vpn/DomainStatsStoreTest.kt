@@ -643,6 +643,53 @@ class DomainStatsStoreTest {
         )
     }
 
+    /**
+     * OCR 26 的结构守卫: `map.clear()` 与 `trimPending = false` 必须与代际推进同在一个
+     * `gate` 块内。
+     *
+     * 行为面无法确定性重放这个交错 (需要在 clear 的"代际已推进、表还没清"两步之间插进
+     * 另一个线程的 maybeTrim), 所以这里钉结构: 放在块外时, 该窗口里被接受的 sweep 捕获
+     * **新**代际却收集**旧**条目, 提交能通过代际复核 → 旧淘汰数记进新会话的「淘汰 K」。
+     */
+    @Test
+    fun `clear empties the map and the pending flag inside the gate block`() {
+        val source = readDomainStatsStoreSource()
+        val clear = functionBody(source, "fun clear()")
+        val gate = braceBlockAfter(clear, "synchronized(gate) {")
+
+        listOf("map.clear()", "trimPending = false").forEach { statement ->
+            val at = indexesOf(clear, statement)
+            assertTrue("clear() 必须执行 `$statement`: $clear", at.isNotEmpty())
+            assertTrue(
+                "`$statement` 必须在 clear 的 gate 块内 (与代际推进同一临界区, 否则捕获新代际的 " +
+                    "sweep 能收集到旧条目并把淘汰数记进新会话): $at vs $gate",
+                at.all { it in gate },
+            )
+        }
+    }
+
+    /** 从 [signature] 起的函数体 (含两端花括号), 花括号配对; 被检查的源码里没有字符串花括号。 */
+    private fun functionBody(
+        text: String,
+        signature: String,
+    ): String {
+        val start = text.indexOf(signature)
+        assertTrue("缺少 `$signature`", start >= 0)
+        val open = text.indexOf('{', start)
+        assertTrue("`$signature` 必须带函数体", open > start)
+        var depth = 0
+        for (i in open until text.length) {
+            when (text[i]) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return text.substring(open, i + 1)
+                }
+            }
+        }
+        throw AssertionError("`$signature` 的花括号不配对")
+    }
+
     /** [marker] (以 `{` 结尾) 之后第一个配对 `}` 的区间; 被检查的块内没有嵌套花括号。 */
     private fun braceBlockAfter(
         text: String,

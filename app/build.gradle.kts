@@ -175,7 +175,15 @@ if (!unifiedSigningReady) {
         )
     gradle.taskGraph.whenReady(
         Action<TaskExecutionGraph> {
-            val requested = allTasks.map { it.name }.filter { it in releaseArtifactTasks }.distinct()
+            // 只认本模块 (:app) 的任务: 同名任务也可能来自其它模块 (如未来的 :lib:assembleRelease),
+            // 只按名字匹配会对一次根本不产出本模块 release 产物的构建误报"缺签名"。
+            // 名字集合仍是 AGP 的 release 产物任务; AGP 若改名, 本门禁会静默失配,
+            // 由 tag 发布 job 兜底 (keystore restore 必需 + apksigner 指纹断言)。
+            val requested =
+                allTasks
+                    .filter { it.project == project && it.name in releaseArtifactTasks }
+                    .map { it.name }
+                    .distinct()
             if (requested.isNotEmpty()) {
                 throw GradleException(
                     "release 构建缺少统一签名配置 (${requested.joinToString()}), 拒绝回退到 debug key。\n" +

@@ -71,6 +71,46 @@ class SshIoDispatcherTest {
         }
 
     @Test
+    fun `overflow runs both workers concurrently before the queue fills`() =
+        withSaturatedPool { dispatcher ->
+            // OCR #29 回归: core=0 + ArrayBlockingQueue 时 ThreadPoolExecutor 只在**队列满后**
+            // 才越过 core 加线程, 而溢出服务的正是长时间阻塞的中继任务 → 第二条线程永不创建。
+            // 两个任务各自先 countDown 再阻塞在 release 上: 单线程溢出下只有 1 个能进入 await,
+            // started 永远到不了 2 → 5s 内有界失败, 不是 sleep 赌时序。
+            val started = CountDownLatch(SshIoDispatcher.OVERFLOW_THREADS)
+            val release = CountDownLatch(1)
+            try {
+                val caller =
+                    Thread({
+                        repeat(SshIoDispatcher.OVERFLOW_THREADS) {
+                            dispatcher.dispatcher.dispatch(
+                                EmptyCoroutineContext,
+                                Runnable {
+                                    started.countDown()
+                                    release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                                },
+                            )
+                        }
+                    }, "tun-writer")
+                caller.start()
+                caller.join(TIMEOUT_SECONDS * MILLIS_PER_SECOND)
+                assertFalse("派发不得阻塞调用线程", caller.isAlive)
+                assertTrue(
+                    "两条溢出线程必须同时接活 (core=0 时第二次派发只会入队): ${dispatcher.diagnostics()}",
+                    started.await(5, TimeUnit.SECONDS),
+                )
+                assertEquals(SshIoDispatcher.OVERFLOW_THREADS.toLong(), dispatcher.overflowRunsTotal())
+                assertEquals(0L, dispatcher.overflowDroppedTotal())
+                assertTrue(
+                    "两条任务都在跑时队列必须是空的: ${dispatcher.diagnostics()}",
+                    dispatcher.diagnostics().contains("溢出队列 0/"),
+                )
+            } finally {
+                release.countDown()
+            }
+        }
+
+    @Test
     fun `saturated pool still runs a non-critical caller's task inline`() =
         withSaturatedPool { dispatcher ->
             val ranOn = AtomicReference<String>()

@@ -2,6 +2,7 @@ package cn.srv0.sshinjector.domain.vpn
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
@@ -256,6 +257,51 @@ class IpPacketParserTest {
         assertNull(IpPacketParser.parseIpv4Header(buffer(ByteArray(10)), target))
         assertNotNull(ok.srcIp)
         assertEquals(before + 1, IpPacketParser.staleAddressReads())
+    }
+
+    /**
+     * OCR #28: 解析失败后 [IpPacketParser.ParsedPacket] 的**全部可读状态**都必须被毒化,
+     * 而不只是"清缓存 + 置标志位"。旧实现里标志位只让哨兵 +1, `addressBytes` 仍从上一包遗留的
+     * buffer/offset/version 读出**上一包的地址** (以及旧的 protocol/payload 区间/low32),
+     * 与 `parseIpv4Header` 的 KDoc 承诺 "而不是静默返回上一个包的地址" 相反。
+     *
+     * 本用例钉住四点: ① src/dst 都不等于上一包; ② 每次读取仍计一次失效;
+     * ③ 公共字段归零; ④ 有效重解析后复用槽恢复正常 (毒化不是永久失效)。
+     */
+    @Test
+    fun `a failed parse poisons every readable field so a stale read cannot return the previous packet`() {
+        IpPacketParser.newFrame()
+        val target = IpPacketParser.newParseTarget()
+        val previousSrc = InetAddress.getByName("10.0.0.2")
+        val previousDst = InetAddress.getByName("192.168.1.1")
+        val ok = IpPacketParser.parseIpv4Header(buffer(ipv4With("10.0.0.2", "192.168.1.1")), target)!!
+        // 先物化进缓存: 下面的断言必须同时证明"缓存被清"与"旧字节已不可读"
+        assertArrayEquals(previousSrc.address, ok.srcIp.address)
+        assertArrayEquals(previousDst.address, ok.dstIp.address)
+        val before = IpPacketParser.staleAddressReads()
+
+        assertNull(IpPacketParser.parseIpv4Header(buffer(ByteArray(10)), target))
+
+        assertNotEquals(previousSrc, ok.srcIp)
+        assertEquals(before + 1, IpPacketParser.staleAddressReads())
+        assertNotEquals(previousDst, ok.dstIp)
+        assertEquals(before + 2, IpPacketParser.staleAddressReads())
+
+        // 公共字段同样不得再描述上一包
+        assertEquals(0, ok.protocol)
+        assertEquals(0, ok.payloadStart)
+        assertEquals(0, ok.payloadLength)
+        assertEquals(0L, ok.srcLow)
+        assertEquals(0L, ok.dstLow)
+
+        // 有效重解析后复用槽恢复正常, 且不再产生失效计数
+        val next = IpPacketParser.parseIpv4Header(buffer(ipv4With("10.0.0.9", "192.168.1.9")), target)!!
+        assertSame(target, next)
+        assertArrayEquals(InetAddress.getByName("10.0.0.9").address, next.srcIp.address)
+        assertArrayEquals(InetAddress.getByName("192.168.1.9").address, next.dstIp.address)
+        assertEquals(0x0A000009L, next.srcLow)
+        assertEquals(0xC0A80109L, next.dstLow)
+        assertEquals(before + 2, IpPacketParser.staleAddressReads())
     }
 
     /** 粘连包逐个解析进同一个目标: 每个包的结果只属于它自己 (与 drainPackets 的步进一致)。 */

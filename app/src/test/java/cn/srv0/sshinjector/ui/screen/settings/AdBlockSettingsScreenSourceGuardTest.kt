@@ -93,9 +93,20 @@ class AdBlockSettingsScreenSourceGuardTest {
             writes.size,
         )
         assertEquals(
-            "清除必须由 block() 的成功返回值把关: 需要恰好一处 `if (block()) _saveFailed.value = false`",
+            "清除必须由 block() 的成功返回值与启动票据共同把关: " +
+                "需要恰好一处 `if (block() && ticket == writeSequence) _saveFailed.value = false`",
             1,
-            Regex("if\\s*\\(block\\(\\)\\)\\s*_saveFailed\\.value\\s*=\\s*false").findAll(viewModel).count(),
+            Regex("if\\s*\\(block\\(\\)\\s*&&\\s*ticket\\s*==\\s*writeSequence\\)\\s*_saveFailed\\.value\\s*=\\s*false")
+                .findAll(viewModel)
+                .count(),
+        )
+        assertEquals(
+            "置位失败标志必须同样由启动票据把关 (旧写不得覆盖最新写): " +
+                "需要恰好一处 `if (ticket == writeSequence) _saveFailed.value = true`",
+            1,
+            Regex("if\\s*\\(ticket\\s*==\\s*writeSequence\\)\\s*_saveFailed\\.value\\s*=\\s*true")
+                .findAll(viewModel)
+                .count(),
         )
         assertEquals("置位失败标志只能有一处", 1, flagWrites.size)
 

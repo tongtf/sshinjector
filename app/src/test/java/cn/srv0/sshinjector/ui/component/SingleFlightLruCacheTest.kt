@@ -16,6 +16,8 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -163,6 +165,16 @@ class SingleFlightLruCacheTest {
     }
 
     @Test
+    fun `non positive entry weight is rejected`() {
+        val zero = SingleFlightLruCache<String, String>(maxWeight = 4) { _, _ -> 0 }
+        assertThrows(IllegalArgumentException::class.java) { zero.put("a", "A") }
+        val negative = SingleFlightLruCache<String, String>(maxWeight = 4) { _, _ -> -1 }
+        assertThrows(IllegalArgumentException::class.java) { negative.put("a", "A") }
+        assertEquals("被拒绝的写入不得留下条目", 0, zero.size)
+        assertEquals(0, zero.weight)
+    }
+
+    @Test
     fun `cache hit never invokes the loader`() =
         runBlocking {
             val cache = SingleFlightLruCache<String, String>(maxWeight = 4)
@@ -213,6 +225,59 @@ class SingleFlightLruCacheTest {
                 values.forEach { assertSame(shared, it) }
                 assertSame(shared, cache.get("k"))
             }
+        }
+
+    /**
+     * 上一个队长恰好在我们的 `get` 未命中与 `putIfAbsent` 之间跑完 (put + complete + remove) 时,
+     * 新队长必须复查缓存而不是把同一 key 再加载一遍。用 [GatedHashKey] 把这个窗口停在确定的
+     * 位置, 不靠 sleep 赌时序。
+     */
+    @Test
+    fun `leader that wins the in-flight slot after a completed load reuses the cached value`() =
+        runBlocking {
+            val cache = SingleFlightLruCache<GatedHashKey, String>(maxWeight = 4)
+            val key = GatedHashKey("k")
+            val loads = AtomicInteger()
+            val shared = "v" + System.nanoTime()
+            val victimResult = CompletableDeferred<String?>()
+            val victim =
+                Thread {
+                    key.victim = Thread.currentThread()
+                    runBlocking {
+                        victimResult.complete(
+                            cache.getOrLoad(key) {
+                                loads.incrementAndGet()
+                                "unexpected second load"
+                            },
+                        )
+                    }
+                }
+            victim.start()
+            try {
+                assertTrue(
+                    "A 必须已走过 get 未命中并卡在 inFlight 查找",
+                    key.gateEntered.await(TEST_TIMEOUT_MS, TimeUnit.MILLISECONDS),
+                )
+                // B = 上一任队长, 在这个窗口里完整跑完: loader → put → complete → remove。
+                assertEquals(
+                    shared,
+                    cache.getOrLoad(key) {
+                        loads.incrementAndGet()
+                        shared
+                    },
+                )
+                key.gateRelease.countDown()
+                assertEquals(
+                    "成为队长后必须复查缓存并复用",
+                    shared,
+                    withTimeout(TEST_TIMEOUT_MS) { victimResult.await() },
+                )
+                assertEquals("同一 key 只允许一次加载", 1, loads.get())
+            } finally {
+                key.gateRelease.countDown()
+                victim.join(TEST_TIMEOUT_MS)
+            }
+            assertTrue("闸门放行后线程必须结束", !victim.isAlive)
         }
 
     @Test
@@ -483,3 +548,32 @@ class SingleFlightLruCacheTest {
         const val TEST_TIMEOUT_MS = 10_000L
     }
 }
+
+/**
+ * 只在 [victim] 线程的第 2 次 [hashCode] 调用上阻塞的 key。
+ *
+ * `getOrLoad` 先 `get(key)` (第 1 次 hash), 再 `inFlight[key]` (第 2 次): 卡在这里就把
+ * "缓存未命中已发生、putIfAbsent 尚未执行" 这个窗口确定性地交到测试手里。
+ */
+private class GatedHashKey(
+    private val name: String,
+) {
+    @Volatile
+    var victim: Thread? = null
+
+    private val victimHashes = AtomicInteger()
+    val gateEntered = CountDownLatch(1)
+    val gateRelease = CountDownLatch(1)
+
+    override fun hashCode(): Int {
+        if (Thread.currentThread() === victim && victimHashes.incrementAndGet() == 2) {
+            gateEntered.countDown()
+            check(gateRelease.await(GATE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) { "闸门等待超时" }
+        }
+        return name.hashCode()
+    }
+
+    override fun equals(other: Any?): Boolean = other is GatedHashKey && other.name == name
+}
+
+private const val GATE_TIMEOUT_MS = 10_000L

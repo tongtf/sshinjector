@@ -19,6 +19,10 @@ import org.junit.Test
 import java.io.File
 import java.io.FileOutputStream
 import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * DNS 投递代际的**出口身份**接线 (Option B,
@@ -351,6 +355,127 @@ class DnsDeliveryGenerationTest {
         )
     }
 
+    // ------------------------------------------- queued bypass task (OCR finding 7)
+
+    /**
+     * OCR 7: 有界池里排队的任务可能很晚才启动。排队期间会话切换后, 旧任务若照常执行,
+     * 会开 socket、发查询、等满 5s, 最后只换来标签闸的拒绝和一条误导性的 WARNING。
+     *
+     * 确定性 (无 sleep): 两条闩锁任务占满 2 条线程 → forward 的任务进 FIFO 队列 →
+     * `resetSessionState()` 推进代际并换出口 → 只放行**一条**线程, 它按 FIFO 先跑旧任务、
+     * 再跑哨兵; 哨兵完成即证明旧任务已结束。若旧任务照常执行, 它会先在 protect 回调留下
+     * 记录 (再等 5s), 断言据此失败。
+     */
+    @Test
+    fun `a queued bypass task is skipped when the DNS generation changed`() {
+        val dns = DnsInterceptor()
+        dns.resetSessionState()
+        val protectCalls = AtomicInteger()
+        val controller = fixture.newController(dnsInterceptor = dns)
+        val stream = FileOutputStream(tempFile())
+        val routing = controller.dnsBypassForwarder
+        val bothBlocked = CountDownLatch(2)
+        val firstBlock = CountDownLatch(1)
+        val secondBlock = CountDownLatch(1)
+        try {
+            controller.protectDatagramChannel = { _ ->
+                protectCalls.incrementAndGet()
+                true
+            }
+            routing.submitDnsBypassTask {
+                bothBlocked.countDown()
+                firstBlock.await(AWAIT_SECONDS, TimeUnit.SECONDS)
+            }
+            routing.submitDnsBypassTask {
+                bothBlocked.countDown()
+                secondBlock.await(AWAIT_SECONDS, TimeUnit.SECONDS)
+            }
+            assertTrue("两条池线程必须已被占住", bothBlocked.await(AWAIT_SECONDS, TimeUnit.SECONDS))
+
+            // 旧代际下进入旁路: 任务排队, 期间会话切换 (带回程写出口, 与生产同形)
+            routing.forward(dnsQueryPacket(), InetAddress.getByName("127.0.0.1"), 4) { data, tag ->
+                controller.writeBypassDnsResponseTagged(data, tag)
+            }
+            dns.resetSessionState()
+            controller.outputStream = stream
+            controller.startTunWriter()
+            val writer = controller.tunWriter!!
+
+            val sentinel = CountDownLatch(1)
+            routing.submitDnsBypassTask { sentinel.countDown() }
+            firstBlock.countDown() // 只放一条线程: FIFO → 旧任务 → 哨兵
+            try {
+                assertTrue(
+                    "旧任务必须先在哨兵之前结束 (否则它仍会开 socket/等 5s)",
+                    sentinel.await(AWAIT_SECONDS, TimeUnit.SECONDS),
+                )
+            } finally {
+                secondBlock.countDown()
+            }
+
+            assertEquals("代际已变: 不得再开 socket / 调用 protect", 0, protectCalls.get())
+            assertEquals("代际已变: 不得进入标签闸", 0L, writer.tagRejectedForTest())
+            assertFalse(
+                "不得产生误导性的代际不符 WARNING: ${AppLogHub.logFlow.replayCache}",
+                AppLogHub.logFlow.replayCache.any { it.message.contains("DNS 应答代际不符") },
+            )
+        } finally {
+            firstBlock.countDown()
+            secondBlock.countDown()
+            controller.closeTunWriter()
+            stream.close()
+        }
+    }
+
+    /**
+     * 对照: 代际没变时任务必须照常执行 (排队复查不能把正常查询也跳过)。
+     *
+     * 本机无法在 53 端口起假 DNS 服务 (特权端口), 所以用 protect 回调作为"已经开 socket"的
+     * 观测点; 回调随后关掉 socket, 让发送/等待立即结束而不是空等 5s。哨兵保证任务 (含收尾
+     * 日志) 在用例返回前结束, 不把异步尾巴留给下一个用例。
+     */
+    @Test
+    fun `a bypass task whose generation still matches runs`() {
+        val dns = DnsInterceptor()
+        dns.resetSessionState()
+        val controller = fixture.newController(dnsInterceptor = dns)
+        val routing = controller.dnsBypassForwarder
+        val protectEntered = CountDownLatch(1)
+        val releaseProtect = CountDownLatch(1)
+        val protectCalls = AtomicInteger()
+        val holder = CountDownLatch(1)
+        val holderStarted = CountDownLatch(1)
+        try {
+            routing.submitDnsBypassTask {
+                holderStarted.countDown()
+                holder.await(AWAIT_SECONDS, TimeUnit.SECONDS)
+            }
+            assertTrue("占位任务必须先跑起来", holderStarted.await(AWAIT_SECONDS, TimeUnit.SECONDS))
+            controller.protectDatagramChannel = { socket ->
+                protectCalls.incrementAndGet()
+                protectEntered.countDown()
+                releaseProtect.await(AWAIT_SECONDS, TimeUnit.SECONDS)
+                socket.close() // 本机无法监听 53: 关 socket 让发送/等待立即结束
+                true
+            }
+            routing.forward(dnsQueryPacket(), InetAddress.getByName("127.0.0.1"), 4)
+            assertTrue(
+                "代际未变: 任务必须真正执行 (走到开 socket/protect)",
+                protectEntered.await(AWAIT_SECONDS, TimeUnit.SECONDS),
+            )
+            assertEquals("protect 只能被调用一次", 1, protectCalls.get())
+
+            // 另一条线程被 holder 占住 → 哨兵必然排在 forward 任务之后 (FIFO)。
+            val sentinel = CountDownLatch(1)
+            routing.submitDnsBypassTask { sentinel.countDown() }
+            releaseProtect.countDown()
+            assertTrue("任务必须完整结束", sentinel.await(AWAIT_SECONDS, TimeUnit.SECONDS))
+        } finally {
+            releaseProtect.countDown()
+            holder.countDown()
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private fun dnsResponse(generation: Long): DnsInterceptor.DnsResponse =
@@ -361,6 +486,33 @@ class DnsDeliveryGenerationTest {
             data = ByteArray(0),
             generation = generation,
         )
+
+    /**
+     * 最小 IPv4/UDP:53 DNS 查询包 (源 10.0.0.1:40000 → 127.0.0.1:53)。
+     *
+     * 内容不是断言目标: 新用例只关心任务有没有走到"开 socket", 载荷只要长度/偏移合法即可。
+     */
+    private fun dnsQueryPacket(): ByteBuffer {
+        val payload = byteArrayOf(0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0)
+        val packet = ByteArray(IPV4_HEADER_LEN + UDP_HEADER_LEN + payload.size)
+        packet[0] = 0x45
+        packet[2] = (packet.size shr 8).toByte()
+        packet[3] = packet.size.toByte()
+        packet[8] = 64
+        packet[9] = 17
+        packet[12] = 10
+        packet[15] = 1
+        packet[16] = 127
+        packet[19] = 1
+        packet[20] = (40000 shr 8).toByte()
+        packet[21] = 40000.toByte()
+        packet[23] = 53
+        val udpLength = UDP_HEADER_LEN + payload.size
+        packet[24] = (udpLength shr 8).toByte()
+        packet[25] = udpLength.toByte()
+        payload.copyInto(packet, IPV4_HEADER_LEN + UDP_HEADER_LEN)
+        return ByteBuffer.wrap(packet)
+    }
 
     private fun tempFile(): File = File.createTempFile("dns-delivery-generation", ".bin").also { tempFiles += it }
 
@@ -427,5 +579,10 @@ class DnsDeliveryGenerationTest {
         const val VPN_TUN_IO = "src/main/java/cn/srv0/sshinjector/domain/usecase/VpnTunIo.kt"
         const val VPN_PACKET_ROUTING = "src/main/java/cn/srv0/sshinjector/domain/usecase/VpnPacketRouting.kt"
         const val WRITE_DNS_SIGNATURE = "private fun VpnController.writeDnsResponse("
+
+        /** 有界等待: 失败时最多等这么久, 不会挂住测试。 */
+        const val AWAIT_SECONDS = 10L
+        const val IPV4_HEADER_LEN = 20
+        const val UDP_HEADER_LEN = 8
     }
 }

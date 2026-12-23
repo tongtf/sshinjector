@@ -10,8 +10,9 @@ import org.junit.Test
  * - **scheme 大小写不敏感**: `URI.scheme` 保留原始大小写 (`HTTP://host` → `"HTTP"`), 校验器用
  *   `equals(..., ignoreCase = true)` 比较 `http`/`https`, 所以 `HTTP://host` / `Https://host` 都接受
  *   (与 `ConnectivityProber.parseEndpoint` 的 `lowercase()` 判据一致);
- * - **端口范围不校验**: `:0` / `:99999` 都算合法, 真正连接时由 socket 层 (`InetSocketAddress`)
- *   报错;
+ * - **端口范围校验**: 缺省端口 (`URI.port == -1`) 合法, 显式端口必须落在 `0..65535`;
+ *   `:65536` / `:99999` 被拒 —— 探测路径把端口装进 SOCKS5 CONNECT 的两个字节,
+ *   越界会静默截断成另一个端口 (65536 → 0), 而不是在 socket 层报错;
  * - **非 ASCII (Unicode/IDN) 主机名被拒**: URI 能解析, 但 `getHost()` 对这类宿主名返回 `null`;
  *   用户必须输入 punycode (`xn--`) 形式;
  * - **端口非数字 (`:abc`) 不抛异常**: URI 照样构造成功, 只是 `host` 变成 `null`, 同样被拒;
@@ -51,11 +52,13 @@ class ProbeUrlValidatorTest {
     }
 
     @Test
-    fun `does not validate port range so out of range ports pass here`() {
-        // 端口 0..65535 的约束属于 socket 层 (InetSocketAddress), 实际连接时才报错;
-        // 校验器只要求 URI 可解析, 所以这两个值在这里都是 true。
+    fun `validates port range because the probe packs it into two socks bytes`() {
+        // 0..65535 是 SOCKS5 CONNECT 端口字段的全部取值空间; 缺省端口 (URI.port == -1)
+        // 走 scheme 默认值。0 仍在范围内 (能否连上是服务端语义, 不是截断),
+        // 99999 截断后是 34463 → 必须拒绝。
+        assertValid("http://probe.example")
         assertValid("http://probe.example:0/")
-        assertValid("http://probe.example:99999/")
+        assertInvalid("http://probe.example:99999/")
     }
 
     @Test
@@ -119,10 +122,11 @@ class ProbeUrlValidatorTest {
     }
 
     @Test
-    fun `accepts 65536 because the port range belongs to the socket layer`() {
-        // u16 上界是 65535; 65536 仍被 URI 接受, InetSocketAddress 真正连接时才拒绝。
+    fun `accepts the u16 port boundary and rejects 65536`() {
+        // u16 上界是 65535; 65536 被 URI 接受, 但装进 SOCKS5 两字节后是 0
+        // → 连到错误端口, 必须拒绝。
         assertValid("http://probe.example:65535/")
-        assertValid("http://probe.example:65536/path")
+        assertInvalid("http://probe.example:65536/path")
         assertInvalid("http://probe.example:8o80/")
         // 负数端口另说: URI 解析 authority 时 getHost() 直接为 null → 按 host 规则被拒, 不是端口范围检查。
         assertInvalid("http://probe.example:-1/")

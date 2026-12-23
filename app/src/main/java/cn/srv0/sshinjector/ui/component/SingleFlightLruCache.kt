@@ -22,7 +22,8 @@ import java.util.concurrent.ConcurrentHashMap
  * - loader 抛异常 → 队长上抛, 等待者收到同一异常; 不缓存, 在途条目被移除, 后续调用可重试。
  * - 队长被取消 → 等待者得到 null (不继承取消), 队长自己继续抛取消; 不缓存。
  *
- * 约束: [sizeOf] 必须纯、廉价、返回非负值, 且不得回调本缓存; loader 不得对同一 key 再次调用
+ * 约束: [sizeOf] 必须纯、廉价、返回**正值** (≥ 1: 0 权重条目不占预算、永远轮不到淘汰 =
+ * 条目无界增长, [put] 会直接拒绝), 且不得回调本缓存; loader 不得对同一 key 再次调用
  * [getOrLoad] (队长会等自己的结果, 永不返回)。
  *
  * 所有公开成员都线程安全, 可从任意线程/协程调用。
@@ -35,7 +36,7 @@ internal class SingleFlightLruCache<K : Any, V : Any>(
         require(maxWeight > 0) { "maxWeight 必须为正数: $maxWeight" }
     }
 
-    /** 条目 + 写入时算好的权重: [sizeOf] 只在写入时调用一次, 淘汰路径不再回调调用方代码。 */
+    /** 条目 + 写入时算好的权重 (恒 ≥ 1): [sizeOf] 只在写入时调用一次, 淘汰路径不再回调调用方代码。 */
     private data class Entry<V>(
         val value: V,
         val weight: Int,
@@ -68,7 +69,7 @@ internal class SingleFlightLruCache<K : Any, V : Any>(
         value: V,
     ) {
         val entryWeight = sizeOf(key, value)
-        require(entryWeight >= 0) { "sizeOf 必须非负: $entryWeight ($key)" }
+        require(entryWeight >= 1) { "sizeOf 必须为正数: $entryWeight ($key)" }
         synchronized(lock) {
             val previous = entries.put(key, Entry(value, entryWeight))
             if (previous != null) currentWeight -= previous.weight
@@ -114,6 +115,16 @@ internal class SingleFlightLruCache<K : Any, V : Any>(
             if (running != null) return running.await()
             val deferred = CompletableDeferred<V?>()
             if (inFlight.putIfAbsent(key, deferred) != null) continue
+            // 成为队长后必须复查缓存: 上一个队长可能恰好在我们的 get 未命中与 putIfAbsent
+            // 之间完成了 put + complete + remove, 不复查就会把已缓存的 key 再加载一遍。
+            val raced = get(key)
+            if (raced != null) {
+                // 与 runLoad 同序 (先广播再摘除): 这个窗口里可能已有等待者挂到我们的
+                // deferred 上, 先摘除会让它们永远等不到结果。
+                deferred.complete(raced)
+                inFlight.remove(key, deferred)
+                return raced
+            }
             return runLoad(key, deferred, loader)
         }
     }

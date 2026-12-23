@@ -37,14 +37,9 @@ class BootReceiver : BroadcastReceiver() {
                     val autoConnect = settings.autoConnect.first()
                     if (autoConnect) {
                         val storedId = lastServerStore.lastServerId.first()
-                        // 只有可能是真实 id 时才查库; null/非正数由策略直接给出 NoOp/Clear, 无需读取。
-                        val existingIds =
-                            if (storedId != null && storedId > 0) {
-                                serverIds(context)
-                            } else {
-                                emptySet()
-                            }
-                        when (val resolution = resolveLastServerId(storedId, existingIds)) {
+                        // 只判存在性: 正数 id 单查一次 getServerById; null/非正数由策略直接给出
+                        // NoOp/Clear, 不查库。
+                        when (val resolution = resolveLastServerById(storedId, serverStore(context))) {
                             is LastServerResolution.Keep ->
                                 startConnectService(context, resolution.id)
                             is LastServerResolution.Clear -> {
@@ -75,13 +70,11 @@ class BootReceiver : BroadcastReceiver() {
         }
     }
 
-    /** 当前服务器 id 集合 (boot 只在 IO 协程里读一次)。 */
-    private suspend fun serverIds(context: Context): Set<Long> =
+    /** 领域端口入口 (boot 只在 IO 协程里取用; Hilt 入口点本身不触发数据库初始化)。 */
+    private fun serverStore(context: Context): ServerStore =
         EntryPointAccessors
             .fromApplication(context.applicationContext, BootAutoConnectEntryPoint::class.java)
             .serverStore()
-            .getAllServers()
-            .mapTo(mutableSetOf()) { it.id }
 
     /** 启动连接服务; 系统限制后台启动前台服务时降级为日志提示。 */
     private fun startConnectService(
@@ -119,4 +112,20 @@ class BootReceiver : BroadcastReceiver() {
 @InstallIn(SingletonComponent::class)
 interface BootAutoConnectEntryPoint {
     fun serverStore(): ServerStore
+}
+
+/**
+ * 开机自启前的存在性校验: 只对正数 [storedId] 查一次 [ServerStore.getServerById], 不读全表。
+ *
+ * 旧实现取全部服务器 id 建集合只为判一个 id 是否存在, 而 `getAllServers` 对每一行都要做
+ * 一次 Keystore 解密。语义与 [resolveLastServerId] 完全一致: 只判存在性 (id 被新服务器
+ * 复用照样 Keep), null/非正数不查库。
+ */
+internal suspend fun resolveLastServerById(
+    storedId: Long?,
+    serverStore: ServerStore,
+): LastServerResolution {
+    if (storedId == null || storedId <= 0L) return resolveLastServerId(storedId, emptySet())
+    val existingIds = if (serverStore.getServerById(storedId) != null) setOf(storedId) else emptySet()
+    return resolveLastServerId(storedId, existingIds)
 }

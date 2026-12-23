@@ -5,6 +5,7 @@ import cn.srv0.sshinjector.domain.obs.AppMetrics
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -27,7 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * `RejectedExecutionException` 冒到 `processDnsQuery` 被记成 ERROR 时 pending 仍留到 30s 超时。
  *
  * 新实现: 队列上限 [DnsInterceptor.PROBE_QUEUE_CAPACITY]; 拒绝时计数 + 一条节流 WARNING
- * (静态键) + 整体结算在途查询 (摘除 pending + SERVFAIL, 见 `DnsInterceptor.onProbeTaskRejected`)。
+ * (静态键) + 只结算被拒查询 ([DnsInterceptor.ProbeTask] 携带 queryId, 见
+ * `DnsInterceptor.onProbeTaskRejected`); 认不出被拒任务时退回整体结算。
  *
  * 全部确定性: 闩锁同步 + 有界等待, 无 sleep。
  */
@@ -82,8 +84,8 @@ class DnsProbeExecutorTest {
         assertEquals("拒绝必须计数", 1L, dns.rejectedProbeTaskCount())
         assertEquals("被拒任务不得入队", DnsInterceptor.PROBE_QUEUE_CAPACITY, dns.executor.queue.size)
 
-        // 文档化策略: 整体结算在途查询 (摘除 + SERVFAIL) —— 处理器拿不到被拒任务的 queryId,
-        // 整体结算保证被拒的那条一定在内。
+        // 回退策略 (任务不带 queryId 时): 整体结算在途查询 (摘除 + SERVFAIL) ——
+        // 处理器认不出被拒者, 整体结算保证被拒的那条一定在内。
         pendings.forEach { assertNull("pending 必须被摘除 (queryId=${it.queryId})", dns.pendingQueries[it.queryId]) }
         val served = drainResponses(dns)
         assertEquals("每条被结算的查询各回一条应答", pendings.size, served.size)
@@ -105,6 +107,89 @@ class DnsProbeExecutorTest {
         dns.executor.execute { ranAfterRelease.countDown() }
         assertTrue("释放后新任务必须被执行", ranAfterRelease.await(10, TimeUnit.SECONDS))
         assertFalse("被拒任务永远不得执行", rejectedRan.get())
+    }
+
+    @Test
+    fun `rejecting a probe task settles only its own query and leaves the rest pending`() {
+        val dns = newInterceptor()
+        val release = CountDownLatch(1)
+        val running = CountDownLatch(2)
+        val finished = CountDownLatch(2 + DnsInterceptor.PROBE_QUEUE_CAPACITY)
+        val rejected = seedPending(dns, queryId = 100, originalId = 200)
+        val other = seedPending(dns, queryId = 101, originalId = 201)
+        try {
+            repeat(2) { dns.executor.execute(GatedTask(running, release, finished)) }
+            assertTrue("两条探测线程必须都进入运行态", running.await(10, TimeUnit.SECONDS))
+            repeat(DnsInterceptor.PROBE_QUEUE_CAPACITY) { dns.executor.execute(GatedTask(null, release, finished)) }
+
+            // 队列满 → 拒绝。被拒任务带 queryId: 只中止它自己, 其余在途查询不受影响。
+            val startedAt = System.nanoTime()
+            dns.executor.execute(DnsInterceptor.ProbeTask(rejected.queryId) {})
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+            assertTrue("拒绝不得阻塞提交线程 (实测 ${elapsedMs}ms)", elapsedMs < 5_000)
+            assertEquals("拒绝必须计数", 1L, dns.rejectedProbeTaskCount())
+            assertNull("被拒查询必须在拒绝当时结算", dns.pendingQueries[rejected.queryId])
+            assertNotNull("运行中的查询不得被误杀", dns.pendingQueries[other.queryId])
+
+            val served = drainResponses(dns)
+            assertEquals("只允许被拒查询的一条应答", 1, served.size)
+            assertEquals("应答必须带被拒查询的原 ID", rejected.originalQueryId, Message(served.single().data).header.id)
+            assertEquals("被拒查询必须回 SERVFAIL", Rcode.SERVFAIL, Message(served.single().data).header.rcode)
+
+            release.countDown()
+            assertTrue("排队任务必须在释放后全部结束", finished.await(10, TimeUnit.SECONDS))
+            assertEquals("释放后其它查询仍未被结算", other.queryId, dns.pendingQueries.keys.single())
+
+            // 释放后再跑一条指向已结算 queryId 的任务: 生产 body 找不到 pending → 直接 no-op。
+            val noOpRan = CountDownLatch(1)
+            dns.executor.execute(
+                DnsInterceptor.ProbeTask(rejected.queryId) {
+                    if (dns.pendingQueries[rejected.queryId] == null) noOpRan.countDown()
+                },
+            )
+            assertTrue("已结算查询的后续任务必须能空转退出", noOpRan.await(10, TimeUnit.SECONDS))
+            assertTrue("不得补发第二条应答", drainResponses(dns).isEmpty())
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun `production submission path hands a ProbeTask to the rejection handler`() {
+        val dns = newInterceptor()
+        val release = CountDownLatch(1)
+        val running = CountDownLatch(2)
+        val finished = CountDownLatch(2 + DnsInterceptor.PROBE_QUEUE_CAPACITY)
+        val rejected = seedPending(dns, queryId = 100, originalId = 200)
+        val other = seedPending(dns, queryId = 101, originalId = 201)
+        try {
+            repeat(2) { dns.executor.execute(GatedTask(running, release, finished)) }
+            assertTrue("两条探测线程必须都进入运行态", running.await(10, TimeUnit.SECONDS))
+            repeat(DnsInterceptor.PROBE_QUEUE_CAPACITY) { dns.executor.execute(GatedTask(null, release, finished)) }
+
+            // 真实提交点 (DnsSystemResolver.sendDnsOverProtectedSocket): 队列满时必须在调用
+            // 线程上同步返回, 且处理器认得出被拒的 queryId (execute(ProbeTask), 不是 submit
+            // 包出的 FutureTask) → 只结算这一条。旧实现 (submit) 会整体结算, 下面断言全失败。
+            val query =
+                Message.newQuery(Record.newRecord(Name.fromString("rejected.example."), Type.A, DClass.IN))
+            val startedAt = System.nanoTime()
+            dns.sendDnsOverProtectedSocket(query.toWire(), rejected.queryId)
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+            assertTrue("拒绝不得阻塞提交线程 (实测 ${elapsedMs}ms)", elapsedMs < 5_000)
+            assertEquals("拒绝必须计数", 1L, dns.rejectedProbeTaskCount())
+            assertNull("被拒查询必须在拒绝当时结算", dns.pendingQueries[rejected.queryId])
+            assertNotNull("其它在途查询不得被误杀 (submit 提交时这里必然失败)", dns.pendingQueries[other.queryId])
+
+            val served = drainResponses(dns)
+            assertEquals("只允许被拒查询的一条应答", 1, served.size)
+            assertEquals("应答必须带被拒查询的原 ID", rejected.originalQueryId, Message(served.single().data).header.id)
+            assertEquals("被拒查询必须回 SERVFAIL", Rcode.SERVFAIL, Message(served.single().data).header.rcode)
+        } finally {
+            release.countDown()
+            finished.await(10, TimeUnit.SECONDS)
+        }
     }
 
     @Test

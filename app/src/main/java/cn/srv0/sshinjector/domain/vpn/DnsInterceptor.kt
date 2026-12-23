@@ -59,10 +59,9 @@ class DnsInterceptor
             internal const val FAKE_IPV6_MAX = 0xFFFF
 
             /**
-             * 假 IP 分配锁: "取号 → 写两张映射表" 必须是一个原子操作, 否则并发查询同一域名
-             * 会各分配一张假 IP (客户端拿到一张, CONNECT 反查却命中另一张 → 串号),
-             * 并发触发池耗尽重建时也会互相踩踏 (重建后各自 retry 会重复取号)。
-             * 计数器仍是 AtomicInteger, 但 incrementAndGet 与 put 的复合操作靠本锁串行。
+             * 假 IP 分配锁: "取号 → 写两张映射表" 必须原子, 否则并发查询同一域名会各分配一张
+             * 假 IP (客户端拿一张, CONNECT 反查命中另一张 → 串号), 池耗尽重建时也会重复取号。
+             * 计数器仍是 AtomicInteger, 复合操作靠本锁串行。
              */
             internal val fakeIpAllocLock = Any()
 
@@ -80,13 +79,10 @@ class DnsInterceptor
             internal const val CLEANUP_INTERVAL_SECONDS = 30L
 
             /**
-             * 进程级共享的 30s 维护调度器 (单 daemon 线程 `dns-cleanup`)。
-             *
-             * 生命周期 = 进程, **刻意永不 shutdown**: 维护任务只做内存操作, 进程存活期间随时
-             * 可能再排; 每实例各建一个调度器会让线程数随实例数线性增长 (旧实现如此, 测试里
-             * 直接 new 的实例每个都留一条常驻线程)。线程在首个任务提交时按需创建, 之后常驻。
-             * `removeOnCancelPolicy` 让 [DnsInterceptor.close] 的取消立即从队列摘除,
-             * 而不是留到下一个 30s 周期。
+             * 进程级共享的 30s 维护调度器 (单 daemon 线程 `dns-cleanup`, 生命周期 = 进程,
+             * **刻意永不 shutdown**): 维护只做内存操作, 进程存活期间随时可能再排; 每实例一个
+             * 调度器会让线程数随实例数线性增长 (旧实现)。`removeOnCancelPolicy` 让
+             * [DnsInterceptor.close] 的取消立即从队列摘除, 不等到下一个 30s 周期。
              */
             private val sharedCleanupScheduler: ScheduledExecutorService by lazy {
                 ScheduledThreadPoolExecutor(1) { r ->
@@ -231,7 +227,7 @@ class DnsInterceptor
                 TimeUnit.SECONDS,
                 ArrayBlockingQueue(PROBE_QUEUE_CAPACITY),
                 { r -> Thread(r, "dns-probe").apply { isDaemon = true } },
-                { _, _ -> onProbeTaskRejected() },
+                { task, _ -> onProbeTaskRejected(task) },
             ).apply { allowCoreThreadTimeOut(true) }
 
         /** 探测池拒绝次数 (队列满); 诊断/测试经 [rejectedProbeTaskCount] 读取。 */
@@ -239,29 +235,38 @@ class DnsInterceptor
 
         internal fun rejectedProbeTaskCount(): Long = rejectedProbeTasks.get()
 
+        /** 携带 queryId 的探测任务: 拒绝处理器只凭它精确中止被拒查询, 见 [onProbeTaskRejected]。 */
+        internal class ProbeTask(
+            val queryId: Int,
+            private val body: () -> Unit,
+        ) : Runnable {
+            override fun run() = body()
+        }
+
         /**
          * 探测池拒绝策略 (在**提交线程**上同步执行, 可能就是 packetLoop)。
          *
-         * 三步, 全部只做内存操作, 不阻塞、不抛异常:
-         * 1. 计数 ([rejectedProbeTasks]);
-         * 2. 一条节流 WARNING (静态节流键: 文案里的累计数不能每条一个窗口);
-         * 3. 结算在途查询: 被拒任务是不透明的 Lambda/FutureTask, 处理器拿不到它的 queryId, 因此按
-         *    "池已饱和 ⇒ 队列里每条查询都排在 ≥2×[CONNECT_TIMEOUT] 之后"整体结算
-         *    ([abortPendingQuery] = 摘除 pending + SERVFAIL)。被拒的那条一定在内, 客户端立即重试;
-         *    排队任务随后因 pending 已摘除而空转退出, 积压自愈。
+         * 只做内存操作, 不阻塞、不抛异常: 计数 ([rejectedProbeTasks]) → 一条节流 WARNING
+         * (静态节流键) → 只中止**被拒的那条**查询 ([abortPendingQuery] = 摘除 pending + SERVFAIL)。
+         * 队列满只说明这一条进不了池, 2 条运行中的任务和队首仍可能在 [CONNECT_TIMEOUT] 内成功,
+         * 整体结算会把健康查询打成 SERVFAIL。queryId 随任务到达处理器 ([ProbeTask]);
+         * 认不出的任务 (匿名 lambda / `submit` 包出的 FutureTask) 退回保守整体结算 (提交点用 `execute(ProbeTask(...))`)。
          *
          * 旧行为 (AbortPolicy): RejectedExecutionException 冒到 `processDnsQuery` 被记成
          * "DNS 查询处理失败" ERROR, 而 pending 仍留到 30s 超时。
          */
-        private fun onProbeTaskRejected() {
+        private fun onProbeTaskRejected(task: Runnable) {
             val rejected = rejectedProbeTasks.incrementAndGet()
             VpnController.appLogThrottled(
-                "DNS 探测任务被拒 · 队列已满 (累计 $rejected) — 在途查询已回 SERVFAIL, 客户端可立即重试",
+                "DNS 探测任务被拒 · 队列已满 (累计 $rejected) — 被拒查询已回 SERVFAIL, 客户端可立即重试",
                 level = LogLevel.WARNING,
                 throttleKey = "DNS 探测任务被拒",
             )
-            for (queryId in pendingQueries.keys) {
+            val queryId = (task as? ProbeTask)?.queryId
+            if (queryId != null) {
                 abortPendingQuery(queryId, "探测队列饱和")
+            } else {
+                for (id in pendingQueries.keys) abortPendingQuery(id, "探测队列饱和")
             }
         }
 

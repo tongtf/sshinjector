@@ -73,7 +73,14 @@ internal fun VpnController.startExitReconciliation() {
                     tunnelManager
                         .exitsSnapshot()
                         .filter { it.id != ExitId.DEFAULT }
-                        .map { it.id }
+                        .map { it.id } +
+                        // 失败记录不持插件, 不在 exitsSnapshot 里, 但同样占着一条 Failed 快照:
+                        // 不并进来, 已删除服务器/出口的失败记录会一直挂到会话结束。
+                        // DEFAULT 必须排除: 主出口不在 proxy_exits 行里, 并进来会被每轮对账误收。
+                        tunnelManager
+                            .failedExitsSnapshot()
+                            .filter { it.id != ExitId.DEFAULT }
+                            .map { it.id }
                 val stale = staleExitIds(running, desired)
                 if (stale.isEmpty()) return@collect
                 stale.forEach { tunnelManager.stopExit(it) }
@@ -170,7 +177,19 @@ internal fun VpnController.reclaimDisabledExit(exitId: String) {
     launch {
         val deadline = System.currentTimeMillis() + EXIT_RECLAIM_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline) {
-            val exit = tunnelManager.exit(exitId) ?: return@launch
+            val exit = tunnelManager.exit(exitId)
+            if (exit == null) {
+                // 失败记录没有插件: exit() 看不到它。不在这里收口, 一条 Failed 会挂到会话结束。
+                if (tunnelManager.failedExitsSnapshot().none { it.id == exitId }) return@launch
+                if (routingTableStore.current().exits.any { it.name == exitId }) {
+                    addLog("出口 $exitId 已重新启用 · 取消回收", LogLevel.INFO)
+                    return@launch
+                }
+                // stopExit 对只有失败记录的 id 只摘记录、不碰插件 (插件在失败时已断开)
+                tunnelManager.stopExit(exitId)
+                addLog("出口 $exitId 失败记录已清理 (规则在下次连接生效)", LogLevel.INFO)
+                return@launch
+            }
             // 等待窗口内用户又启用了它 → 立刻放弃回收 (否则"启用"2s 后又被停掉,
             // 而且本会话不会再拉起, 用户看到的是"开关自己弹回去了")
             if (routingTableStore.current().exits.any { it.name == exitId }) {

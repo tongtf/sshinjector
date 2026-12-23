@@ -77,12 +77,15 @@ private const val TAG = TcpStateMachine.TAG
  * 落到已取消父任务上的协程体永远不执行。[rootJob] 永不取消, reset 之后仍能开新会话。
  */
 internal class TcpSessionScope {
+    /** 测试缝: 只影响之后 [rotate] 新建的 scope; 生产恒为 [Dispatchers.IO]。 */
+    @Volatile internal var dispatcher = Dispatchers.IO
+
     private val lock = Any()
     private val rootJob = SupervisorJob()
     private var generation = 0L
     private var currentJob: Job = SupervisorJob(rootJob)
 
-    @Volatile private var currentScope: CoroutineScope = CoroutineScope(Dispatchers.IO + currentJob)
+    @Volatile private var currentScope: CoroutineScope = CoroutineScope(dispatcher + currentJob)
 
     /** 当前会话的 scope; reset 之后的旧引用属于已取消的会话 (在其上 launch 是 no-op)。 */
     val scope: CoroutineScope get() = currentScope
@@ -113,7 +116,7 @@ internal class TcpSessionScope {
             generation++
             val previous = currentJob
             currentJob = SupervisorJob(rootJob)
-            currentScope = CoroutineScope(Dispatchers.IO + currentJob)
+            currentScope = CoroutineScope(dispatcher + currentJob)
             previous.cancel()
         }
     }
@@ -123,106 +126,108 @@ internal class TcpSessionScope {
  * 将 TCP SYN 转发到隧道插件建立连接
  * SOCKS5 优先：先回 SYN-ACK 再异步建 SSH 隧道，避免客户端超时
  *
- * **T-22 (已结案)**: 这条路径曾用 `Thread.sleep` 轮询 (SOCKS 握手 / finishConnect), 每个建连
- * 自旋期间钉住一条线程。真正的修法是让轮询**真挂起**: 三个轮询点 (`readSocksFully`/
- * `writeSocksFully`/`awaitLoopbackConnect`) 与旁路 `finishConnect` 全部改成 `delay`, 等待期间
- * **不持线程**。因此它**继续留在 `Dispatchers.IO`**: 普通协程池足够, `SshIoDispatcher` 只服务
- * "阻塞且不可挂起"的 JSch 读写 —— 别把本函数搬过去 (会把可挂起的代码塞进专用池).
+ * **T-22 (已结案)**: 轮询 (SOCKS 握手 / finishConnect) 已从 `Thread.sleep` 改为 `delay` (真挂起,
+ * 等待期间不持线程), 所以它**继续留在 `Dispatchers.IO`**: `SshIoDispatcher` 只服务"阻塞且不可
+ * 挂起"的 JSch 读写。别把本函数搬过去 (会把可挂起的代码塞进专用池), 也别把轮询改回自旋。
  */
 internal fun TcpStateMachine.forwardSynToTunnel(
     conn: TcpConnection,
     generation: Long = session.capture(),
 ) {
-    // 启动到捕获的那个会话: 中间发生过 reset 时句柄已过期 → launch 返回 null, 协程体不执行;
-    // 此时幂等收尾连接 (reset 的快照可能没看到它, notifyBrowser=false 与 reset 同口径)。
-    session.launch(generation) {
-        // 重试预算从这里起算 (含出口选择/uid 等待): 慢失败本来就不该换出口重试
-        val attemptStartedAt = System.currentTimeMillis()
-        try {
-            // F1: 排除路由/域名分流未命中 → 用户态直连 (包已进 TUN, 回注是黑洞, 只能本地直连)
-            // 分流决策每连接一条 (非每包): 0% 下载失败排查时用于确认下载主机是否绕过隧道
-            val bypass = bypassPredicate?.invoke(conn.dstIp, conn.dstPort) == true
-            if (IS_DEBUG) {
-                Log.d(TAG, "SYN conn=${conn.id} dst=${conn.dstIp.hostAddress}:${conn.dstPort} bypass=$bypass")
-            }
-            if (bypass) {
-                forwardThroughBypass(conn)
-                return@launch
-            }
-
-            // 多出口: 先按路由快照选出口 (关闭/未命中 → 主出口, 与改造前完全一致)。
-            // **必须在 bypass 之后**: 直连连接不该为 uid 等 50ms。
-            val choice = selectExit(conn)
-            if (choice == ExitChoice.Reject) {
-                // failover 关闭 + 命中的出口不可用: 按用户设置直接断开 (客户端自行重试)
-                VpnController.appLogThrottled(
-                    "出口不可用 · 已按设置直接断开 (failover 关闭) ${conn.dstIp.hostAddress}:${conn.dstPort}",
-                    level = LogLevel.WARNING,
-                    throttleKey = "出口不可用",
-                )
-                closeTcpConnection(conn.key, conn, graceful = false)
-                return@launch
-            }
-            val plugin =
-                if (choice is ExitChoice.Selected) {
-                    choice.plugin
-                } else {
-                    tunnelManager.getActiveOrFallback()
+    // 代际不符 (reset 先到) → launch 返回 null, 幂等收尾; 已受理但取消在启动之前的由完成回调兜底。
+    val job =
+        session.launch(generation) {
+            // 重试预算从这里起算 (含出口选择/uid 等待): 慢失败本来就不该换出口重试
+            val attemptStartedAt = System.currentTimeMillis()
+            try {
+                // F1: 排除路由/域名分流未命中 → 用户态直连 (包已进 TUN, 回注是黑洞, 只能本地直连)
+                // 分流决策每连接一条 (非每包): 0% 下载失败排查时用于确认下载主机是否绕过隧道
+                val bypass = bypassPredicate?.invoke(conn.dstIp, conn.dstPort) == true
+                if (IS_DEBUG) {
+                    Log.d(TAG, "SYN conn=${conn.id} dst=${conn.dstIp.hostAddress}:${conn.dstPort} bypass=$bypass")
                 }
-            if (plugin == null) {
-                // 插件由工厂按出口创建, 不再有"未连接实例"兜底; 正常只在隧道未就绪时出现
-                Log.e(TAG, "No active tunnel plugin for conn ${conn.id} (tunnel not ready?)")
-                VpnController.appLogThrottled(
-                    "隧道插件异常 · 无活动插件 (隧道未就绪?)",
-                    level = LogLevel.ERROR,
-                    throttleKey = "隧道插件异常",
-                )
-                closeTcpConnection(conn.key, conn)
-                return@launch
-            }
-            val socksPort = plugin.localSocksPort
-            if (socksPort > 0) {
-                val outcome = forwardThroughLocalSocks(conn, plugin, socksPort)
-                if (outcome != ForwardOutcome.ESTABLISHED) {
-                    // 出口侧在握手阶段就死了: SYN-ACK 还没发, 客户端仍在 SYN_SENT —— 天然的
-                    // 重试安全区, 换 default 再试一次 (只一次, 且仅限 EXIT_UNAVAILABLE)。
-                    val retried =
-                        outcome == ForwardOutcome.EXIT_UNAVAILABLE &&
-                            retryOnPrimaryIfAllowed(conn, attemptStartedAt)
-                    if (!retried) closeTcpConnection(conn.key, conn)
+                if (bypass) {
+                    forwardThroughBypass(conn)
                     return@launch
                 }
-            } else {
-                // 唯一插件 socks5 连接成功后 boundPort>0 恒成立; 走到这里 = 隧道未就绪/已拆除
-                Log.e(TAG, "Plugin ${plugin.id} has no local SOCKS port (tunnel not ready?)")
+
+                // 多出口: 先按路由快照选出口 (关闭/未命中 → 主出口, 与改造前完全一致)。
+                // **必须在 bypass 之后**: 直连连接不该为 uid 等 50ms。
+                val choice = selectExit(conn)
+                if (choice == ExitChoice.Reject) {
+                    // failover 关闭 + 命中的出口不可用: 按用户设置直接断开 (客户端自行重试)
+                    VpnController.appLogThrottled(
+                        "出口不可用 · 已按设置直接断开 (failover 关闭) ${conn.dstIp.hostAddress}:${conn.dstPort}",
+                        level = LogLevel.WARNING,
+                        throttleKey = "出口不可用",
+                    )
+                    closeTcpConnection(conn.key, conn, graceful = false)
+                    return@launch
+                }
+                val plugin =
+                    if (choice is ExitChoice.Selected) {
+                        choice.plugin
+                    } else {
+                        tunnelManager.getActiveOrFallback()
+                    }
+                if (plugin == null) {
+                    // 插件由工厂按出口创建, 不再有"未连接实例"兜底; 正常只在隧道未就绪时出现
+                    Log.e(TAG, "No active tunnel plugin for conn ${conn.id} (tunnel not ready?)")
+                    VpnController.appLogThrottled(
+                        "隧道插件异常 · 无活动插件 (隧道未就绪?)",
+                        level = LogLevel.ERROR,
+                        throttleKey = "隧道插件异常",
+                    )
+                    closeTcpConnection(conn.key, conn)
+                    return@launch
+                }
+                val socksPort = plugin.localSocksPort
+                if (socksPort > 0) {
+                    val outcome = forwardThroughLocalSocks(conn, plugin, socksPort)
+                    if (outcome != ForwardOutcome.ESTABLISHED) {
+                        // 出口侧在握手阶段就死了: SYN-ACK 还没发, 客户端仍在 SYN_SENT —— 天然的
+                        // 重试安全区, 换 default 再试一次 (只一次, 且仅限 EXIT_UNAVAILABLE)。
+                        val retried =
+                            outcome == ForwardOutcome.EXIT_UNAVAILABLE &&
+                                retryOnPrimaryIfAllowed(conn, attemptStartedAt)
+                        if (!retried) closeTcpConnection(conn.key, conn)
+                        return@launch
+                    }
+                } else {
+                    // 唯一插件 socks5 连接成功后 boundPort>0 恒成立; 走到这里 = 隧道未就绪/已拆除
+                    Log.e(TAG, "Plugin ${plugin.id} has no local SOCKS port (tunnel not ready?)")
+                    VpnController.appLogThrottled(
+                        "隧道插件异常 · ${plugin.id} 无本地 SOCKS 端口 (隧道未就绪?)",
+                        level = LogLevel.ERROR,
+                        throttleKey = "隧道插件异常",
+                    )
+                    val connKey = conn.key
+                    // F6: 收敛到 closeTcpConnection (内部发 RST + 移除条目, 允许同五元组重建)
+                    closeTcpConnection(connKey, conn)
+                }
+            } catch (e: CancellationException) {
+                // 会话 reset 会取消本协程: 取消不是转发失败, 不能记 ERROR / 累加错误计数。
+                // 但也不能假设 reset 已关过连接 (并发评审 3.4: 它的快照是弱一致的) —— 幂等收尾再上抛。
+                closeTcpConnection(conn.key, conn, notifyBrowser = false)
+                throw e
+            } catch (e: Exception) {
+                // 常开: 该异常 = 连接被 RST 秒断, 是"0% 下载失败"排查的关键现场
+                Log.e(TAG, "forwardSynToTunnel failed conn=${conn.id} dst=${conn.dstIp.hostAddress}:${conn.dstPort}", e)
                 VpnController.appLogThrottled(
-                    "隧道插件异常 · ${plugin.id} 无本地 SOCKS 端口 (隧道未就绪?)",
+                    "隧道转发失败 · ${conn.dstIp.hostAddress}:${conn.dstPort} — ${e.message}",
                     level = LogLevel.ERROR,
-                    throttleKey = "隧道插件异常",
+                    throttleKey = "隧道转发失败",
                 )
-                val connKey = conn.key
-                // F6: 收敛到 closeTcpConnection (内部发 RST + 移除条目, 允许同五元组重建)
-                closeTcpConnection(connKey, conn)
+                stats.addError()
+                closeTcpConnection(
+                    conn.key,
+                    conn,
+                )
             }
-        } catch (e: CancellationException) {
-            // 会话 reset 会取消本协程: 取消不是转发失败, 不能记 ERROR / 累加错误计数。
-            // 但也不能假设 reset 已关过连接 (并发评审 3.4: 它的快照是弱一致的) —— 幂等收尾再上抛。
-            closeTcpConnection(conn.key, conn, notifyBrowser = false)
-            throw e
-        } catch (e: Exception) {
-            // 常开: 该异常 = 连接被 RST 秒断, 是"0% 下载失败"排查的关键现场
-            Log.e(TAG, "forwardSynToTunnel failed conn=${conn.id} dst=${conn.dstIp.hostAddress}:${conn.dstPort}", e)
-            VpnController.appLogThrottled(
-                "隧道转发失败 · ${conn.dstIp.hostAddress}:${conn.dstPort} — ${e.message}",
-                level = LogLevel.ERROR,
-                throttleKey = "隧道转发失败",
-            )
-            stats.addError()
-            closeTcpConnection(
-                conn.key,
-                conn,
-            )
         }
+    // launch 返回 Job 只代表已受理 (取消在启动之前则协程体不执行, catch 也跑不到); `?:` 只接 launch 的 null。
+    job?.invokeOnCompletion { cause ->
+        if (cause is CancellationException) closeTcpConnection(conn.key, conn, notifyBrowser = false)
     } ?: closeTcpConnection(conn.key, conn, notifyBrowser = false)
 }
 
@@ -255,7 +260,6 @@ private suspend fun TcpStateMachine.forwardThroughBypass(conn: TcpConnection) {
             closeTcpConnection(connKey, conn)
             return
         }
-        // 非阻塞 connect + finishConnect 轮询 (SocketChannel 无带超时的阻塞 connect)
         // 非阻塞 connect + finishConnect 轮询 (SocketChannel 无带超时的阻塞 connect)。
         // T-22: 轮询用 `delay` 而不是 `Thread.sleep` —— 本函数跑在协程里, delay 会**真挂起**
         // (不占线程), Thread.sleep 则把 Dispatchers.IO 的一条线程钉在自旋上 (128 条时新连接全拒)。

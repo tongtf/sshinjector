@@ -279,12 +279,18 @@ class ServerProvisioner
             return null
         }
 
+        /**
+         * 单次远端命令。
+         *
+         * [hostKeys] 是必填参数 (无默认值): 每次 exec 都是一条新 SSH 会话, 它出示的主机密钥
+         * 必须进同一个折叠器。可空默认值会让新增调用点静默漏采, 所以由编译器强制传入。
+         */
         private suspend fun exec(
             login: LoginCredential,
             sudoPrefix: String?,
             command: String,
             stdin: ByteArray? = null,
-            hostKeys: HostKeyCollector? = null,
+            hostKeys: HostKeyCollector,
         ): ExecResult {
             val effective =
                 if (sudoPrefix.isNullOrEmpty()) {
@@ -329,8 +335,8 @@ class ServerProvisioner
                         stdinData = effectiveStdin,
                         command = effective,
                     )
-                // 单一漏斗: 每次 exec 的会话主机密钥都进折叠器, 新增 exec 不会漏采。
-                hostKeys?.observe(result.hostKey)
+                // 单一漏斗: 每次 exec 的会话主机密钥都进折叠器 (hostKeys 必填, 新增 exec 无法漏采)。
+                hostKeys.observe(result.hostKey)
                 return result
             } finally {
                 pass?.fill(0)
@@ -342,7 +348,9 @@ class ServerProvisioner
         /**
          * 主机指纹采集结果的一条可见记录 (无 adb 现场, 应用日志是唯一证据面)。
          *
-         * 节流键固定: host:port 是动态段, 进键会让每条都成新键 (节流失效并灌爆表)。
+         * 节流键固定为各自的静态前缀: host:port 是动态段, 进键会让每条都成新键 (节流失效并灌爆表)。
+         * 两类告警**各用各的键** —— 共用一键时, 同一窗口内一条会压掉另一条, 而它们的成因完全不同
+         * (冲突 = 多次会话给出不同密钥; 未记录 = 一次都没拿到), 压掉哪条都会误导排障。
          * 只在 provisioning 成功/本地保存时调用: 失败路径不保存服务器, 也就无所谓指纹。
          */
         private fun logHostKeyOutcome(
@@ -355,7 +363,7 @@ class ServerProvisioner
                     VpnController.appLogThrottled(
                         "向导主机密钥不一致 · $endpoint",
                         level = LogLevel.WARNING,
-                        throttleKey = "向导未能记录主机指纹",
+                        throttleKey = "向导主机密钥不一致",
                     )
                 hostKeys.pin == null ->
                     VpnController.appLogThrottled(

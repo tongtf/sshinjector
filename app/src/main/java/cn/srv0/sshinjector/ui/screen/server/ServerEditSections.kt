@@ -357,14 +357,21 @@ internal sealed interface FingerprintLine {
 }
 
 /**
- * 指纹区块主行: Present → 指纹原文; Malformed → 错误原因; None → null (UI 显示「尚未信任」)。
+ * 指纹区块主行: Present → 归一化后的指纹原文; Malformed → 错误原因; None → null (UI 显示「尚未信任」)。
  *
+ * Present 但归一化后为空时按畸形行处理 ([FingerprintLine.Error]) —— 与
+ * [trustRecordStatus] 的 fail-closed 口径一致, 不能静默返回 null (既无主行也无解释)。
  * 畸形记录不是读取异常, 因此不进 Snackbar, 而是在区块内做成 supporting text,
  * 重置按钮照常显示 (它是用户清除畸形记录的唯一入口)。
  */
 internal fun fingerprintLine(state: StoredFingerprintUi): FingerprintLine? =
     when (state.status) {
-        FingerprintStatus.PRESENT -> state.fingerprint?.let(FingerprintLine::Plain)
+        FingerprintStatus.PRESENT ->
+            // 归一化 (去空白) 后再判空: Present 却没有可用 token = 畸形行, 与 trustRecordStatus
+            // 同口径 fail closed; 不能静默返回 null (既无主行也无解释)。
+            normalizedFingerprint(state.fingerprint)
+                ?.let(FingerprintLine::Plain)
+                ?: FingerprintLine.Error(state.malformedReason.orEmpty())
         FingerprintStatus.MALFORMED -> FingerprintLine.Error(state.malformedReason.orEmpty())
         FingerprintStatus.NONE -> null
     }

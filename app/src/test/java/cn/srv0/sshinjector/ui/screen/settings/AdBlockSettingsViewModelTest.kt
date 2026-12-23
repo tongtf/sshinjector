@@ -9,6 +9,7 @@ import cn.srv0.sshinjector.domain.obs.AppMetrics
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.testing.MainDispatcherRule
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
@@ -27,6 +28,7 @@ import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.doSuspendableAnswer
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.times
@@ -677,6 +679,66 @@ class AdBlockSettingsViewModelTest {
                 vm.setRules("||b.example^")
                 runCurrent()
                 assertEquals("取消不毒化后续写入", "||b.example^", vm.rulesText.value)
+            } finally {
+                vm.viewModelScope.cancel()
+            }
+        }
+
+    // ===== 8. 完成序不得覆盖启动序 (启动票据) =====
+
+    @Test
+    fun `slow failing earlier write cannot flag failure after a fast successful later write`() =
+        runTest(mainRule.testDispatcher, timeout = 30.seconds) {
+            val store = settings()
+            val release = CompletableDeferred<Unit>()
+            wheneverBlocking { store.setAdBlockRules(anyOrNull()) } doSuspendableAnswer {
+                release.await()
+                error("disk full")
+            }
+            val vm = newVm(store = store)
+            try {
+                vm.setRules("||slow.example^")
+                runCurrent() // 先启动的写挂起在 release 上
+
+                vm.setRefreshInterval(60)
+                runCurrent() // 后启动的写完成: 成功
+                assertFalse("后启动的成功写先落地", vm.saveFailed.value)
+
+                release.complete(Unit)
+                runCurrent() // 先启动的失败写此刻才完成
+
+                assertFalse("更早启动的失败写不得把最新写的成功结果改成失败", vm.saveFailed.value)
+                assertEquals("失败仍记一条告警 (诊断面不受票据影响)", 1, saveFailureWarnings().size)
+            } finally {
+                vm.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `slow successful earlier write cannot clear failure flagged by a fast later write`() =
+        runTest(mainRule.testDispatcher, timeout = 30.seconds) {
+            val store = settings()
+            val release = CompletableDeferred<Unit>()
+            wheneverBlocking { store.setAdBlockRules(anyOrNull()) } doSuspendableAnswer {
+                release.await()
+                Unit
+            }
+            wheneverBlocking { store.setAdBlockRefreshInterval(any()) }
+                .thenThrow(IllegalStateException("locked"))
+            val vm = newVm(store = store)
+            try {
+                vm.setRules("||slow.example^")
+                runCurrent() // 先启动的写挂起在 release 上
+
+                vm.setRefreshInterval(60)
+                runCurrent() // 后启动的写完成: 失败
+                assertTrue("后启动的失败写先落地", vm.saveFailed.value)
+
+                release.complete(Unit)
+                runCurrent() // 先启动的成功写此刻才完成
+
+                assertTrue("更早启动的成功写不得清除最新写的失败标志", vm.saveFailed.value)
+                assertEquals(1, saveFailureWarnings().size)
             } finally {
                 vm.viewModelScope.cancel()
             }

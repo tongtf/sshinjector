@@ -409,7 +409,7 @@ object IpPacketParser {
             (srcPort.toLong() shl 16) xor
             dstPort.toLong()
 
-    /** 复用槽初始目标的空缓冲区 (共享只读: 长度 0, 任何绝对读都会先被 limit 检查挡掉)。 */
+    /** 复用槽初始目标与失效态的空缓冲区 (共享只读: 长度 0, 任何绝对读都会先被 limit 检查挡掉)。 */
     private val EMPTY_BUFFER: ByteBuffer = ByteBuffer.allocate(0)
 
     /**
@@ -549,9 +549,26 @@ object IpPacketParser {
             this.dstCache = null
         }
 
-        /** 解析失败: 清缓存并保持失效, 使后续惰性读取必定被 [staleAddressReads] 计数。 */
+        /**
+         * 解析失败: **毒化全部可读状态**并保持失效。
+         *
+         * 只清缓存、置标志位是不够的: [materialize] 仍会用上一包遗留的 `buffer`/`srcOffset`/`version`
+         * 读出**上一个包的地址** (标志位只让哨兵计数 +1), 与 [parseIpv4Header] 的 KDoc 承诺
+         * "而不是静默返回上一个包的地址" 相反。这里把 buffer 换成共享空缓冲区 (绝对读先被 limit
+         * 挡掉)、偏移/版本/帧号/公共字段一并归零, 因此失效态下任何读取都不可能再拿到旧数据;
+         * [staleAddressReads] 的计数行为保持不变。
+         */
         internal fun invalidate() {
             invalidated = true
+            buffer = EMPTY_BUFFER
+            srcOffset = 0
+            version = 0
+            frame = -1
+            protocol = 0
+            payloadStart = 0
+            payloadLength = 0
+            srcLow = 0L
+            dstLow = 0L
             srcCache = null
             dstCache = null
         }

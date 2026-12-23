@@ -1,13 +1,16 @@
 package cn.srv0.sshinjector.data.remote.ssh
 
 import android.content.Context
+import android.util.Log
 import cn.srv0.sshinjector.domain.obs.LogLevel
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.Assert.assertArrayEquals
@@ -33,6 +36,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
@@ -626,6 +630,37 @@ class KnownHostsManagerTest {
     }
 
     @Test
+    fun `v2 issue lines with leading whitespace or tab separators still fail closed for their host`() {
+        val leading = "  spaced.example,2222 ssh-ed25519 !!!not-base64 SHA256:AAAA"
+        val tabbed = "tabbed.example,2222\tssh-ed25519\t!!!not-base64\tSHA256:AAAA"
+        knownHostsFile().writeText(KnownHostsV2Codec.encode(emptyList(), listOf(leading, tabbed)))
+
+        // codec 用 trim + 空格/制表符切分; 归属必须同口径, 否则损坏的固定值被当「首连」→ 确认后覆盖
+        assertTrue(manager.getStoredFingerprintState("spaced.example", 2222) is StoredFingerprint.Malformed)
+        assertTrue(manager.getStoredFingerprintState("tabbed.example", 2222) is StoredFingerprint.Malformed)
+        assertEquals(
+            "不可归属的垃圾行不得影响别的 host",
+            StoredFingerprint.Absent,
+            manager.getStoredFingerprintState("other.example", 2222),
+        )
+    }
+
+    @Test
+    fun `explicit save and remove clear issue lines with non canonical separators`() {
+        val leading = "  saved.example,22 ssh-ed25519 !!!not-base64 SHA256:AAAA"
+        val tabbed = "removed.example,22\tssh-ed25519\t!!!not-base64\tSHA256:AAAA"
+        knownHostsFile().writeText(KnownHostsV2Codec.encode(emptyList(), listOf(leading, tabbed)))
+
+        manager.saveHostKey("saved.example", 22, hostKey("saved.example", 1))
+        val afterSave = KnownHostsV2Codec.decode(knownHostsFile().readText()) as V2DecodeResult.Parsed
+        assertEquals("显式重写必须清掉该 host 的坏行, 其它 host 原样保留", listOf(tabbed), afterSave.issues.map { it.line })
+
+        assertTrue(manager.removeHostKey("removed.example", 22))
+        val afterRemove = KnownHostsV2Codec.decode(knownHostsFile().readText()) as V2DecodeResult.Parsed
+        assertTrue("重置指纹必须能删掉非规范分隔的坏行: ${afterRemove.issues}", afterRemove.issues.isEmpty())
+    }
+
+    @Test
     fun `v2 record is readable as a single base64 key blob`() {
         val blob = ed25519Blob(3)
         val entry = V2Entry.of("v2read.example", 22, "ssh-ed25519", blob)
@@ -1058,6 +1093,21 @@ class KnownHostsManagerTest {
         }
     }
 
+    /** 首次派发抛 [RejectedExecutionException] (模拟线程池拒绝), 之后正常投递。 */
+    private class RejectOnceDispatcher(
+        private val delegate: CoroutineDispatcher,
+    ) : CoroutineDispatcher() {
+        val dispatched = AtomicInteger()
+
+        override fun dispatch(
+            context: CoroutineContext,
+            block: Runnable,
+        ) {
+            if (dispatched.incrementAndGet() == 1) throw RejectedExecutionException("simulated rejection")
+            delegate.dispatch(context, block)
+        }
+    }
+
     /** 虚拟时间调度器上的管理器: 迁移只在 `advanceUntilIdle()` 时执行。 */
     private fun managerOn(scheduler: TestCoroutineScheduler): KnownHostsManager =
         KnownHostsManager(context, StandardTestDispatcher(scheduler))
@@ -1203,6 +1253,88 @@ class KnownHostsManagerTest {
         assertEquals("迁移后的写不得覆盖备份", backup, backupFile().readText())
         val parsed = KnownHostsV2Codec.decode(knownHostsFile().readText()) as V2DecodeResult.Parsed
         assertEquals(setOf("coalesce.example", "other.example"), parsed.entries.map { it.host }.toSet())
+    }
+
+    @Test
+    fun `migration exception is logged as warning and retried on the next access`() {
+        knownHostsFile().writeText(v1Line("crash.example", 22, ed25519Blob(1)) + "\n")
+        val scheduler = TestCoroutineScheduler()
+        val escaped = mutableListOf<Throwable>()
+        val scope =
+            CoroutineScope(
+                StandardTestDispatcher(scheduler) + SupervisorJob() +
+                    CoroutineExceptionHandler { _, t -> escaped += t },
+            )
+        val migrator = KnownHostsMigrator(knownHostsFile(), typesFile(), backupFile(), Any(), scope)
+        var attempts = 0
+        migrator.beforeCommit = {
+            attempts++
+            if (attempts == 1) error("simulated migration failure")
+        }
+        val log = Mockito.mockStatic(Log::class.java)
+        try {
+            migrator.request()
+            scheduler.advanceUntilIdle()
+
+            // 异常必须停在迁移协程内 (SupervisorJob 下逃出去就交给 uncaught handler, Android 上直接崩溃)
+            assertTrue("迁移异常不得交给 uncaught/handler: $escaped", escaped.isEmpty())
+            assertFalse("失败的一轮不得迁移", KnownHostsV2Codec.isV2(knownHostsFile().readText()))
+            log.verify {
+                Log.w(
+                    "KnownHosts",
+                    "known_hosts v2 迁移任务异常, 保留 v1 原文件并继续按 v1 读取: simulated migration failure",
+                )
+            }
+
+            migrator.request()
+            scheduler.advanceUntilIdle()
+
+            assertEquals("失败后必须能重新投递", 2, attempts)
+            assertTrue("重试必须完成迁移", KnownHostsV2Codec.isV2(knownHostsFile().readText()))
+            assertTrue(escaped.isEmpty())
+        } finally {
+            log.close()
+        }
+    }
+
+    @Test
+    fun `cancelled migration scope does not wedge the scheduled flag`() {
+        val scheduler = TestCoroutineScheduler()
+        val counting = CountingDispatcher(StandardTestDispatcher(scheduler))
+        val job = Job()
+        val scope = CoroutineScope(counting + job)
+        val migrator = KnownHostsMigrator(knownHostsFile(), typesFile(), backupFile(), Any(), scope)
+
+        migrator.request()
+        // 任务已投递但还没执行就被取消: 协程体 (旧的 finally 复位点) 永远不会跑
+        job.cancel()
+        scheduler.advanceUntilIdle()
+        migrator.request()
+        scheduler.advanceUntilIdle()
+
+        assertEquals("被取消的 scope 不得让 scheduled 永久为 true", 2, counting.dispatched.get())
+    }
+
+    @Test
+    fun `rejected migration dispatch does not wedge the scheduled flag`() {
+        knownHostsFile().writeText(v1Line("retry.example", 22, ed25519Blob(1)) + "\n")
+        val scheduler = TestCoroutineScheduler()
+        val rejecting = RejectOnceDispatcher(StandardTestDispatcher(scheduler))
+        val scope =
+            CoroutineScope(
+                rejecting + SupervisorJob() + CoroutineExceptionHandler { _, _ -> },
+            )
+        val migrator = KnownHostsMigrator(knownHostsFile(), typesFile(), backupFile(), Any(), scope)
+
+        // kotlinx 1.10.1 的派发拒绝在完成协程后会同步重抛到 launch 调用点
+        val rejection = runCatching { migrator.request() }.exceptionOrNull()
+        assertTrue("派发拒绝必须重抛给调用点: $rejection", rejection is RejectedExecutionException)
+
+        migrator.request()
+        scheduler.advanceUntilIdle()
+
+        assertEquals(2, rejecting.dispatched.get())
+        assertTrue("拒绝后必须能重新投递并完成迁移", KnownHostsV2Codec.isV2(knownHostsFile().readText()))
     }
 
     @Test

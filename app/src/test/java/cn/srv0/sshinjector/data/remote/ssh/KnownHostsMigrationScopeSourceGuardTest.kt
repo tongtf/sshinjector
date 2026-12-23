@@ -75,7 +75,7 @@ class KnownHostsMigrationScopeSourceGuardTest {
         )
         assertTrue(
             "迁移任务必须投递到注入的 scope 上 (scope.launch), 不是自建 scope 或 GlobalScope: 未找到",
-            Regex("""scope\.launch\s*\{""").containsMatchIn(source),
+            Regex("""scope\s*\.\s*launch\s*\{""").containsMatchIn(source),
         )
     }
 

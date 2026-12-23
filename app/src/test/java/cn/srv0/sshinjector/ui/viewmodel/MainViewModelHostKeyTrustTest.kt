@@ -36,7 +36,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.mockito.ArgumentMatchers.anyInt
+import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import kotlin.time.Duration.Companion.seconds
 
@@ -163,6 +165,10 @@ class MainViewModelHostKeyTrustTest {
                 assertFalse(fixture.viewModel.approveHostKey(1L))
                 assertFalse(fixture.viewModel.rejectHostKey(1L))
                 fixture.viewModel.cancelHostKeyTrust() // 只要求不抛
+                // 无闸门时的 false/no-op 必须来自门面本身 (UI 不再自己写一份 null 判断)。
+                verify(fixture.vpnController).approveHostKeyTrust(1L)
+                verify(fixture.vpnController).rejectHostKeyTrust(1L)
+                verify(fixture.vpnController).cancelPendingHostKeyTrust()
                 fixture.viewModel.setHostKeyTrustUiAvailable(false) // 同上: 闸门为 null 时必须安全
                 fixture.viewModel.setHostKeyTrustUiAvailable(true)
 
@@ -266,6 +272,39 @@ class MainViewModelHostKeyTrustTest {
             }
         }
 
+    @Test
+    fun `approve reject and cancel are routed through the controller facade`() =
+        runTest(mainRule.testDispatcher, timeout = 30.seconds) {
+            val fixture = Fixture(this)
+            try {
+                val approved = fixture.request(PRESENTATION)
+                runCurrent()
+                val approvedId = checkNotNull(fixture.viewModel.pendingHostKeyTrust.value).requestId
+                assertTrue(fixture.viewModel.approveHostKey(approvedId))
+                verify(fixture.vpnController).approveHostKeyTrust(approvedId)
+                assertEquals(HostKeyTrustOutcome.Approved(PRESENTATION), approved.await())
+
+                val rejected = fixture.request(PRESENTATION)
+                runCurrent()
+                val rejectedId = checkNotNull(fixture.viewModel.pendingHostKeyTrust.value).requestId
+                assertTrue(fixture.viewModel.rejectHostKey(rejectedId))
+                verify(fixture.vpnController).rejectHostKeyTrust(rejectedId)
+                assertEquals(
+                    HostKeyTrustOutcome.Rejected(PRESENTATION, HostKeyRejectReason.USER),
+                    rejected.await(),
+                )
+
+                val cancelled = fixture.request(PRESENTATION)
+                runCurrent()
+                checkNotNull(fixture.viewModel.pendingHostKeyTrust.value)
+                fixture.viewModel.cancelHostKeyTrust()
+                verify(fixture.vpnController).cancelPendingHostKeyTrust()
+                assertEquals(HostKeyTrustOutcome.Cancelled(PRESENTATION), cancelled.await())
+            } finally {
+                fixture.close()
+            }
+        }
+
     // ---------------------------------------------------------------- harness
 
     /** coordinator 需要 gate 当 UI, gate 又需要 coordinator: 用惰性适配器打破构造环。 */
@@ -289,6 +328,7 @@ class MainViewModelHostKeyTrustTest {
     ) {
         val gate: HostKeyTrustGate?
         private val coordinator: HostKeyTrustCoordinator?
+        val vpnController: VpnController
         val viewModel: MainViewModel
 
         init {
@@ -299,7 +339,7 @@ class MainViewModelHostKeyTrustTest {
             val connectivity: ConnectivityManager = mock()
             whenever(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(connectivity)
 
-            val vpnController: VpnController = mock()
+            vpnController = mock()
             whenever(vpnController.vpnState).thenReturn(MutableStateFlow(VpnState()))
             whenever(vpnController.connectionStats).thenReturn(MutableStateFlow(ConnectionStats()))
 
@@ -314,12 +354,21 @@ class MainViewModelHostKeyTrustTest {
                 coordinator = createdCoordinator
                 whenever(vpnController.hostKeyTrustGate).thenReturn(created)
                 whenever(vpnController.pendingHostKeyTrust).thenReturn(created.pending)
+                // ViewModel 只许走门面: 门面在真实控制器里就是这两个委托 + cancelAll。
+                whenever(vpnController.approveHostKeyTrust(anyLong()))
+                    .thenAnswer { created.approve(it.getArgument(0)) }
+                whenever(vpnController.rejectHostKeyTrust(anyLong()))
+                    .thenAnswer { created.reject(it.getArgument(0)) }
+                whenever(vpnController.cancelPendingHostKeyTrust()).thenAnswer { created.cancelAll() }
             } else {
                 gate = null
                 coordinator = null
                 whenever(vpnController.hostKeyTrustGate).thenReturn(null)
                 whenever(vpnController.pendingHostKeyTrust)
                     .thenReturn(MutableStateFlow<PendingHostKeyTrust?>(null))
+                // 未接线时门面的真实语义: 批准/拒绝 false, 取消 no-op (mock 默认值即如此, 显式钉住)。
+                whenever(vpnController.approveHostKeyTrust(anyLong())).thenReturn(false)
+                whenever(vpnController.rejectHostKeyTrust(anyLong())).thenReturn(false)
             }
 
             val serverRepository: ServerRepository = mock()

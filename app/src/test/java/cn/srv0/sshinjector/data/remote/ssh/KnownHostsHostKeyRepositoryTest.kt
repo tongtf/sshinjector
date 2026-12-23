@@ -15,6 +15,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -328,6 +329,29 @@ class KnownHostsHostKeyRepositoryTest {
         assertEquals(1, logs.size)
         assertEquals(LogLevel.ERROR, logs.single().second)
         assertTrue(logs.single().first.contains("主机密钥记录损坏"))
+    }
+
+    @Test
+    fun `issue line with leading whitespace or tab separator still fails closed instead of first trust`() {
+        val key = blob(1)
+        val lines =
+            listOf(
+                "  h.example,2222 ssh-ed25519 !!!not-base64 SHA256:AAAA",
+                "h.example,2222\tssh-ed25519\t!!!not-base64\tSHA256:AAAA",
+            )
+        for (line in lines) {
+            knownHostsFile().writeText(KnownHostsV2Codec.encode(emptyList(), listOf(line)))
+            var trusted: String? = null
+            val logs = capturedLogs()
+
+            val result =
+                repo(onFirstTrust = { trusted = it }, appLog = { m, l -> logs += m to l })
+                    .check("h.example", key)
+
+            assertEquals("line=$line", HostKeyRepository.CHANGED, result)
+            assertNull("line=$line 损坏行绝不能触发 TOFU", trusted)
+            assertTrue("line=$line", logs.single().first.contains("主机密钥记录损坏"))
+        }
     }
 
     @Test

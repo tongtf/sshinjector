@@ -333,11 +333,19 @@ class DomainStatsStore
                 // 快照的「淘汰 K」/「归属溢出」就少报 (并发复核 4.3)。
                 trimmedTotalCount.set(0L)
                 appUidOverflowCount.set(0L)
+                // 表清空与待淘汰标志必须在同一临界区 (OCR 26): 放在块外时存在这个交错 ——
+                // 代际已推进、gate 已释放、表还没清, 此刻被接受的 maybeTrim 捕获的是**新**
+                // 代际, sweep 却收集到**旧**条目; 它的提交能通过代际复核, 把旧会话的淘汰数
+                // 加进新会话的 trimmedTotalCount (旧条目也被它删掉, 表清空只是空操作)。
+                // 锁序: gate 是外层锁, 块内只碰 CHM (clear/remove 取桶锁); 条目监视器是
+                // 叶子锁, 从不与 gate 嵌套 (attachAppUid 先放条目锁再取 gate, sweep 收集段
+                // 在 gate 外), 没有"持条目锁/桶锁再等 gate"的路径, 不会成环。
+                map.clear()
+                // 只是"提示"标志, 不是计数: 与 recordClose 的置位竞争 (它不持 gate) 最多
+                // 丢一次提醒, 门控已归零、sweep 也会按 map.size 自查, 不会漏掉这一轮淘汰
+                // (复核 4.2)。放进块内是为了不与"捕获新代际的 sweep"交错。
+                trimPending = false
             }
-            map.clear()
-            // 只是"提示"标志, 不是计数: 与 recordClose 的置位竞争最多丢一次提醒, 门控已
-            // 归零、sweep 也会按 map.size 自查, 不会漏掉这一轮淘汰 (复核 4.2)。
-            trimPending = false
         }
 
         /**
@@ -461,8 +469,9 @@ class DomainStatsStore
          *
          * [epoch] 是排队时捕获的会话代际: 收集阶段只读表, 真正落地前在 [gate] 内复核。代际已变
          * (期间发生过 [clear]) 就整轮放弃 —— 一个新条目 / 一次 [trimmedTotalCount] 累加 /
-         * 一次 `trimPending` 复位都不做。落地本身持 [gate], 与 [clear] 的 `map.clear()` 前
-         * 的代际推进线性化: 要么本 sweep 先完成 (随后 clear 归零), 要么本 sweep 整轮作废。
+         * 一次 `trimPending` 复位都不做。落地本身持 [gate], 与 [clear] 的「代际推进 + 表清空」
+         * 同一临界区线性化: 要么本 sweep 先完成 (随后 clear 归零), 要么本 sweep 整轮作废
+         * (clear 之后才捕获代际的 sweep 看到的已经是空表, 不可能把旧条目算进新会话)。
          */
         private fun sweepAndTrim(
             nowMs: Long,

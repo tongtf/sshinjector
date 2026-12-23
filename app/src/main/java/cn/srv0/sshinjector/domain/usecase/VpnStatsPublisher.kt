@@ -12,6 +12,7 @@ import cn.srv0.sshinjector.domain.obs.StrictModeReporter
 import cn.srv0.sshinjector.domain.vpn.DataPlaneSnapshot
 import cn.srv0.sshinjector.domain.vpn.StageCounters
 import cn.srv0.sshinjector.domain.vpn.diagnostics
+import cn.srv0.sshinjector.domain.vpn.exit.ExitHealth
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import kotlinx.coroutines.Job
@@ -194,29 +195,25 @@ internal fun VpnController.emitDataPlaneSnapshot(force: Boolean) {
  *
  * 启动失败的出口也在这里 (L6 残留): 它们只剩不持插件的轻量记录, `exitsSnapshot()` 又只有
  * 活动出口 —— 不合并的话, "配了但没起来"及其原因在无 adb 现场完全不可见。
- * 失败条目只报最后一次错误; 活动 + 失败统一按 id 稳定排序, 失败条目最多
+ * 活动与失败来自**一次**加锁读取 ([TunnelManager.diagnosticsExitsSnapshot]): 同一个 id 不会
+ * 在一行快照里双现, 也不会在两次读取之间整体消失 ("先读的表已摘、后读的表还没登记")。
+ * 失败条目只报最后一次错误 (压成一行); 活动 + 失败统一按 id 稳定排序, 失败条目最多
  * [MAX_FAILED_EXITS_IN_DIAGNOSTICS] 条 (其余只报数量), 原因截断到 [MAX_EXIT_ERROR_CHARS]。
  * 纯只读诊断, 不参与选路, 也不在每连接热路径上调用 (只随 60s/断开前快照)。
  */
 private fun VpnController.exitDiagnostics(): String {
     val routing = routingTableStore.current()
     if (!routing.enabled) return ""
-    val active = tunnelManager.exitsSnapshot().map { it.id to it.renderActiveExit() }
-    val failed = tunnelManager.failedExitsSnapshot()
-    val shownFailed = failed.take(MAX_FAILED_EXITS_IN_DIAGNOSTICS)
-    val hiddenFailed = failed.size - shownFailed.size
-    val entries = (active + shownFailed.map { it.id to it.renderFailedExit() }).sortedBy { it.first }
-    // 启用但一个出口都没起来 (全部启动失败/尚未重连) 恰恰是最需要诊断的场景:
-    // 不能返回空串, 否则日志看起来和"功能没开"一模一样。
+    // 单次读取: 拆分只按 health —— 失败记录是唯一以 Failed 发布的条目
+    // (失败分支先从 exits 摘除再登记记录, stopExit/stopAll 两张表一起摘)。
+    val merged = tunnelManager.diagnosticsExitsSnapshot()
+    val active = merged.filterNot { it.health == ExitHealth.Failed }
+    val failed = merged.filter { it.health == ExitHealth.Failed }
     val exitText =
-        if (entries.isEmpty()) {
-            "无运行中的出口"
-        } else {
-            buildString {
-                append(entries.joinToString(" · ") { it.second })
-                if (hiddenFailed > 0) append(" · 另 $hiddenFailed 个失败出口")
-            }
-        }
+        buildExitDiagnostics(
+            active = active.map { ExitDiagnosticEntry(it.id, it.renderActiveExit()) },
+            failed = failed.map { ExitDiagnosticEntry(it.id, it.renderFailedExit()) },
+        )
     // 引用了不存在/未启动出口的规则数是"配了没反应"的另一个直接判据 (UI 有行内提示,
     // 但无 adb 现场只有导出的日志 —— 快照必须带上它)
     val unresolved = routing.table.unresolvedRules.size
@@ -224,14 +221,56 @@ private fun VpnController.exitDiagnostics(): String {
     return "$withUnresolved · ${packetProcessor.routingDiagnostics()}"
 }
 
+/**
+ * 多出口诊断段里的一条**已渲染**出口: [id] 只用于合并/去重/排序, [text] 是最终片段。
+ *
+ * 拆出来是为了让合并逻辑 ([buildExitDiagnostics]) 不依赖 [TunnelManager] 实例就能单测。
+ */
+internal data class ExitDiagnosticEntry(
+    val id: String,
+    val text: String,
+)
+
+/**
+ * 合并活动 + 失败出口并渲染成诊断段文本 (纯函数, 单测 `ExitDiagnosticsRenderTest`)。
+ *
+ * **过渡期去重 (纵深防御)**: [exitDiagnostics] 已改为单次加锁读取, 但本函数的入参仍是两个
+ * 独立列表, 任何调用方都可能拼出重叠: 同一个 id 只保留活动条目 (它带插件与实时计数),
+ * 且已被活动条目代表的失败记录**不占** [maxFailed] 的展示名额。
+ *
+ * 静止输入 (无重复 id) 下输出与改造前逐字节一致: 条目按 id 排序、` · ` 分隔,
+ * 被上限截掉的失败出口追加 `另 N 个失败出口`, 一条都没有时是 `无运行中的出口`。
+ */
+internal fun buildExitDiagnostics(
+    active: List<ExitDiagnosticEntry>,
+    failed: List<ExitDiagnosticEntry>,
+    maxFailed: Int = MAX_FAILED_EXITS_IN_DIAGNOSTICS,
+): String {
+    val activeIds = active.mapTo(HashSet()) { it.id }
+    val distinctFailed = failed.distinctBy { it.id }.filter { it.id !in activeIds }
+    val shownFailed = distinctFailed.take(maxFailed)
+    val hiddenFailed = distinctFailed.size - shownFailed.size
+    val entries = (active + shownFailed).distinctBy { it.id }.sortedBy { it.id }
+    // 启用但一个出口都没起来 (全部启动失败/尚未重连) 恰恰是最需要诊断的场景:
+    // 不能返回空串, 否则日志看起来和"功能没开"一模一样。
+    return if (entries.isEmpty()) {
+        "无运行中的出口"
+    } else {
+        buildString {
+            append(entries.joinToString(" · ") { it.text })
+            if (hiddenFailed > 0) append(" · 另 $hiddenFailed 个失败出口")
+        }
+    }
+}
+
 /** 出口在诊断段里的前缀: 主出口恒为 "主出口", 其余带 id (与 UI chip 同口径)。 */
 private fun exitLabel(id: String): String = if (id == ExitId.DEFAULT) "主出口" else "出口 $id"
 
-/** 活动出口的诊断片段 (与改造前逐字一致: 连接数 · 流量 · 健康 · 失败/降级计数)。 */
-private fun TunnelManager.ActiveExit.renderActiveExit(): String =
+/** 活动出口的诊断片段 (连接数 · 流量 · 健康 · 失败/降级计数; 字段全部取自冻结快照)。 */
+internal fun TunnelManager.ExitSnapshot.renderActiveExit(): String =
     buildString {
-        append("${exitLabel(id)}($serverHost): ${plugin.activeConnections} 连")
-        plugin.sessionTraffic?.let {
+        append("${exitLabel(id)}($serverHost): $activeConnections 连")
+        sessionTraffic?.let {
             append(" · ↑${DataPlaneSnapshot.bytesText(it.upBytes)} ↓${DataPlaneSnapshot.bytesText(it.downBytes)}")
         }
         append(" · $health")
@@ -239,13 +278,39 @@ private fun TunnelManager.ActiveExit.renderActiveExit(): String =
         if (degradeTotal > 0) append(" · 降级 $degradeTotal")
     }
 
-/** 失败出口的诊断片段: 无插件, 所以只有 0 连接 + 失败状态 + 原因 (截断到一行有界)。 */
-private fun TunnelManager.ExitSnapshot.renderFailedExit(): String {
+/**
+ * 失败出口的诊断片段: 无插件, 所以只有 0 连接 + 失败状态 + 原因 (压成一行并截断)。
+ *
+ * 原因来自异常 message / 探测结论, 是远端或插件给的自由文本, 可能带 `\r`/`\n`:
+ * 快照是一行日志, 内嵌换行会把它撕成多行, 导出的日志既难读也无法按行归因。
+ * 先压行再截断; 截断可能落在代理对中间, 由 [truncateWithEllipsis] 避免切出孤立代理。
+ */
+internal fun TunnelManager.ExitSnapshot.renderFailedExit(): String {
     val reason =
         lastError
             .ifBlank { "启动失败" }
-            .let { if (it.length <= MAX_EXIT_ERROR_CHARS) it else it.take(MAX_EXIT_ERROR_CHARS) + "…" }
+            .toSingleLine()
+            .truncateWithEllipsis(MAX_EXIT_ERROR_CHARS)
     return "${exitLabel(id)}($serverHost): 0 连 · $health · 失败 $failTotal · $reason"
+}
+
+private val LINE_BREAK_RUN = Regex("\\s*[\\r\\n]+\\s*")
+
+/**
+ * 多行文本压成一行: 换行段 (连同两侧空白) 折叠成一个空格;
+ * 无换行的文本原样返回 (普通条目逐字节不变)。
+ */
+private fun String.toSingleLine(): String {
+    if (indexOf('\r') < 0 && indexOf('\n') < 0) return this
+    return replace(LINE_BREAK_RUN, " ").trim()
+}
+
+/** 截到 [max] 个 UTF-16 单元并补省略号; 不把代理对切成两半 (孤立代理在日志里是乱码)。 */
+private fun String.truncateWithEllipsis(max: Int): String {
+    if (length <= max) return this
+    var cut = max
+    if (cut > 0 && this[cut - 1].isHighSurrogate()) cut--
+    return take(cut) + "…"
 }
 
 /**

@@ -27,6 +27,20 @@ private const val FINGERPRINT_PREFIX = "SHA256:"
 internal const val KNOWN_HOSTS_MIN_FIELDS = 4
 
 /**
+ * 行是否归属 (host, port): 取**解析后的首字段** (`trim().split(' ', '\t')`, 与 [KnownHostsV2Codec]
+ * 的解析口径一致), 而不是字面前缀 `"host,port "`。
+ *
+ * issue 行是原样保留的, 可能带前导空白或用制表符分隔: 前缀匹配会把它们当成"别的 host 的垃圾行"
+ * → [StoredFingerprint.Absent] → `check()` 把损坏的固定值当首连, 用户确认后就被覆盖。
+ * 写入/删除也必须用同一口径, 否则该 host 的坏行永远清不掉 (「重置主机指纹」无效)。
+ */
+private fun lineBelongsTo(
+    line: String,
+    host: String,
+    port: Int,
+): Boolean = line.trim().split(' ', '\t').firstOrNull() == "$host,$port"
+
+/**
  * 原子写的唯一核心 (文本 / 字节 / 加密载荷共用): 同目录临时文件 → [write] 写入 + flush + fsync
  * → [move] 覆盖目标。rename 之后目标要么是完整旧内容、要么是完整新内容, 崩溃/断电/磁盘满
  * 都不会留下空文件或半行 (旧 truncate+rewrite 会, 下次连接就把主机当陌生主机静默重 TOFU, TM-02)。
@@ -311,7 +325,8 @@ class KnownHostsManager
                         parsed.entries.filterNot { it.host == host && it.port == port } +
                             V2Entry.of(host, port, keyType, keyBlobOf(hostKey))
                     // 显式重写 = 清掉该 host:port 的坏行 (与 v1 的前缀过滤同义), 其余原样保留
-                    val preserved = parsed.issues.filterNot { it.line.startsWith(prefix) }.let(::encodablePreserved)
+                    val preserved =
+                        parsed.issues.filterNot { lineBelongsTo(it.line, host, port) }.let(::encodablePreserved)
                     KnownHostsV2Codec.encode(entries, preserved)
                 } else {
                     // v1 写路径保持原样 (双重 base64 key); 迁移只发生在读取时
@@ -343,7 +358,7 @@ class KnownHostsManager
                 if (KnownHostsV2Codec.isV2(text)) {
                     val parsed = KnownHostsV2Codec.decode(text) as? V2DecodeResult.Parsed ?: return false
                     val entries = parsed.entries.filterNot { it.host == host && it.port == port }
-                    val issues = parsed.issues.filterNot { it.line.startsWith(prefix) }
+                    val issues = parsed.issues.filterNot { lineBelongsTo(it.line, host, port) }
                     if (entries.size == parsed.entries.size && issues.size == parsed.issues.size) return false
                     atomicWriteText(knownHostsFile, KnownHostsV2Codec.encode(entries, encodablePreserved(issues)))
                 } else {
@@ -384,7 +399,7 @@ class KnownHostsManager
             port: Int,
         ): StoredFingerprint {
             parsed.entryFor(host, port)?.let { return StoredFingerprint.Present(it.fingerprint) }
-            val issue = parsed.issues.firstOrNull { it.line.startsWith("$host,$port ") }
+            val issue = parsed.issues.firstOrNull { lineBelongsTo(it.line, host, port) }
             return issue?.let { StoredFingerprint.Malformed("${it.kind}: ${it.reason}") } ?: StoredFingerprint.Absent
         }
 

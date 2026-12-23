@@ -5,6 +5,7 @@ import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +65,9 @@ internal object KnownHostsMigrationModule {
  *
  * - 所有迁移都在注入的单线程调度器上执行; [request] 只投递任务, 永不做 IO。
  * - [scheduled] 合并并发请求: 同一时刻至多一个任务 (排队或运行中), 其余请求直接返回。
- *   任务结束 (成功 / 失败 / 被并发写打断) 时复位, 下一次访问可重新投递。
+ *   复位挂在任务完成 (`invokeOnCompletion`) 上而不是协程体里: 被取消的 scope / 被拒绝的派发
+ *   根本不会执行协程体, 只在体内复位会让标志永久为 true, 本次进程内迁移再也不投递。
+ *   任务异常在协程内捕获并记 WARNING (不交给 uncaught handler), 下一次访问自动重试。
  *
  * ## 正确性协议 (与 [KnownHostsManager] 共用同一把 `lock`)
  *
@@ -95,12 +98,24 @@ internal class KnownHostsMigrator(
     /** 非阻塞请求一次迁移; 已有任务在排队/运行时合并进它。 */
     fun request() {
         if (!scheduled.compareAndSet(false, true)) return
-        scope.launch {
-            try {
-                migrate()
-            } finally {
-                scheduled.set(false)
-            }
+        try {
+            scope
+                .launch {
+                    try {
+                        migrate()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // 异常绝不能逃出协程: SupervisorJob 下它交给平台的 uncaught handler (Android 上直接崩溃)。
+                        // 保留 v1 原文件继续按 v1 读取, invokeOnCompletion 复位后下次访问会重试。
+                        Log.w("KnownHosts", "known_hosts v2 迁移任务异常, 保留 v1 原文件并继续按 v1 读取: ${e.message}")
+                    }
+                }.invokeOnCompletion { scheduled.set(false) }
+        } catch (e: Throwable) {
+            // kotlinx 1.10.1: 派发被拒时协程先以该异常完成, 再把异常同步重抛到 launch 调用点。
+            // 此时拿不到 Job 来挂 invokeOnCompletion, 不在这里复位就会永久卡住后续迁移。
+            scheduled.set(false)
+            throw e
         }
     }
 
@@ -139,12 +154,10 @@ internal class KnownHostsMigrator(
             mergeHostTypes(migration.entries)
             atomicWriteText(knownHostsFile, encoded)
             val duplicates = migration.issues.count { it.kind == V2IssueKind.DUPLICATE }
-            val skipped = migration.issues.size - duplicates - preserved.size
             Log.i(
                 "KnownHosts",
                 "known_hosts 已迁移到 v2: ${migration.entries.size} 条记录, 保留 ${preserved.size} 行, " +
-                    "丢弃 $duplicates 条重复行" + (if (skipped > 0) ", 跳过 $skipped 行" else "") +
-                    ", 备份 ${knownHostsBackupFile.name}",
+                    "丢弃 $duplicates 条重复行, 备份 ${knownHostsBackupFile.name}",
             )
         } catch (e: Exception) {
             Log.w("KnownHosts", "known_hosts v2 迁移失败, 保留 v1 原文件并继续按 v1 读取: ${e.message}")

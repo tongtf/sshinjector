@@ -13,7 +13,8 @@ import java.io.File
  * 停摆或旧会话结果写进新会话"的结构不变量:
  *
  * 1. `clear()` 在 `synchronized(gate)` 内推进 `sessionEpoch`, 并在同一块内复位门控 /
- *    `trimRequested` / `trimInFlight`, 之后才 `map.clear()`;
+ *    `trimRequested` / `trimInFlight`, 以及 `map.clear()` 与 `trimPending = false`
+ *    (表清空与代际推进同临界区, 不与捕获新代际的 sweep 交错);
  * 2. `maybeTrim` 在排队临界区内捕获代际, 并把它交给 `sweepAndTrim`;
  * 3. sweep 的提交区在 `gate` 内复核代际, 之后才删除条目 / 复位 `trimPending` / 累加淘汰数;
  * 4. 完成回调的状态改写全部被捕获的代际门控;

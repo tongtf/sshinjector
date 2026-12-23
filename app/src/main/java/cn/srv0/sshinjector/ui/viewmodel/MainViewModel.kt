@@ -432,21 +432,22 @@ class MainViewModel
         /**
          * 「信任并连接」: 只接受当前请求 id, 迟到/重复答案返回 false。
          *
-         * [VpnController.hostKeyTrustGate] 为 null (未接线 / 单测装配) 时是安全 no-op 并返回
-         * false: 未知主机本来就会 fail closed, UI 不需要为此加分支。
+         * 委托 [VpnController.approveHostKeyTrust] (控制器门面, 闸门访问只留在那里):
+         * 闸门为 null (未接线 / 单测装配) 时是安全 no-op 并返回 false: 未知主机本来就会
+         * fail closed, UI 不需要为此加分支。
          */
-        fun approveHostKey(requestId: Long): Boolean = vpnController.hostKeyTrustGate?.approve(requestId) == true
+        fun approveHostKey(requestId: Long): Boolean = vpnController.approveHostKeyTrust(requestId)
 
         /** 「取消连接」: 语义同 [approveHostKey], 结果反向。 */
-        fun rejectHostKey(requestId: Long): Boolean = vpnController.hostKeyTrustGate?.reject(requestId) == true
+        fun rejectHostKey(requestId: Long): Boolean = vpnController.rejectHostKeyTrust(requestId)
 
         /**
          * 断开/销毁路径的取消: 清空待确认请求并让等待组失败。
          *
-         * 闸门为 null 时同样是安全 no-op。
+         * 委托 [VpnController.cancelPendingHostKeyTrust]: 闸门为 null 时同样是安全 no-op。
          */
         fun cancelHostKeyTrust() {
-            vpnController.hostKeyTrustGate?.cancelAll()
+            vpnController.cancelPendingHostKeyTrust()
         }
 
         /**

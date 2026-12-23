@@ -69,6 +69,10 @@ open class SshIoDispatcher
          * 拒绝并计数 ([overflowDropped], 派发方收到 [RejectedExecutionException])。绝不能做成
          * 无界队列或无上限的线程增长。
          *
+         * core == max (2026-12-23, old → new): 旧 core=0 时 ArrayBlockingQueue 会先吸满任务,
+         * 第二条线程永远等不到创建, 长阻塞中继期间溢出实际单线程; 现在第二次派发即建第二条线程,
+         * `allowCoreThreadTimeOut` 仍负责空闲回收。
+         *
          * 声明在 [executor] 之前: 主池的拒绝处理器会用到它。
          */
         private val overflow: ThreadPoolExecutor = createOverflowExecutor()
@@ -279,7 +283,11 @@ open class SshIoDispatcher
         private fun createOverflowExecutor(): ThreadPoolExecutor {
             val e =
                 ThreadPoolExecutor(
-                    0,
+                    // core == max (2026-12-23): core=0 时 ThreadPoolExecutor 只在队列满后才越过 core
+                    // 加线程, ArrayBlockingQueue 会先吸满 64 个任务 —— 而溢出接的正是长时间阻塞的
+                    // 中继/建连任务, 实际长期只有 1 条线程在跑, 第二线程形同不存在。core=OVERFLOW_THREADS
+                    // 让第二次派发直接创建第二条线程; allowCoreThreadTimeOut 仍会回收空闲线程。
+                    OVERFLOW_THREADS,
                     OVERFLOW_THREADS,
                     KEEP_ALIVE_SECONDS,
                     TimeUnit.SECONDS,

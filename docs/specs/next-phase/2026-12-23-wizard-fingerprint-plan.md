@@ -110,8 +110,8 @@ internal class HostKeyCollector {
 | known_hosts 写失败但会话成功 | 不钉 (备选方案下才会发生); 同上 |
 | provisioning 失败 / 篡改 | 行为完全不变: 不保存 |
 
-- 警告日志统一 `VpnController.appLogThrottled(..., level = LogLevel.WARNING, throttleKey = "向导未能记录主机指纹")`
-  (静态键, 动态 host 不进节流键)。
+- 警告日志按静态前缀各用一个节流键: 冲突 `VpnController.appLogThrottled(..., level = LogLevel.WARNING, throttleKey = "向导主机密钥不一致")`,
+  未记录 `throttleKey = "向导未能记录主机指纹"` (动态 host 不进节流键) —— 共用一键时同一窗口内一条会压掉另一条, 而两者成因不同。
 - **绝不**因为拿不到指纹就把 RESULT 判成失败或禁用保存: 指纹是加固项, 不是服务器可用的前提。
 - `LocalOnly` 同样处理 (它也会落库一行服务器)。
 

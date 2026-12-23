@@ -69,10 +69,16 @@ class AdBlockSettingsViewModel
         val remoteState: StateFlow<AdBlockRemoteState> =
             adBlockManager.state.stateIn(viewModelScope, SharingStarted.Eagerly, AdBlockRemoteState.Idle)
 
-        // 最近一次写操作是否失败: 任一写入口抛异常即置位, 之后任一次写成功清除。
+        // 最近一次**启动**的写操作是否失败: 失败置位, 成功清除。
+        // 写入口各自 launch 独立协程 (完成顺序与启动顺序无关), 所以只有最近一次启动的写能更新它
+        // (见 launchWrite 的启动票据); 更早启动、更晚完成的写不会覆盖它的结果。
         // 写失败不会再从 viewModelScope 逃逸 (见 launchWrite), UI 可据此提示重试。
         private val _saveFailed = MutableStateFlow(false)
         val saveFailed: StateFlow<Boolean> = _saveFailed.asStateFlow()
+
+        // 写操作启动序号 (启动票据)。由 launchWrite 在主线程递增, 协程体在主线程读取,
+        // 与 initialLoadFailed 同样是 viewModelScope 主线程内的普通字段。
+        private var writeSequence = 0L
 
         init {
             // 手动编辑的规则仅来自 adBlockRules, 与远程刷新互不影响; 远程规则在连接时作为基础清单静默生效, UI 不展示其内容。
@@ -179,21 +185,26 @@ class AdBlockSettingsViewModel
         /**
          * 执行一次写操作并兜住所有异常。
          *
-         * 不兜的后果: 异常从 `viewModelScope.launch` 逃逸 (单测里直接判失败; 真机上该协程以异常结束,
-         * 用户只看到"点了没反应")。失败只置位 [saveFailed] 并记一条节流 WARNING (无 adb 现场,
-         * 应用内日志是唯一诊断面); 取消不是失败, 原样上抛。
+         * 每次调用都 launch 一个独立协程 (写与写之间不串行, 慢写不阻塞快写), 因此完成顺序与启动顺序
+         * 无关。启动时领一张票据 ([writeSequence]), **只有最近一次启动的写**能更新 [saveFailed]:
+         * 否则先启动的慢写会在后启动的快写之后完成, 把"成功"覆盖成"失败" (或反之), 标志与实际相反。
+         *
+         * 不兜异常的后果: 异常从 `viewModelScope.launch` 逃逸 (单测里直接判失败; 真机上该协程以异常结束,
+         * 用户只看到"点了没反应")。失败只置位 [saveFailed] (仅当它仍是最新写) 并记一条节流 WARNING
+         * (无 adb 现场, 应用内日志是唯一诊断面); 取消不是失败, 原样上抛且不改变标志。
          *
          * @param block 返回 true = 确实写入成功 (清除 [saveFailed]); 返回 false = 没有写
          *   (如初始读取失败时的空白保存), 不改变失败标志。
          */
         private fun launchWrite(block: suspend () -> Boolean) {
+            val ticket = ++writeSequence
             viewModelScope.launch {
                 try {
-                    if (block()) _saveFailed.value = false
+                    if (block() && ticket == writeSequence) _saveFailed.value = false
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _saveFailed.value = true
+                    if (ticket == writeSequence) _saveFailed.value = true
                     VpnController.appLogThrottled(
                         "广告过滤设置保存失败 · ${e.message ?: e::class.simpleName ?: "unknown"}",
                         level = LogLevel.WARNING,

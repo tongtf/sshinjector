@@ -250,10 +250,15 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug
 
-      # 这里不再跑 assembleRelease (R8 smoke): release 签名已 fail-closed, 而本 job 的
-      # keystore 只在 push 且有 secrets 时才存在 (PR / workflow_dispatch / 无 secrets 的 push
-      # 必然失败)。release 构建 (含 R8/shrinkResources) 由 tag 触发的 build-release 覆盖,
-      # 那里 keystore restore 是必需步骤。
+      # 完整 assembleRelease 不在这里跑: release 签名已 fail-closed, 而本 job 的 keystore
+      # 只在 push 且有 secrets 时才存在 (PR / workflow_dispatch / 无 secrets 的 push 必然失败)。
+      # 但 R8/资源压缩的错误不能等到打 tag 才暴露: 下面两步只做 minify + resource shrink,
+      # 不打包不签名, 因此不需要 keystore (fail-closed 只覆盖 assembleRelease/bundleRelease/
+      # package*/sign*/install/publish 这些 release 产物任务)。带签名与指纹断言的完整 release
+      # 构建仍由 tag 触发的 build-release 覆盖 (那里 keystore restore 是必需步骤)。
+      - name: R8 smoke (release minify + resource shrink, no signing)
+        run: ./gradlew :app:minifyReleaseWithR8 :app:shrinkReleaseRes
+
       - name: Upload Debug APK
         uses: actions/upload-artifact@v5
         with:

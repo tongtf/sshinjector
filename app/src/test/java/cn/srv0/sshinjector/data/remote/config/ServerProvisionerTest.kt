@@ -507,6 +507,45 @@ class ServerProvisionerTest {
         }
 
     @Test
+    fun `conflict and missing pin warnings have independent throttle windows`() =
+        runBlocking {
+            // 假时钟: 两次 provisioning 落在同一个 10s 节流窗口内, 不靠 sleep 赌时序
+            var now = 1_000L
+            AppLogHub.resetForTest { now }
+            val first = HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:one")
+            val second = HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:two")
+            var call = 0
+            val alternating: (String, ByteArray?) -> ExecResult = { cmd, stdin ->
+                successHandler(if (call++ % 2 == 0) first else second)(cmd, stdin)
+            }
+
+            finishedOutcome(provisionerWith(alternating).provision(login, validPubKey).toList())
+            assertEquals(
+                "conflict warning must be emitted first",
+                1,
+                AppLogHub.auditSnapshot().count { it.message.contains("向导主机密钥不一致") },
+            )
+
+            // 同一窗口内另一类告警必须仍然可见: 共用节流键的话它会被上面的冲突告警压掉
+            now += 1_000L
+            finishedOutcome(provisionerWith(successHandler(null)).provision(login, validPubKey).toList())
+            assertEquals(
+                "missing-pin warning must not be throttled by the conflict warning",
+                1,
+                AppLogHub.auditSnapshot().count { it.message.contains("向导未能记录主机指纹") },
+            )
+
+            // 分键不等于取消节流: 同一类告警在窗口内仍只记一次
+            now += 1_000L
+            finishedOutcome(provisionerWith(alternating).provision(login, validPubKey).toList())
+            assertEquals(
+                "the same warning must still be throttled inside its window",
+                1,
+                AppLogHub.auditSnapshot().count { it.message.contains("向导主机密钥不一致") },
+            )
+        }
+
+    @Test
     fun `collector keeps the first value when later sessions agree`() {
         val key = HostKeyPresentation("example.com", 22, "ssh-ed25519", "SHA256:pin")
         val collector = HostKeyCollector()

@@ -260,6 +260,7 @@ fun LogScreen(
                     text = stringResource(R.string.log_redact_on_export),
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
                 )
                 Switch(
                     checked = redactOnExport,

@@ -1,9 +1,22 @@
 package cn.srv0.sshinjector.vpn
 
+import cn.srv0.sshinjector.data.remote.ssh.HostKeyTrustAnswer
+import cn.srv0.sshinjector.data.remote.ssh.HostKeyTrustCoordinator
+import cn.srv0.sshinjector.data.remote.ssh.HostKeyTrustGate
+import cn.srv0.sshinjector.domain.vpn.HostKeyPresentation
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -137,6 +150,55 @@ class SshVpnServiceLockTest {
             ),
         )
     }
+
+    /**
+     * 断开晚到的主机密钥确认 (缺陷 33): confirm 在入口才快照代际, 单次 cancelAll 盖不住
+     * "取消之后才进入"的确认; [lockCancellingPrompts] 必须在等锁期间反复取消。
+     *
+     * runTest 虚拟时间驱动: 第二个窗口 (1000ms) 就拿到锁, 而不是 120s 提示超时。
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `late confirm after disconnect request is cancelled in the lock wait and a later connect prompts again`() =
+        runTest {
+            val gate = HostKeyTrustGate { HostKeyTrustCoordinator(null) }
+            gate.setUiAvailable(true)
+            val sessionLock = Mutex()
+            val presentation = HostKeyPresentation("h.example", 2222, "ssh-ed25519", "SHA256:aaaa")
+            var cancels = 0
+
+            // 持锁的 connect: 第一次确认被 cancelAll 叫醒后立刻再发一次确认 --
+            // 它是在取消之后才进入 confirm 的, 旧实现里会照样发布新提示并再挂一个窗口。
+            val connect =
+                launch {
+                    sessionLock.withLock {
+                        gate.confirm(presentation)
+                        gate.confirm(presentation)
+                    }
+                }
+            runCurrent()
+            assertNotNull("第一条确认必须已发布", gate.pending.value)
+
+            val disconnect =
+                launch {
+                    lockCancellingPrompts(sessionLock) {
+                        cancels++
+                        gate.cancelAll()
+                    }
+                }
+            disconnect.join()
+
+            assertEquals("两次取消: 第一条在途, 第二条是取消之后才发布的", 2, cancels)
+            assertEquals("第二个窗口就退出, 不是 120s 提示超时", 1_000L, currentTime)
+            connect.join()
+
+            // 下一次连接重新提示且可以正常批准 (取消不是永久的)。
+            val next = async { gate.confirm(presentation) }
+            runCurrent()
+            val shown = requireNotNull(gate.pending.value)
+            assertTrue(gate.approve(shown.requestId))
+            assertEquals(HostKeyTrustAnswer.APPROVED, next.await())
+        }
 
     private companion object {
         const val TEST_TIMEOUT_MS = 10_000L
