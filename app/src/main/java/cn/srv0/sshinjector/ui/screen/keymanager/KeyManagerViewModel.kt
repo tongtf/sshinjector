@@ -5,9 +5,16 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.data.remote.ssh.KeyKind
 import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
+import cn.srv0.sshinjector.data.remote.ssh.deleteAllKeys
+import cn.srv0.sshinjector.data.remote.ssh.getKeyAlgorithm
+import cn.srv0.sshinjector.data.remote.ssh.getKeyCreationDate
+import cn.srv0.sshinjector.data.remote.ssh.isBiometricProtected
+import cn.srv0.sshinjector.data.remote.ssh.listKeyAliases
+import cn.srv0.sshinjector.ui.component.UiMessage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -46,7 +53,7 @@ class KeyManagerViewModel
         private val _activeKey = MutableStateFlow<KeyInfo?>(null)
         val activeKey = _activeKey.asStateFlow()
 
-        private val _error = MutableSharedFlow<String>(extraBufferCapacity = 1)
+        private val _error = MutableSharedFlow<UiMessage>(extraBufferCapacity = 1)
         val error = _error.asSharedFlow()
 
         /** T-24: 生成/导入成功信号 —— 页面据此才返回, 失败时留在原页并弹错误。 */
@@ -82,7 +89,7 @@ class KeyManagerViewModel
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _error.tryEmit("读取密钥列表失败: ${e.message}")
+                _error.tryEmit(UiMessage.Res(R.string.key_error_load, listOf(e.message.orEmpty())))
             }
         }
 
@@ -100,7 +107,7 @@ class KeyManagerViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("生成失败: ${e.message}")
+                    _error.tryEmit(UiMessage.Res(R.string.key_error_generate, listOf(e.message.orEmpty())))
                 }
             }
         }
@@ -118,7 +125,7 @@ class KeyManagerViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("导入失败: ${e.message}")
+                    _error.tryEmit(UiMessage.Res(R.string.key_error_import, listOf(e.message.orEmpty())))
                 }
             }
         }
@@ -135,7 +142,7 @@ class KeyManagerViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("导入失败: ${e.message}")
+                    _error.tryEmit(UiMessage.Res(R.string.key_error_import, listOf(e.message.orEmpty())))
                 }
             }
         }
@@ -159,7 +166,7 @@ class KeyManagerViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("删除失败: ${e.message}")
+                    _error.tryEmit(UiMessage.Res(R.string.key_error_delete, listOf(e.message.orEmpty())))
                     false
                 }
             }
@@ -174,7 +181,7 @@ class KeyManagerViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("删除失败: ${e.message}")
+                    _error.tryEmit(UiMessage.Res(R.string.key_error_delete, listOf(e.message.orEmpty())))
                     false
                 }
             }

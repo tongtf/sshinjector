@@ -1,11 +1,10 @@
 package cn.srv0.sshinjector.domain.vpn.tunnel
 
 import android.util.Log
-import cn.srv0.sshinjector.data.remote.tunnel.TunnelPluginFactory
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.exit.ExitHealth
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,7 +23,7 @@ import javax.inject.Singleton
 class TunnelManager
     @Inject
     constructor(
-        private val factories: Map<String, @JvmSuppressWildcards TunnelPluginFactory>,
+        private val factories: Map<String, @JvmSuppressWildcards TunnelPluginProvider>,
     ) {
         companion object {
             private const val TAG = "TunnelManager"

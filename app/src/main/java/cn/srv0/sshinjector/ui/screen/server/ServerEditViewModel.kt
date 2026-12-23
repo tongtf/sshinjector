@@ -2,12 +2,15 @@ package cn.srv0.sshinjector.ui.screen.server
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.data.remote.ssh.KnownHostsManager
 import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
+import cn.srv0.sshinjector.data.remote.ssh.listKeyAliases
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.usecase.ServerDeleter
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
+import cn.srv0.sshinjector.ui.component.UiMessage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,10 +41,10 @@ class ServerEditViewModel
         private val _keyAliases = MutableStateFlow<List<String>>(emptyList())
         val keyAliases = _keyAliases.asStateFlow()
 
-        private val _error = MutableSharedFlow<String>(extraBufferCapacity = 1)
+        private val _error = MutableSharedFlow<UiMessage>(extraBufferCapacity = 1)
         val error = _error.asSharedFlow()
 
-        private val _message = MutableSharedFlow<String>(extraBufferCapacity = 1)
+        private val _message = MutableSharedFlow<UiMessage>(extraBufferCapacity = 1)
         val message = _message.asSharedFlow()
 
         /**
@@ -93,7 +96,9 @@ class ServerEditViewModel
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _error.tryEmit("读取密钥列表失败: ${e.message}")
+                _error.tryEmit(
+                    UiMessage.Res(R.string.server_edit_error_load_keys, listOf(e.message.orEmpty())),
+                )
             }
         }
 
@@ -121,7 +126,12 @@ class ServerEditViewModel
                         // 清值保留原语义 (读失败 = 未知), 但只允许最新请求清, 且 resetHostKey
                         // 已把在途请求作废, 不会出现"重置后又被清掉/复活"。
                         if (requestId == fingerprintRequestId) {
-                            _error.tryEmit("读取主机指纹失败: ${e.message}")
+                            _error.tryEmit(
+                                UiMessage.Res(
+                                    R.string.server_edit_error_load_fingerprint,
+                                    listOf(e.message.orEmpty()),
+                                ),
+                            )
                             _storedFingerprint.value = null
                         }
                         return@launch
@@ -148,11 +158,16 @@ class ServerEditViewModel
                     serverRepository.resetHostKeyFingerprint(serverId)
                     // T-11: 重置后 UI 立即回到「尚未信任」, 无需等下次进页
                     _storedFingerprint.value = null
-                    _message.tryEmit("已重置服务器指纹（含已保存的信任记录），下次连接将重新信任该服务器")
+                    _message.tryEmit(UiMessage.Res(R.string.server_edit_fingerprint_reset))
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("重置指纹失败: ${e.message}")
+                    _error.tryEmit(
+                        UiMessage.Res(
+                            R.string.server_edit_error_reset_fingerprint,
+                            listOf(e.message.orEmpty()),
+                        ),
+                    )
                 }
             }
         }
@@ -170,7 +185,9 @@ class ServerEditViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("生成失败: ${e.message}")
+                    _error.tryEmit(
+                        UiMessage.Res(R.string.server_edit_error_generate_key, listOf(e.message.orEmpty())),
+                    )
                 }
             }
         }
@@ -188,7 +205,9 @@ class ServerEditViewModel
                     throw e
                 } catch (e: Exception) {
                     // 读失败 (Room 关闭/迁移异常/Keystore 解密失败) 只提示, 不让页面崩
-                    _error.tryEmit(e.message ?: "读取服务器配置失败")
+                    _error.tryEmit(
+                        e.message?.let { UiMessage.Text(it) } ?: UiMessage.Res(R.string.server_edit_error_load),
+                    )
                 }
             }
         }
@@ -208,7 +227,9 @@ class ServerEditViewModel
                     // I-7/R9: 异常文案已是人话 ("服务器已被删除" / 加密失败的具体原因),
                     // 统一提示原文; 不再固定套"加密失败"前缀 (会把并发删除说成加密问题)。
                     // 无论哪种异常都中止保存 —— 加密失败绝不降级为明文落库。
-                    _error.tryEmit(e.message ?: "保存失败")
+                    _error.tryEmit(
+                        e.message?.let { UiMessage.Text(it) } ?: UiMessage.Res(R.string.server_edit_error_save),
+                    )
                     return@launch
                 }
                 _saved.value = true
@@ -229,7 +250,9 @@ class ServerEditViewModel
                     // Room/Keystore 失败时不能让异常逃出 viewModelScope (进程崩溃 +
                     // onDone 永不触发 → 列表页一直停在"删除中")。与 save() 同口径:
                     // 提示原因并中止, 只有真正删掉才回调。
-                    _error.tryEmit(e.message ?: "删除失败")
+                    _error.tryEmit(
+                        e.message?.let { UiMessage.Text(it) } ?: UiMessage.Res(R.string.server_edit_error_delete),
+                    )
                     return@launch
                 }
                 onDone()

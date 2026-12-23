@@ -657,4 +657,30 @@
     <string name="tuning_signal_caps_raise">%1$d apps should have their per-app cap raised</string>
     <string name="settings_show_hints">Show field hints</string>
     <string name="settings_show_hints_desc">Turn off the inline explanations once you know the settings</string>
+
+    <!-- Q0-3: one-shot ViewModel messages (UiMessage) -->
+    <string name="server_list_error_load">Failed to load server list: %1$s</string>
+    <string name="server_list_error_delete">Delete failed: %1$s</string>
+    <string name="server_list_error_set_default">Failed to set as default: %1$s</string>
+    <string name="server_list_error_toggle_default">Failed to switch default server: %1$s</string>
+    <string name="server_list_error_missing">Server not found</string>
+    <string name="server_list_error_start_vpn">Failed to start VPN service: %1$s</string>
+    <string name="server_list_error_disconnect_vpn">Failed to disconnect VPN service: %1$s</string>
+    <string name="server_edit_error_load_keys">Failed to load key list: %1$s</string>
+    <string name="server_edit_error_load_fingerprint">Failed to read host fingerprint: %1$s</string>
+    <string name="server_edit_fingerprint_reset">Server fingerprint reset (including saved trust records). The server will be trusted again on the next connection.</string>
+    <string name="server_edit_error_reset_fingerprint">Failed to reset fingerprint: %1$s</string>
+    <string name="server_edit_error_generate_key">Generation failed: %1$s</string>
+    <string name="server_edit_error_load">Failed to load server configuration</string>
+    <string name="server_edit_error_save">Save failed</string>
+    <string name="server_edit_error_delete">Delete failed</string>
+    <string name="wizard_error_key_generate">Key generation failed: %1$s</string>
+    <string name="wizard_error_public_key">Failed to read public key: %1$s</string>
+    <string name="wizard_error_tampered">Script integrity check failed; it may have been tampered with</string>
+    <string name="wizard_error_save">Encryption failed, please retry: %1$s</string>
+    <string name="key_error_load">Failed to load key list: %1$s</string>
+    <string name="key_error_generate">Generation failed: %1$s</string>
+    <string name="key_error_import">Import failed: %1$s</string>
+    <string name="key_error_delete">Delete failed: %1$s</string>
+    <string name="key_algorithm_ecdsa_p384">ECDSA P-384 (Recommended)</string>
 </resources>

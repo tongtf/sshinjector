@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.data.local.RoomAppUsagePersistence
 import cn.srv0.sshinjector.data.local.dao.AppUsageDao
 import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
 import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
@@ -26,6 +27,7 @@ import java.time.format.DateTimeFormatter
  * - 自动优化不得把手动行降级成 AUTO;
  * - 写库失败不能丢数据 (回填内存, 下次再刷);
  * - 90 天保留/MAX_ROWS 有界清理不被"无新用量"跳过, 失败不置位;
+ * - 门控日与保留截止日来自同一次时钟读数;
  * - 并发累加不丢更新。
  */
 class AppUsageStoreTest {
@@ -117,9 +119,86 @@ class AppUsageStoreTest {
         }
     }
 
+    /**
+     * 直接实现 [AppUsagePersistence] 的记录型假端: 断言的是 store 对端口**调用了什么**
+     * (参数/次数/行数), 行删除的 SQL 语义仍由 [FakeDao] 与 Room 实现覆盖。
+     * 行数用可调计数模拟, 不为 2 万行上限分配真数据。
+     */
+    private class FakePersistence : AppUsagePersistence {
+        val added = mutableListOf<AppUsageDelta>()
+        var rows = 0
+        var rowsPerOldestDay = 1
+        var deleteBeforeCalls = 0
+        var lastDeleteBefore: Int? = null
+        var countAllCalls = 0
+        var oldestDayDeletes = 0
+        var failNextAdd = false
+        var failDeleteBeforeWith: Throwable? = null
+
+        override suspend fun add(delta: AppUsageDelta) {
+            if (failNextAdd) {
+                failNextAdd = false
+                error("db down")
+            }
+            added += delta
+        }
+
+        override suspend fun since(fromDay: Int): List<AppUsageDailyRow> = emptyList()
+
+        override suspend fun deleteBefore(beforeDay: Int): Int {
+            deleteBeforeCalls++
+            lastDeleteBefore = beforeDay
+            failDeleteBeforeWith?.let {
+                failDeleteBeforeWith = null
+                throw it
+            }
+            return 0
+        }
+
+        override suspend fun countAll(): Int {
+            countAllCalls++
+            return rows
+        }
+
+        override suspend fun deleteOldestDay(): Int {
+            oldestDayDeletes++
+            val removed = minOf(rowsPerOldestDay, rows)
+            rows -= removed
+            return removed
+        }
+
+        override suspend fun limits(): List<AppLimitOverride> = emptyList()
+
+        override suspend fun upsertLimits(overrides: List<AppLimitOverride>) = Unit
+
+        override suspend fun deleteLimits(uids: List<Int>) = Unit
+    }
+
     private fun newStore(): Pair<FakeDao, AppUsageStore> {
         val dao = FakeDao()
-        return dao to AppUsageStore(dao, ResourceLimits())
+        return dao to AppUsageStore(RoomAppUsagePersistence(dao), ResourceLimits())
+    }
+
+    private fun newStoreWithRecordingPersistence(): Pair<FakePersistence, AppUsageStore> {
+        val persistence = FakePersistence()
+        return persistence to AppUsageStore(persistence, ResourceLimits())
+    }
+
+    /** `lastRetentionDay` 是私有的自然日门; 跨天用例只能直接改它来模拟午夜。 */
+    private fun lastRetentionDay(store: AppUsageStore): Int =
+        AppUsageStore::class.java
+            .getDeclaredField("lastRetentionDay")
+            .apply { isAccessible = true }
+            .getInt(store)
+
+    private fun setLastRetentionDay(
+        store: AppUsageStore,
+        day: Int,
+    ) {
+        AppUsageStore::class.java
+            .getDeclaredField("lastRetentionDay")
+            .apply { isAccessible = true }
+            .setInt(store, day)
     }
 
     /** 相对今天的合法 `yyyyMMdd`, 与 store 内部 `todayKey()` 同源 (避免硬编码日期落在保留窗之外)。 */
@@ -196,7 +275,7 @@ class AppUsageStoreTest {
     fun `flush requeues rows when the write fails`() =
         runBlocking {
             val (dao, store) = newStore()
-            store.recordClose(uid = 5, upBytes = 100, downBytes = 200, lifetimeMs = 1000)
+            store.recordClose(uid = 5, pkg = "com.example.app", upBytes = 100, downBytes = 200, lifetimeMs = 1000)
             dao.failNextAdd = true
             store.flush()
             assertTrue("失败的写入必须回填, 不能丢", dao.rows.isEmpty())
@@ -205,6 +284,7 @@ class AppUsageStoreTest {
             assertEquals(100L, row.upBytes)
             assertEquals(200L, row.downBytes)
             assertEquals(1, row.conns)
+            assertEquals("回填重试也必须带上已解析的包名", "com.example.app", row.pkg)
         }
 
     @Test
@@ -327,6 +407,51 @@ class AppUsageStoreTest {
         }
 
     @Test
+    fun `flush persists the package name reported at close`() =
+        runBlocking {
+            val (dao, store) = newStore()
+            store.recordClose(uid = 31, pkg = "com.example.browser", upBytes = 10, downBytes = 20, lifetimeMs = 30)
+
+            store.flush()
+
+            assertEquals(
+                "recordClose 的 pkg 必须落库",
+                "com.example.browser",
+                dao.rows.values
+                    .single()
+                    .pkg,
+            )
+        }
+
+    @Test
+    fun `a null package never overwrites the persisted name`() =
+        runBlocking {
+            val (dao, store) = newStore()
+            store.recordClose(uid = 32, pkg = "com.example.browser", upBytes = 1, downBytes = 0, lifetimeMs = 1)
+            // 同一窗口内又来一条拿不到包名的连接: 内存合并不得把已有值抹成 null
+            store.recordClose(uid = 32, pkg = null, upBytes = 1, downBytes = 0, lifetimeMs = 1)
+            store.flush()
+            assertEquals(
+                "同窗口内 pkg=null 不得覆盖",
+                "com.example.browser",
+                dao.rows.values
+                    .single()
+                    .pkg,
+            )
+
+            // 下一个窗口只有 pkg=null: DAO 的 COALESCE(excluded.pkg, pkg) 必须保留旧值
+            store.recordClose(uid = 32, pkg = null, upBytes = 1, downBytes = 0, lifetimeMs = 1)
+            store.flush()
+            assertEquals(
+                "跨窗口 pkg=null 不得覆盖",
+                "com.example.browser",
+                dao.rows.values
+                    .single()
+                    .pkg,
+            )
+        }
+
+    @Test
     fun `refreshLimits publishes caps categories and manual uids`() =
         runBlocking {
             val limits = ResourceLimits()
@@ -335,10 +460,169 @@ class AppUsageStoreTest {
                     dao.limits[7] = AppLimitEntity(uid = 7, category = AppCategory.VIDEO.name, maxConns = 9)
                     dao.limits[8] = AppLimitEntity(uid = 8, source = AppLimitEntity.SOURCE_AUTO, maxConns = 4)
                 }
-            AppUsageStore(dao, limits).refreshLimits()
+            AppUsageStore(RoomAppUsagePersistence(dao), limits).refreshLimits()
             assertEquals(9, limits.appCaps[7])
             assertEquals(AppCategory.VIDEO, limits.appCategories[7])
             assertTrue(7 in limits.manualAppUids)
             assertFalse("AUTO 行不算手动锁定", 8 in limits.manualAppUids)
+        }
+
+    @Test
+    fun `retention uses the 90 day cutoff and is gated per calendar day`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            assertEquals("会话开始时门是关着的", 0, lastRetentionDay(store))
+
+            store.flush()
+
+            // RETENTION_DAYS = 90: 保留最近 90 天 = 删 day < 今天-89。
+            assertEquals(dayKey(89), persistence.lastDeleteBefore)
+            assertEquals(1, persistence.deleteBeforeCalls)
+            assertEquals(1, persistence.countAllCalls)
+            assertEquals("成功后记录当天", AppUsageStore.todayKey(), lastRetentionDay(store))
+
+            store.flush()
+            assertEquals("同一自然日不得重复清理", 1, persistence.deleteBeforeCalls)
+            assertEquals("门挡住的应是整段清理 (含 countAll)", 1, persistence.countAllCalls)
+        }
+
+    @Test
+    fun `retention cutoff derives from the same date as the gate`() {
+        // 固定日期锁死"保留含今天在内的 90 天" = 截止日 = 今天-89, 覆盖跨年与闰日:
+        // 截止日只由传入的日期决定, 不再有第二次时钟读数, 跨午夜不可能差一天。
+        assertEquals(20260925, AppUsageStore.retentionCutoff(LocalDate.of(2026, 12, 23)))
+        assertEquals(20231203, AppUsageStore.retentionCutoff(LocalDate.of(2024, 3, 1)))
+        assertEquals(20231202, AppUsageStore.retentionCutoff(LocalDate.of(2024, 2, 29)))
+        assertEquals(20241004, AppUsageStore.retentionCutoff(LocalDate.of(2025, 1, 1)))
+
+        // 运行时口径: 门控日 (todayKey) 与截止日出自同一个 today, 且截止日严格早于门控日。
+        val today = LocalDate.now()
+        assertEquals(dayKey(89), AppUsageStore.retentionCutoff(today))
+        assertTrue(
+            "截止日必须早于门控日, 实际 ${AppUsageStore.retentionCutoff(today)} / ${AppUsageStore.todayKey()}",
+            AppUsageStore.retentionCutoff(today) < AppUsageStore.todayKey(),
+        )
+    }
+
+    @Test
+    fun `retention failure keeps the day open and the window is still flushed`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.failDeleteBeforeWith = IllegalStateException("busy")
+            store.recordClose(uid = 41, upBytes = 5, downBytes = 1, lifetimeMs = 2)
+
+            store.flush()
+
+            assertEquals(1, persistence.deleteBeforeCalls)
+            assertEquals("清理失败不能置位", 0, lastRetentionDay(store))
+            assertEquals("清理失败不影响本窗口落盘", listOf(41), persistence.added.map { it.uid })
+
+            store.flush()
+            assertEquals("下一次 flush 必须重试", 2, persistence.deleteBeforeCalls)
+            assertEquals("重试仍是同一个截止日", dayKey(89), persistence.lastDeleteBefore)
+            assertEquals(AppUsageStore.todayKey(), lastRetentionDay(store))
+        }
+
+    @Test
+    fun `retention cancellation is rethrown and retried later`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.failDeleteBeforeWith = CancellationException("cancelled")
+            store.recordClose(uid = 42, upBytes = 1, downBytes = 0, lifetimeMs = 1)
+
+            var cancelled = false
+            try {
+                store.flush()
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+
+            assertTrue("取消必须原样上抛", cancelled)
+            assertEquals("取消不是失败: 不置位", 0, lastRetentionDay(store))
+            assertTrue("取消时本窗口尚未 drain, 数据仍在内存", persistence.added.isEmpty())
+
+            store.flush()
+            assertEquals(2, persistence.deleteBeforeCalls)
+            assertEquals(42, persistence.added.single().uid)
+            assertEquals("重试的增量仍记在当天", AppUsageStore.todayKey(), persistence.added.single().day)
+        }
+
+    @Test
+    fun `a failed write requeues without re-running retention`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            store.recordClose(uid = 51, upBytes = 7, downBytes = 0, lifetimeMs = 1)
+            persistence.failNextAdd = true
+
+            store.flush()
+
+            assertEquals("保留已成功, 当天置位", 1, persistence.deleteBeforeCalls)
+            assertTrue("写失败不得留下半截行", persistence.added.isEmpty())
+
+            store.flush()
+
+            assertEquals("写失败重试不得重复清理", 1, persistence.deleteBeforeCalls)
+            val delta = persistence.added.single()
+            assertEquals(51, delta.uid)
+            assertEquals(7L, delta.upBytes)
+            assertEquals(AppUsageStore.todayKey(), delta.day)
+        }
+
+    @Test
+    fun `max rows eviction stops at the cap`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.rows = 23_500
+            persistence.rowsPerOldestDay = 500
+
+            store.flush()
+
+            // 23500 -> 7 天 × 500 = 20000: 恰好到达上限即停 (判据是 > 而不是 >=)。
+            assertEquals(7, persistence.oldestDayDeletes)
+            assertEquals(20_000, persistence.rows)
+        }
+
+    @Test
+    fun `max rows eviction is capped per cycle`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.rows = 100_000
+            persistence.rowsPerOldestDay = 1
+
+            store.flush()
+
+            assertEquals("单次巡检最多淘汰 30 天", 30, persistence.oldestDayDeletes)
+            assertEquals("到达单轮上限后即使仍超限也停下", 99_970, persistence.rows)
+
+            store.flush()
+            assertEquals("当天已置位, 剩余淘汰留到下一个自然日", 30, persistence.oldestDayDeletes)
+        }
+
+    @Test
+    fun `max rows eviction stops when the oldest day is already gone`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            persistence.rows = 25_000
+            persistence.rowsPerOldestDay = 0
+
+            store.flush()
+
+            assertEquals("deleteOldestDay 返回 0 必须跳出, 不能空转", 1, persistence.oldestDayDeletes)
+        }
+
+    @Test
+    fun `day rollover re-arms retention`() =
+        runBlocking {
+            val (persistence, store) = newStoreWithRecordingPersistence()
+            store.flush()
+            assertEquals(1, persistence.deleteBeforeCalls)
+
+            // 模拟午夜: 上一次清理记在昨天。
+            setLastRetentionDay(store, dayKey(1))
+            store.flush()
+
+            assertEquals("自然日变化必须重新清理", 2, persistence.deleteBeforeCalls)
+            assertEquals(dayKey(89), persistence.lastDeleteBefore)
+            assertEquals(AppUsageStore.todayKey(), lastRetentionDay(store))
         }
 }

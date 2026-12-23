@@ -33,8 +33,8 @@
 <div class="wrap">
   <p class="eyebrow">ARCHITECTURE · SSHINJECTOR</p>
   <h1>系统架构</h1>
-  <p class="sub">Android 14+ SSH SOCKS5 代理 — UI / VPN 引擎 / 本地代理与持久化三层</p>
-  <div class="stale"><b>⚠ 图集已过期：</b>本图集最后同步于 <b>2026-10-08</b>，部分细节（file:line、容量常量、新功能）已滞后；现状以仓库根 <b>AGENTS.md</b> 为准。本图未画出域名统计栈 / TunWriter / SshIoDispatcher / 隧道插件等新增结构。</div>
+  <p class="sub">Android 13+ (minSdk 33) SSH SOCKS5 代理 — UI / VPN 引擎 / 本地代理与持久化三层</p>
+  <div class="stale"><b>⚠ 图集部分过期：</b>主图的 <b>file:line</b> 最后同步于 <b>2026-10-08</b>，只画三层骨架。<b>2026-12-22</b> 重构后巨型文件已按职责拆分（Socks5* / Dns* / Vpn* / Jsch* / SshKey*），下方文字列出拆分现状；本页新增的 B2 端口图与 domain 协作图不含行号。域名统计栈 / TunWriter / SshIoDispatcher / 隧道插件等结构仍未展开，现状以 <b>AGENTS.md</b> 与 <b>docs/specs/2026-12-22-handoff.md</b> 为准。</div>
   <div class="fig">
   <svg viewBox="0 0 1240 880" xmlns="http://www.w3.org/2000/svg" font-family="'Roboto',sans-serif">
     <defs>
@@ -162,7 +162,253 @@
     <text x="456" y="869" fill="#73777f" font-size="9" font-family="'Geist Mono',monospace">核心控制器</text>
   </svg>
   </div>
-  <p class="foot">SSHInjector · docs/diagrams/architecture-system.html · 生成于功能逻辑梳理工作流</p>
+  <p class="sub" style="margin-top:14px; font-size:13px; line-height:1.7">
+    <b>2026-12-22 拆分现状</b>（单文件 600 行预算，<code>scripts/check_file_size.py</code>）：
+    <code>Socks5ProxyServer</code> 390 → + <code>Socks5Connection</code> / <code>Socks5Handshake</code> / <code>Socks5Relay</code> / <code>Socks5TargetConnector</code>；
+    <code>TcpStateMachine</code> 3002 → 599 → + <code>TcpConnection</code> / <code>TcpPacketBuilder</code> / <code>TcpDownlink</code> / <code>TcpUplink</code> / <code>TcpHandshake</code> / <code>TcpSocksHandshake</code> / <code>TcpFakeIpLease</code> / <code>TcpDiagnostics</code>；
+    <code>DnsInterceptor</code> 1611 → 411 → + <code>DnsFakeIp</code> / <code>DnsCache</code> / <code>DnsSystemResolver</code> / <code>DnsQueryPipeline</code> 507 / <code>DnsResponseQueue</code> / <code>DnsDiagnostics</code>；
+    <code>SshVpnService</code> 1710 → 594 → + <code>VpnNotificationController</code> / <code>VpnNetworkMonitor</code> / <code>VpnHealthProbeRunner</code> / <code>VpnInterfaceFactory</code> / <code>VpnObservers</code> / <code>VpnReconnectScheduler</code>；
+    <code>VpnController</code> 2491 → ≤600（仍在收口, 行数随活跃流变化）→ + <code>VpnTunIo</code> 436 / <code>VpnStatsPublisher</code> 264 / <code>VpnResourceController</code> 292 / <code>VpnExitCoordinator</code> 259 / <code>VpnRoutePlanner</code> 185 / <code>VpnSessionLifecycle</code> 447 / <code>VpnPacketRouting</code> 339；
+    <code>JschSshClient</code> 2215 → 495 → + <code>SshSessionPool</code> 531 / <code>JschTunnelChannel</code> / <code>RemoteCommandRunner</code> / <code>JschPoolHealth</code> / <code>ChannelOpenPlanner</code> / <code>JschChannelFactory</code> / <code>JschKnownHosts</code> / <code>JschSessionAlgorithms</code> / <code>TunedSocketFactory</code> / <code>ChannelOpenBudget</code> / <code>RoundTripProbe</code>；
+    <code>SshKeyManager</code> 1023 → 483 → + <code>SshKeyAuth</code> / <code>SshKeyEncoding</code> / <code>SshKeyValidation</code>。
+    UI 同样拆分（SettingsScreen / ServerEditScreen / DashboardScreen / DomainStatsScreen / MainViewModel 等，见 handoff §2.2）。
+    <b>当前</b>：<code>scripts/file_size_allowlist.json</code> 为空，<code>check_file_size.py --strict</code> 通过，全部 main 源文件 ≤600 行。
+  </p>
+  <p class="eyebrow" style="margin:30px 0 10px">B2 · DOMAIN 端口 → DATA 实现</p>
+  <div class="fig">
+  <svg viewBox="0 0 1240 470" xmlns="http://www.w3.org/2000/svg" font-family="'Roboto',sans-serif">
+    <defs>
+      <marker id="arrow-b2" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+        <polygon points="0 0, 8 3, 0 6" fill="#535f70"/>
+      </marker>
+    </defs>
+
+    <rect x="24" y="16" width="1192" height="404" rx="8" fill="rgba(25,28,32,0.02)" stroke="rgba(25,28,32,0.10)" stroke-width="0.8"/>
+    <rect x="40" y="20" width="250" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="165" y="29" fill="rgba(25,28,32,0.40)" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.14em">B2 LAYERING · PORTS</text>
+
+    <text x="255" y="58" fill="#535f70" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.10em">DOMAIN · 端口 (interface)</text>
+    <text x="620" y="58" fill="#73777f" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.10em">HILT 绑定</text>
+    <text x="985" y="58" fill="#535f70" font-size="9" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.10em">DATA · 实现</text>
+
+    <!-- ServerStore -->
+    <rect x="90" y="72" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="90" y="72" width="330" height="30" rx="5" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <text x="255" y="86" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">ServerStore</text>
+    <text x="255" y="97" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">domain/repository</text>
+    <path d="M 424,87 H 816" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-b2)"/>
+    <rect x="566" y="81" width="108" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="620" y="90" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">@Provides · AppModule</text>
+    <rect x="820" y="72" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="820" y="72" width="330" height="30" rx="5" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="985" y="86" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">ServerRepositoryImpl</text>
+    <text x="985" y="97" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">data/repository</text>
+
+    <!-- ProxyExitStore -->
+    <rect x="90" y="114" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="90" y="114" width="330" height="30" rx="5" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <text x="255" y="128" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">ProxyExitStore</text>
+    <text x="255" y="139" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">domain/repository</text>
+    <path d="M 424,129 H 816" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-b2)"/>
+    <rect x="566" y="123" width="108" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="620" y="132" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">@Provides · AppModule</text>
+    <rect x="820" y="114" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="820" y="114" width="330" height="30" rx="5" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="985" y="128" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">ProxyExitRepositoryImpl</text>
+    <text x="985" y="139" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">data/repository</text>
+
+    <!-- LastServerStore -->
+    <rect x="90" y="156" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="90" y="156" width="330" height="30" rx="5" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <text x="255" y="170" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">LastServerStore</text>
+    <text x="255" y="181" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">domain/repository</text>
+    <path d="M 424,171 H 816" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-b2)"/>
+    <rect x="551" y="165" width="138" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="620" y="174" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">@Binds · LastServerModule</text>
+    <rect x="820" y="156" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="820" y="156" width="330" height="30" rx="5" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="985" y="170" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">SettingsLastServerStore</text>
+    <text x="985" y="181" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">data/local</text>
+
+    <!-- RoutingTableSource -->
+    <rect x="90" y="198" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="90" y="198" width="330" height="30" rx="5" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <text x="255" y="212" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">RoutingTableSource</text>
+    <text x="255" y="223" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">domain/vpn/routing</text>
+    <path d="M 424,213 H 816" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-b2)"/>
+    <rect x="547" y="207" width="146" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="620" y="216" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">@Binds · RoutingTableModule</text>
+    <rect x="820" y="198" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="820" y="198" width="330" height="30" rx="5" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="985" y="212" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">SettingsRoutingTableSource</text>
+    <text x="985" y="223" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">data/local</text>
+
+    <!-- RoutingTextStore -->
+    <rect x="90" y="240" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="90" y="240" width="330" height="30" rx="5" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <text x="255" y="254" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">RoutingTextStore</text>
+    <text x="255" y="265" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">domain/vpn/routing</text>
+    <path d="M 424,255 H 816" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-b2)"/>
+    <rect x="556" y="249" width="128" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="620" y="258" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">@Binds · RoutingModule</text>
+    <rect x="820" y="240" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="820" y="240" width="330" height="30" rx="5" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="985" y="254" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">SettingsRoutingTextStore</text>
+    <text x="985" y="265" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">data/local</text>
+
+    <!-- StatsListStore -->
+    <rect x="90" y="282" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="90" y="282" width="330" height="30" rx="5" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <text x="255" y="296" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">StatsListStore</text>
+    <text x="255" y="307" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">domain/usecase</text>
+    <path d="M 424,297 H 816" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-b2)"/>
+    <rect x="561" y="291" width="118" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="620" y="300" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">@Binds · StatsModule</text>
+    <rect x="820" y="282" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="820" y="282" width="330" height="30" rx="5" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="985" y="296" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">SettingsStatsListStore</text>
+    <text x="985" y="307" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">data/local</text>
+
+    <!-- AppUsagePersistence -->
+    <rect x="90" y="324" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="90" y="324" width="330" height="30" rx="5" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <text x="255" y="338" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">AppUsagePersistence</text>
+    <text x="255" y="349" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">domain/vpn</text>
+    <path d="M 424,339 H 816" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-b2)"/>
+    <rect x="561" y="333" width="118" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="620" y="342" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">@Binds · UsageModule</text>
+    <rect x="820" y="324" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="820" y="324" width="330" height="30" rx="5" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="985" y="338" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">RoomAppUsagePersistence</text>
+    <text x="985" y="349" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">data/local</text>
+
+    <!-- TunnelPluginProvider -->
+    <rect x="90" y="366" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="90" y="366" width="330" height="30" rx="5" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <text x="255" y="380" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">TunnelPluginProvider</text>
+    <text x="255" y="391" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">domain/vpn/tunnel</text>
+    <path d="M 424,381 H 816" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-b2)"/>
+    <rect x="542" y="375" width="156" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="620" y="384" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">@Binds · TunnelFactoryModule</text>
+    <rect x="820" y="366" width="330" height="30" rx="5" fill="#f8f9ff"/>
+    <rect x="820" y="366" width="330" height="30" rx="5" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="985" y="380" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">TunnelPluginFactory</text>
+    <text x="985" y="391" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">data/remote/tunnel</text>
+
+    <!-- legend -->
+    <rect x="90" y="432" width="42" height="14" rx="4" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="0.8"/>
+    <text x="140" y="442" fill="#73777f" font-size="9" font-family="'Geist Mono',monospace">domain 端口</text>
+    <rect x="262" y="432" width="42" height="14" rx="4" fill="#ffffff" stroke="#191c20" stroke-width="0.8"/>
+    <text x="312" y="442" fill="#73777f" font-size="9" font-family="'Geist Mono',monospace">data 实现</text>
+    <line x1="430" y1="439" x2="470" y2="439" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-b2)"/>
+    <text x="478" y="442" fill="#73777f" font-size="9" font-family="'Geist Mono',monospace">Hilt 绑定 (@Provides / @Binds)</text>
+  </svg>
+  </div>
+  <p class="sub" style="margin-top:12px; font-size:13px; line-height:1.7">
+    <b>B2 分层</b>：domain 只声明端口，data 提供实现，Hilt 在 <code>di/</code> 绑定。
+    <code>ServerStore</code> / <code>ProxyExitStore</code> 由 <code>AppModule</code> 的 <code>@Provides</code> 绑定（实现是 <code>data/repository</code> 的 Room 仓储）；
+    其余是 <code>@Binds</code> 窄端口。<code>TunnelPluginProvider</code> 的实际绑定是 <code>Socks5TunnelPluginFactory</code>（<code>TunnelPluginFactory</code> 的子类型），
+    由 <code>TunnelFactoryModule</code> 以 <code>@IntoMap @StringKey("socks5")</code> 注册，<code>TunnelManager</code> 只依赖端口。
+    旧注入名 <code>ServerRepository</code> / <code>ProxyExitRepository</code> 仍是端口的 typealias。
+  </p>
+
+  <p class="eyebrow" style="margin:30px 0 10px">DOMAIN 协作点 · LOG SINK 与网络选择</p>
+  <div class="fig">
+  <svg viewBox="0 0 1240 400" xmlns="http://www.w3.org/2000/svg" font-family="'Roboto',sans-serif">
+    <defs>
+      <marker id="arrow-d3" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+        <polygon points="0 0, 8 3, 0 6" fill="#535f70"/>
+      </marker>
+      <marker id="arrow-d3-dash" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+        <polygon points="0 0, 8 3, 0 6" fill="#73777f"/>
+      </marker>
+    </defs>
+
+    <!-- left: application log -->
+    <rect x="24" y="16" width="580" height="330" rx="8" fill="rgba(25,28,32,0.02)" stroke="rgba(25,28,32,0.10)" stroke-width="0.8"/>
+    <rect x="40" y="20" width="250" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="165" y="29" fill="rgba(25,28,32,0.40)" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.14em">APPLICATION LOG · domain/obs</text>
+
+    <rect x="244" y="52" width="120" height="40" rx="6" fill="#f8f9ff"/>
+    <rect x="244" y="52" width="120" height="40" rx="6" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="304" y="70" fill="#191c20" font-size="10.5" font-weight="600" text-anchor="middle">调用方</text>
+    <text x="304" y="82" fill="#73777f" font-size="7.5" font-family="'Geist Mono',monospace" text-anchor="middle">数据面 · UI · Service</text>
+
+    <rect x="184" y="116" width="240" height="60" rx="6" fill="#f8f9ff"/>
+    <rect x="184" y="116" width="240" height="60" rx="6" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <rect x="192" y="122" width="34" height="12" rx="2" fill="transparent" stroke="#1565c0" stroke-width="0.8"/>
+    <text x="209" y="131" fill="#1565c0" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">LOG</text>
+    <text x="304" y="146" fill="#191c20" font-size="12" font-weight="600" text-anchor="middle">AppLogHub</text>
+    <text x="304" y="161" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">object · 唯一落盘出口</text>
+
+    <rect x="36" y="118" width="130" height="56" rx="6" fill="#f8f9ff"/>
+    <rect x="36" y="118" width="130" height="56" rx="6" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="101" y="142" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">LogViewModel</text>
+    <text x="101" y="156" fill="#73777f" font-size="7.5" font-family="'Geist Mono',monospace" text-anchor="middle">logFlow · replay=500</text>
+
+    <rect x="452" y="118" width="140" height="56" rx="6" fill="#f8f9ff"/>
+    <rect x="452" y="118" width="140" height="56" rx="6" fill="#ffffff" stroke="#73777f" stroke-width="1" stroke-dasharray="4,3"/>
+    <text x="522" y="142" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">VpnController</text>
+    <text x="522" y="156" fill="#73777f" font-size="7.5" font-family="'Geist Mono',monospace" text-anchor="middle">转发壳 · 接线中</text>
+
+    <rect x="244" y="228" width="120" height="48" rx="6" fill="#f8f9ff"/>
+    <rect x="244" y="228" width="120" height="48" rx="6" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="304" y="250" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">AppMetrics</text>
+    <text x="304" y="264" fill="#73777f" font-size="7.5" font-family="'Geist Mono',monospace" text-anchor="middle">WARNING/ERROR 归因</text>
+
+    <path d="M 304,92 V 116" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-d3)"/>
+    <text x="310" y="108" fill="#7a8399" font-size="8" font-family="'Geist Mono',monospace">appLog()</text>
+    <path d="M 184,146 H 166" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-d3)"/>
+    <path d="M 424,146 H 452" fill="none" stroke="#73777f" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow-d3-dash)"/>
+    <text x="438" y="140" fill="#7a8399" font-size="7.5" font-family="'Geist Mono',monospace" text-anchor="middle">接线中</text>
+    <path d="M 304,176 V 228" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-d3)"/>
+
+    <text x="304" y="308" fill="#73777f" font-size="9" text-anchor="middle">已抽出: 日志出口与 VPN 编排解耦; VpnController 只保留同名转发壳</text>
+    <text x="304" y="324" fill="#73777f" font-size="9" text-anchor="middle">最终接线仍在收口 (AppLogHub 是进程级单例, 数据面可直接写)</text>
+
+    <!-- right: network selection -->
+    <rect x="636" y="16" width="580" height="330" rx="8" fill="rgba(25,28,32,0.02)" stroke="rgba(25,28,32,0.10)" stroke-width="0.8"/>
+    <rect x="652" y="20" width="260" height="12" rx="2" fill="#f8f9ff"/>
+    <text x="782" y="29" fill="rgba(25,28,32,0.40)" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.14em">NETWORK SELECTION · domain/vpn</text>
+
+    <rect x="796" y="64" width="260" height="56" rx="6" fill="#f8f9ff"/>
+    <rect x="796" y="64" width="260" height="56" rx="6" fill="rgba(21,101,192,0.08)" stroke="#1565c0" stroke-width="1"/>
+    <rect x="804" y="70" width="38" height="12" rx="2" fill="transparent" stroke="#1565c0" stroke-width="0.8"/>
+    <text x="823" y="79" fill="#1565c0" font-size="7" font-family="'Geist Mono',monospace" text-anchor="middle" letter-spacing="0.08em">PURE</text>
+    <text x="926" y="98" fill="#191c20" font-size="12" font-weight="600" text-anchor="middle">PhysicalNetworkSelector</text>
+    <text x="926" y="112" fill="#73777f" font-size="8" font-family="'Geist Mono',monospace" text-anchor="middle">object · 纯逻辑 (JVM 可测)</text>
+
+    <rect x="846" y="180" width="170" height="64" rx="6" fill="#f8f9ff"/>
+    <rect x="846" y="180" width="170" height="64" rx="6" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="931" y="204" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">VpnRoutePlanner</text>
+    <text x="931" y="218" fill="#73777f" font-size="7.5" font-family="'Geist Mono',monospace" text-anchor="middle">domain/usecase</text>
+    <text x="931" y="230" fill="#73777f" font-size="7.5" font-family="'Geist Mono',monospace" text-anchor="middle">getSystemDnsServers()</text>
+
+    <rect x="1036" y="180" width="170" height="64" rx="6" fill="#f8f9ff"/>
+    <rect x="1036" y="180" width="170" height="64" rx="6" fill="#ffffff" stroke="#191c20" stroke-width="1"/>
+    <text x="1121" y="204" fill="#191c20" font-size="11" font-weight="600" text-anchor="middle">VpnNetworkMonitor</text>
+    <text x="1121" y="218" fill="#73777f" font-size="7.5" font-family="'Geist Mono',monospace" text-anchor="middle">vpn/</text>
+    <text x="1121" y="230" fill="#73777f" font-size="7.5" font-family="'Geist Mono',monospace" text-anchor="middle">currentPhysicalNetworkId()</text>
+
+    <path d="M 926,120 V 150" fill="none" stroke="#535f70" stroke-width="1.2"/>
+    <path d="M 926,150 H 1121" fill="none" stroke="#535f70" stroke-width="1.2"/>
+    <path d="M 926,150 V 180" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-d3)"/>
+    <path d="M 1121,150 V 180" fill="none" stroke="#535f70" stroke-width="1.2" marker-end="url(#arrow-d3)"/>
+
+    <rect x="656" y="270" width="550" height="44" rx="6" fill="rgba(25,28,32,0.03)" stroke="rgba(25,28,32,0.30)" stroke-width="1" stroke-dasharray="4,3"/>
+    <text x="931" y="288" fill="#535f70" font-size="8.5" text-anchor="middle">输入 = PhysicalNetworkSnapshot[] (id · isVpn · 传输 · INTERNET · VALIDATED · DNS)</text>
+    <text x="931" y="302" fill="#73777f" font-size="8.5" text-anchor="middle">Android 类型只在边界映射; 排序语义共用一份, 不再各写一遍</text>
+  </svg>
+  </div>
+  <p class="sub" style="margin-top:12px; font-size:13px; line-height:1.7">
+    <b>AppLogHub</b>（<code>domain/obs</code>）是应用内日志的唯一落盘出口：数据面 / UI / VpnService 直接 <code>appLog</code> / <code>appLogThrottled</code>，
+    <code>AppMetrics</code> 只在 <code>addLog</code> 计数，<code>LogViewModel</code> 订阅 <code>logFlow</code>（replay=500）；<code>VpnController</code> 目前只是同名转发壳，最终接线仍在进行中。
+    <b>PhysicalNetworkSelector</b>（<code>domain/vpn</code>）把“排除 VPN 网络、VALIDATED 优先、v4 先于 v6”收敛成纯函数，
+    由 <code>VpnRoutePlanner.getSystemDnsServers()</code> 与 <code>VpnNetworkMonitor.currentPhysicalNetworkId()</code> 共用；
+    Android 的 <code>NetworkCapabilities</code> / <code>LinkProperties</code> 只在边界映射成 <code>PhysicalNetworkSnapshot</code>。
+  </p>
+
+  <p class="foot">SSHInjector · docs/diagrams/architecture-system.html · 生成于功能逻辑梳理工作流 · 2026-12-22 同步拆分清单、B2 端口映射与 domain 协作点</p>
 </div>
 </body>
 </html>

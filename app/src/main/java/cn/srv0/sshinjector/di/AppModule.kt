@@ -5,7 +5,11 @@ import cn.srv0.sshinjector.data.local.database.AppDatabase
 import cn.srv0.sshinjector.data.remote.config.ServerProvisioner
 import cn.srv0.sshinjector.data.remote.ssh.JschSshClient
 import cn.srv0.sshinjector.data.remote.ssh.RemoteCommandExecutor
+import cn.srv0.sshinjector.data.repository.ProxyExitRepositoryImpl
+import cn.srv0.sshinjector.data.repository.ServerRepositoryImpl
 import cn.srv0.sshinjector.domain.model.ServerProvisionerContract
+import cn.srv0.sshinjector.domain.repository.ProxyExitStore
+import cn.srv0.sshinjector.domain.repository.ServerStore
 import cn.srv0.sshinjector.domain.vpn.AppIdentity
 import cn.srv0.sshinjector.domain.vpn.AppUidResolver
 import cn.srv0.sshinjector.domain.vpn.ConnectivityAppUidResolver
@@ -37,6 +41,18 @@ object AppModule {
     @Provides
     @Singleton
     fun provideProxyExitDao(db: AppDatabase): cn.srv0.sshinjector.data.local.dao.ProxyExitDao = db.proxyExitDao()
+
+    /**
+     * B2 分层收敛: domain 只依赖端口, Room 实现由 data/repository 提供并在此绑定。
+     * 旧名 `domain.usecase.ServerRepository` 是 [ServerStore] 的 typealias, 注入点零改动。
+     */
+    @Provides
+    @Singleton
+    fun provideServerStore(impl: ServerRepositoryImpl): ServerStore = impl
+
+    @Provides
+    @Singleton
+    fun provideProxyExitStore(impl: ProxyExitRepositoryImpl): ProxyExitStore = impl
 
     @Provides
     fun provideAppUsageDao(db: AppDatabase): cn.srv0.sshinjector.data.local.dao.AppUsageDao = db.appUsageDao()

@@ -5,9 +5,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import cn.srv0.sshinjector.data.local.SettingsLastServerStore
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -24,11 +25,13 @@ class BootReceiver : BroadcastReceiver() {
             // goAsync: 持有广播时间窗口, 防止 DataStore 首次初始化阻塞时协程未完成被终止
             val pendingResult = goAsync()
             val settings = SettingsDataStore(context)
+            // 最后连接记录只经领域端口读取 (B2); 键与"清除 = 删键而不是写 0"的语义仍在 SettingsDataStore
+            val lastServerStore = SettingsLastServerStore(settings)
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     val autoConnect = settings.autoConnect.first()
                     if (autoConnect) {
-                        val lastServerId = settings.lastServerId.first()
+                        val lastServerId = lastServerStore.lastServerId.first()
                         if (lastServerId != null && lastServerId > 0) {
                             val startIntent =
                                 Intent(context, SshVpnService::class.java).apply {

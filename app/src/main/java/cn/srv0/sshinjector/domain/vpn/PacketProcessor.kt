@@ -1,9 +1,9 @@
 package cn.srv0.sshinjector.domain.vpn
 
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

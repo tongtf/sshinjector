@@ -657,4 +657,30 @@
     <string name="tuning_signal_caps_raise">Для %1$d приложений рекомендуется повысить лимит</string>
     <string name="settings_show_hints">Показывать подсказки полей</string>
     <string name="settings_show_hints_desc">Отключите подсказки, когда настройки станут привычными</string>
+
+    <!-- Q0-3: one-shot ViewModel messages (UiMessage) -->
+    <string name="server_list_error_load">Не удалось загрузить список серверов: %1$s</string>
+    <string name="server_list_error_delete">Не удалось удалить: %1$s</string>
+    <string name="server_list_error_set_default">Не удалось назначить сервером по умолчанию: %1$s</string>
+    <string name="server_list_error_toggle_default">Не удалось переключить сервер по умолчанию: %1$s</string>
+    <string name="server_list_error_missing">Сервер не найден</string>
+    <string name="server_list_error_start_vpn">Не удалось запустить службу VPN: %1$s</string>
+    <string name="server_list_error_disconnect_vpn">Не удалось отключить службу VPN: %1$s</string>
+    <string name="server_edit_error_load_keys">Не удалось загрузить список ключей: %1$s</string>
+    <string name="server_edit_error_load_fingerprint">Не удалось прочитать отпечаток хоста: %1$s</string>
+    <string name="server_edit_fingerprint_reset">Отпечаток сервера сброшен (вместе с сохранёнными записями доверия). При следующем подключении сервер будет считаться доверенным заново.</string>
+    <string name="server_edit_error_reset_fingerprint">Не удалось сбросить отпечаток: %1$s</string>
+    <string name="server_edit_error_generate_key">Не удалось создать ключ: %1$s</string>
+    <string name="server_edit_error_load">Не удалось загрузить конфигурацию сервера</string>
+    <string name="server_edit_error_save">Не удалось сохранить</string>
+    <string name="server_edit_error_delete">Не удалось удалить</string>
+    <string name="wizard_error_key_generate">Не удалось создать ключ: %1$s</string>
+    <string name="wizard_error_public_key">Не удалось прочитать открытый ключ: %1$s</string>
+    <string name="wizard_error_tampered">Проверка целостности скрипта не пройдена: возможно, он был изменён</string>
+    <string name="wizard_error_save">Ошибка шифрования, повторите попытку: %1$s</string>
+    <string name="key_error_load">Не удалось загрузить список ключей: %1$s</string>
+    <string name="key_error_generate">Не удалось создать ключ: %1$s</string>
+    <string name="key_error_import">Не удалось импортировать: %1$s</string>
+    <string name="key_error_delete">Не удалось удалить: %1$s</string>
+    <string name="key_algorithm_ecdsa_p384">ECDSA P-384 (рекомендуется)</string>
 </resources>

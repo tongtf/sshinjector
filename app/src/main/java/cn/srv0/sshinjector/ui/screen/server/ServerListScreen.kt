@@ -56,6 +56,7 @@ import cn.srv0.sshinjector.ui.biometric.GateAction
 import cn.srv0.sshinjector.ui.biometric.biometricAvailable
 import cn.srv0.sshinjector.ui.biometric.biometricGateDecision
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.component.UiMessageSnackbar
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,11 +94,7 @@ fun ServerListScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        viewModel.error.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
-        }
-    }
+    UiMessageSnackbar(snackbarHostState, viewModel.error)
 
     Scaffold(
         modifier = modifier,

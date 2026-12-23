@@ -8,6 +8,10 @@ import java.nio.ByteBuffer
  *
  * 纯值对象 + 纯函数，无 Android / 协程依赖，可独立单测。从 [cn.srv0.sshinjector.domain.usecase.VpnController]
  * 抽出，使 CIDR 匹配算法脱离 VPN 控制器这一 God Object 并可被直接测试。
+ *
+ * 构造时校验 [prefixLength] 落在该地址族的 `0..32` (IPv4) / `0..128` (IPv6) 内, 越界抛
+ * [IllegalArgumentException] —— [matches] / [matchesRaw] 都按前缀长度直接索引地址字节,
+ * 手工构造的越界值会在匹配时越界读。
  */
 data class CidrRoute(
     val network: InetAddress,
@@ -22,6 +26,13 @@ data class CidrRoute(
      * 放在类体内 (而非构造参数) 以免影响 data class 的 equals/hashCode 语义。
      */
     val networkBytes: ByteArray = network.address.copyOf()
+
+    init {
+        val maxPrefix = networkBytes.size * 8
+        require(prefixLength in 0..maxPrefix) {
+            "prefixLength $prefixLength out of range 0..$maxPrefix for ${networkBytes.size}-byte address"
+        }
+    }
 
     companion object {
         /**
@@ -72,7 +83,8 @@ data class CidrRoute(
          *
          * 数据面热路径专用 —— 旧写法要为每个包构造 `InetAddress` (等价于 `extractDstIp`),
          * 再对每条路由克隆 `InetAddress.address`。语义与 [matches] 逐位一致, 由
-         * `CidrRouteTest` 的等价性矩阵锁定; 缓冲区不足时返回 false (调用方已按 IP 头定界)。
+         * `CidrRouteTest` 的等价性矩阵锁定; 缓冲区不足或偏移/长度非法 (含会溢出的极大偏移) 时
+         * 返回 false (调用方已按 IP 头定界)。
          *
          * **[ipSize] 必须传**: [matches] 靠"两边字节长度不等"拒绝跨族匹配, 而这里没有
          * `InetAddress` 可比较 —— 漏掉长度检查会让 `0.0.0.0/0` (prefixLen=0 → 全字节循环 0 次)
@@ -90,7 +102,9 @@ data class CidrRoute(
         ): Boolean {
             val netBytes = route.networkBytes
             if (ipSize != netBytes.size) return false
-            if (ipOffset < 0 || ipOffset + netBytes.size > buffer.limit()) return false
+            // 不能写成 ipOffset + ipSize > limit: 极大正偏移会整型溢出成负数而被放行,
+            // 随后 buffer.get(ipOffset) 抛 IndexOutOfBoundsException。减法形式无溢出。
+            if (ipOffset < 0 || ipSize < 0 || ipOffset > buffer.limit() - ipSize) return false
 
             val prefixLen = route.prefixLength
             val fullBytes = prefixLen / 8

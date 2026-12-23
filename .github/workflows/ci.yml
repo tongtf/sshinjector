@@ -65,6 +65,18 @@ jobs:
       
       - name: Run detekt
         run: ./gradlew detekt
+
+      # 结构门禁 (纯 Python 不占 Gradle/runner 内存): 2026-12-22 起 B8 strict 模式,
+      # 两条均为 0 命中后切换; 新增超大文件 / 分层越界直接判红。
+      - name: Check file size budget (strict)
+        run: |
+          python3 scripts/check_file_size.py --self-test
+          python3 scripts/check_file_size.py --strict
+
+      - name: Check layering boundaries (strict)
+        run: |
+          python3 scripts/check_layering.py --self-test
+          python3 scripts/check_layering.py --strict
       
       - name: Run Android Lint
         run: ./gradlew lint

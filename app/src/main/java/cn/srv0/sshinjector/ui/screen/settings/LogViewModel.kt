@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
@@ -17,7 +18,6 @@ import cn.srv0.sshinjector.domain.vpn.routing.LogDomainParser
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingApplyDecision
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingApplyOutcome
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingRuleEditor
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers

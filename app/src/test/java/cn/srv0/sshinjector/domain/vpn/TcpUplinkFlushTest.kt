@@ -150,7 +150,7 @@ class TcpUplinkFlushTest {
         assertFalse("通道坏了 = 未排空", returned.get())
         assertEquals(
             "写失败必须关闭连接 (数据已无法交付, 让客户端重连)",
-            TcpStateMachine.TcpConnection.TcpState.Closed,
+            TcpConnection.TcpState.Closed,
             conn.state,
         )
         assertEquals("关闭包 (RST) 必须发出一次", 1, tunPackets.size)
@@ -295,23 +295,22 @@ class TcpUplinkFlushTest {
     }
 
     private fun newConnection() =
-        TcpStateMachine
-            .TcpConnection(
-                id = 1L,
-                srcIp = clientIp,
-                dstIp = serverIp,
-                srcPort = srcPort,
-                dstPort = dstPort,
-            ).apply {
-                state = TcpStateMachine.TcpConnection.TcpState.Established
-                browserSeq = 1000
-                serverSeq = 5000
-                synAckSeq = 4000
-                synAckWritten = true
-            }
+        TcpConnection(
+            id = 1L,
+            srcIp = clientIp,
+            dstIp = serverIp,
+            srcPort = srcPort,
+            dstPort = dstPort,
+        ).apply {
+            state = TcpConnection.TcpState.Established
+            browserSeq = 1000
+            serverSeq = 5000
+            synAckSeq = 4000
+            synAckWritten = true
+        }
 
     /** 按真实口径入队 (与 `TcpStateMachine.bufferPendingUpstream` 同锁同计数)。 */
-    private fun TcpStateMachine.TcpConnection.queueUpstream(vararg chunks: String) {
+    private fun TcpConnection.queueUpstream(vararg chunks: String) {
         synchronized(pendingUpstreamLock) {
             chunks.forEach { text ->
                 val bytes = text.toByteArray(Charsets.US_ASCII)

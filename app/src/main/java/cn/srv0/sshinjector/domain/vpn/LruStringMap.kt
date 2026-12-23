@@ -27,6 +27,14 @@ internal class LruStringMap(
 
     private val map = ConcurrentHashMap<String, Entry>()
 
+    /**
+     * 测试钩子: 仅在 [removeByValue] 的"拍完快照"与"逐条删除"之间调用一次。
+     *
+     * 生产代码恒为 null, 不参与任何决策; 它存在的唯一目的是确定性地复现
+     * "快照后并发 put 把同一 key 换成新 Entry"这一竞态窗口。
+     */
+    internal var afterVictimSnapshot: (() -> Unit)? = null
+
     val size: Int
         get() = map.size
 
@@ -58,12 +66,19 @@ internal class LruStringMap(
      */
     fun remove(key: String): String? = map.remove(key)?.value
 
-    /** 按 value 删除所有匹配条目, 返回删除条数 (用于反查表按假 IP 清理)。 */
+    /**
+     * 按 value 删除所有匹配条目, 返回实际删除条数 (用于反查表按假 IP 清理)。
+     *
+     * 快照之后必须用**两参** `remove(key, entry)` 删除 (与 [trim] 同理): 快照与删除
+     * 之间若有并发 [put] 把同一 key 换成了新 Entry, 单参 remove 会误删**新**条目。
+     * 两参 remove 只在映射仍指向快照里的那个 Entry 时才删除, 计数也随之只算真删掉的。
+     */
     fun removeByValue(value: String): Int {
-        val victims = map.entries.filter { it.value.value == value }.map { it.key }
+        val victims = map.entries.filter { it.value.value == value }.map { it.key to it.value }
+        afterVictimSnapshot?.invoke()
         var removed = 0
-        for (k in victims) {
-            if (map.remove(k) != null) removed++
+        for ((k, entry) in victims) {
+            if (map.remove(k, entry)) removed++
         }
         return removed
     }

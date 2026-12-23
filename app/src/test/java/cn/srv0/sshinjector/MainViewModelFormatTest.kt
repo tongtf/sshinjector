@@ -260,6 +260,40 @@ class MainViewModelFormatTest {
         assertEquals(zh(R.string.dashboard_dns_remote), dnsModeLabel(-1, context))
     }
 
+    // ---- Q0-3: ViewModel 一次性消息 (UiMessage) 全部走资源 ----
+
+    /**
+     * [viewModelMessageKeys] 的每一条都必须能在默认资源里解析。
+     *
+     * 用 [zh] 而不是 `assertTrue(list.isNotEmpty())`: 该 resolver 对未登记 id 显式抛错,
+     * 所以"漏加 strings.xml"会直接红, 而不是静默通过。
+     */
+    @Test
+    fun `viewmodel one-shot messages resolve through resources`() {
+        viewModelMessageKeys.forEach { id ->
+            assertTrue(
+                "R.string 0x${Integer.toHexString(id)} 未在 values/strings.xml 登记 (Q0-3)",
+                zh(id).isNotBlank(),
+            )
+        }
+    }
+
+    /** 四语种必须齐全: 新增 ViewModel 文案只加默认资源会让 en/ru 用户看到中文。 */
+    @Test
+    fun `viewmodel one-shot messages exist in every locale`() {
+        val locales = listOf("values-en", "values-ru", "values-zh-rCN")
+        val namesByLocale = locales.associateWith { stringNamesIn(it) }
+        viewModelMessageKeys.forEach { id ->
+            val name = fieldNameOf(id)
+            namesByLocale.forEach { (locale, names) ->
+                assertTrue(
+                    "$locale 缺少 <string name=\"$name\"> (Q0-3 要求四语种齐全)",
+                    name in names,
+                )
+            }
+        }
+    }
+
     /** 把 [resolver] 接到 mock Context 的 getString 上, 用真实 strings.xml 校验映射。 */
     private fun contextWith(resolver: (Int) -> String): Context {
         val context: Context = mock()
@@ -271,6 +305,61 @@ class MainViewModelFormatTest {
 
     private companion object {
         private val resDir = File("src/main/res")
+
+        /**
+         * Q0-3 新增的 ViewModel 一次性消息 key: 改 ViewModel 的 `UiMessage.Res(...)` 时必须同步本表,
+         * 于是"资源漏登记 / 只加了一种语言"都会被下面两条用例拦住。
+         */
+        private val viewModelMessageKeys =
+            listOf(
+                R.string.server_list_error_load,
+                R.string.server_list_error_delete,
+                R.string.server_list_error_set_default,
+                R.string.server_list_error_toggle_default,
+                R.string.server_list_error_missing,
+                R.string.server_list_error_start_vpn,
+                R.string.server_list_error_disconnect_vpn,
+                R.string.server_edit_error_load_keys,
+                R.string.server_edit_error_load_fingerprint,
+                R.string.server_edit_fingerprint_reset,
+                R.string.server_edit_error_reset_fingerprint,
+                R.string.server_edit_error_generate_key,
+                R.string.server_edit_error_load,
+                R.string.server_edit_error_save,
+                R.string.server_edit_error_delete,
+                R.string.wizard_error_key_generate,
+                R.string.wizard_error_public_key,
+                R.string.wizard_error_tampered,
+                R.string.wizard_error_save,
+                R.string.key_error_load,
+                R.string.key_error_generate,
+                R.string.key_error_import,
+                R.string.key_error_delete,
+                R.string.key_algorithm_ecdsa_p384,
+            )
+
+        /** 某个 locale 目录里 `strings.xml` 声明的全部 `<string name>`。 */
+        private fun stringNamesIn(localeDir: String): Set<String> {
+            requireAppWorkingDir()
+            val file = File(resDir, "$localeDir/strings.xml")
+            assertTrue("$file 不存在", file.isFile)
+            val nodes =
+                DocumentBuilderFactory
+                    .newInstance()
+                    .newDocumentBuilder()
+                    .parse(file)
+                    .getElementsByTagName("string")
+            return (0 until nodes.length).mapTo(HashSet()) { (nodes.item(it) as Element).getAttribute("name") }
+        }
+
+        /** `R.string` id → 字段名 (= XML 里的 `name`), 用于跨 locale 比对。 */
+        private fun fieldNameOf(id: Int): String =
+            R.string::class.java.declaredFields
+                .firstOrNull { candidate ->
+                    candidate.isAccessible = true
+                    candidate.getInt(null) == id
+                }?.name
+                ?: throw AssertionError("R.string 里找不到 id 0x${Integer.toHexString(id)} 对应的字段")
 
         /**
          * 工作目录哨兵: 只有 cwd = `app/` 时相对路径 `src/main/res` 才成立。换 IDE/CI

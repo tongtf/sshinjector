@@ -1,8 +1,5 @@
 package cn.srv0.sshinjector.domain.vpn
 
-import cn.srv0.sshinjector.data.local.dao.AppUsageDao
-import cn.srv0.sshinjector.data.local.entity.AppLimitEntity
-import cn.srv0.sshinjector.data.local.entity.AppUsageEntity
 import cn.srv0.sshinjector.domain.model.AppCategory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -40,7 +37,7 @@ data class AppUsageSummary(
 class AppUsageStore
     @Inject
     constructor(
-        private val dao: AppUsageDao,
+        private val persistence: AppUsagePersistence,
         private val limits: ResourceLimits,
     ) {
         private data class Acc(
@@ -48,6 +45,7 @@ class AppUsageStore
             var down: Long = 0,
             var conns: Int = 0,
             var activeMs: Long = 0,
+            var pkg: String? = null,
         )
 
         /** 所有 limits 写/flush 串行化: setAppLimit 是"读旧行 → 合并 → upsert", 并发会互相覆盖。 */
@@ -62,11 +60,13 @@ class AppUsageStore
         /**
          * 连接关闭时调用 (uid 未知 -> -1 直接跳过, 不建条目)。
          *
-         * 只接收 uid: 调用方 (`TcpStateMachine.closeTcpConnection`) 手上也只有 uid,
-         * 包名需要 `AppIdentity.packageOf(uid)` 才拿得到 —— 见 [flushLocked] 里 `pkg` 处的 TODO。
+         * [pkg] 由调用方 (`TcpStateMachine.closeTcpConnection`) 传 `AppIdentity.packageOf(uid)`,
+         * 拿不到就是 null。null **不覆盖**已记录的名字 (同一 uid 的多条连接里只要有一条解析成功,
+         * 本窗口就带着它落库; 跨窗口由 DAO 的 `COALESCE(excluded.pkg, pkg)` 兜住)。
          */
         fun recordClose(
             uid: Int,
+            pkg: String? = null,
             upBytes: Long,
             downBytes: Long,
             lifetimeMs: Long,
@@ -81,6 +81,7 @@ class AppUsageStore
                     acc.down += downBytes.coerceAtLeast(0)
                     acc.conns += 1
                     acc.activeMs += lifetimeMs.coerceAtLeast(0)
+                    if (pkg != null) acc.pkg = pkg
                 }
                 acc
             }
@@ -105,7 +106,7 @@ class AppUsageStore
                 var snapshot: Acc? = null
                 pending.compute(uid) { _, cur ->
                     if (cur != null) {
-                        snapshot = synchronized(cur) { Acc(cur.up, cur.down, cur.conns, cur.activeMs) }
+                        snapshot = synchronized(cur) { Acc(cur.up, cur.down, cur.conns, cur.activeMs, cur.pkg) }
                     }
                     null
                 }
@@ -128,11 +129,14 @@ class AppUsageStore
             }
 
         private suspend fun flushLocked() {
-            val day = todayKey()
+            // 门控日与保留截止日必须来自**同一次**时钟读数: 跨午夜时两次 now() 会差一天,
+            // 表现为同一天重复清理 (或该清的那天被门挡住)。
+            val today = LocalDate.now()
+            val day = dayKey(today)
             // 保留/有界清理**不能**被"本窗口没有新用量"跳过: 否则连续几天没连接时表会长期超限。
             // 每个自然日至多一次 (writeLock 内串行, lastRetentionDay 只在这里读写)。
             if (day != lastRetentionDay) {
-                pruneRetentionLocked(day)
+                pruneRetentionLocked(today)
             }
             val (rows, peaks, now) = drain()
             if (rows.isEmpty() && peaks.isEmpty()) return
@@ -144,22 +148,20 @@ class AppUsageStore
                 val peak = peaks[uid] ?: 0
                 if (acc == null && peak <= 0) return@forEachIndexed
                 try {
-                    dao.add(
-                        uid = uid,
-                        day = day,
-                        up = acc?.up ?: 0,
-                        down = acc?.down ?: 0,
-                        conns = acc?.conns ?: 0,
-                        peak = peak,
-                        activeMs = acc?.activeMs ?: 0,
-                        // TODO(stats): `pkg` 恒为 NULL —— recordClose 的调用方 (TcpStateMachine) 只有 uid,
-                        // 能解析 uid→包名的 AppIdentity 也只注入在那里, 本类 (Hilt 构造) 读不到它。
-                        // 正确接法: recordClose 增加 `pkg: String?`, 调用方传 `appIdentity?.packageOf(uid)`,
-                        // 这里写该值 (DAO 的 `pkg = COALESCE(excluded.pkg, pkg)` 已是"空值不覆盖",
-                        // 无需改 schema/DAO)。在那之前 summaries() 的 pkg 为 null, UI 继续按 uid 展示;
-                        // 不在这里凭空造包名 —— 错误归属比空值更糟。
-                        pkg = null,
-                        now = now,
+                    persistence.add(
+                        AppUsageDelta(
+                            uid = uid,
+                            day = day,
+                            upBytes = acc?.up ?: 0,
+                            downBytes = acc?.down ?: 0,
+                            conns = acc?.conns ?: 0,
+                            peakConns = peak,
+                            activeMs = acc?.activeMs ?: 0,
+                            // 调用方在关闭时解析好的包名; null = 本窗口没解析到, DAO 的
+                            // `pkg = COALESCE(excluded.pkg, pkg)` 保留库里已有的值 (无需 schema 变更)。
+                            pkg = acc?.pkg,
+                            lastSeen = now,
+                        ),
                     )
                 } catch (e: CancellationException) {
                     // 取消不是写失败: 回填本 uid 及其后所有未处理的行后原样上抛, 否则断开/VM
@@ -180,25 +182,27 @@ class AppUsageStore
          * 90 天保留 + [MAX_ROWS] 有界清理 (每天最多一次, 由 [flushLocked] 的 `lastRetentionDay`
          * 门控 + `writeLock` 保证串行)。
          *
+         * [today] 是 [flushLocked] 已取好的那一次时钟读数: 门控日与截止日都从它派生,
+         * 这里**不得**再读时钟 (跨午夜会差一天)。
+         *
          * 两条纪律:
          * 1. **无新用量也要跑** —— 调用点在 [drain] / 空表早退之前, 否则连续闲置几天表会长期超限;
          * 2. **失败不置位, 下次重试**; 但 `CancellationException` 必须原样上抛 (它不是"失败",
          *    吞掉会让已取消的 flush 继续往 Room 写)。
          */
-        private suspend fun pruneRetentionLocked(day: Int) {
+        private suspend fun pruneRetentionLocked(today: LocalDate) {
             try {
-                val cutoff = dayKey(LocalDate.now().minusDays(RETENTION_DAYS.toLong() - 1))
-                dao.deleteBefore(cutoff)
+                persistence.deleteBefore(retentionCutoff(today))
                 // 90 天窗内仍超硬上限时按"最旧的一天"整天淘汰; 单次最多
                 // [MAX_TRIM_DAYS_PER_CYCLE] 天, 避免一次巡检删太多把 flush 拖到超时。
-                var rows = dao.countAll()
+                var rows = persistence.countAll()
                 var guard = 0
                 while (rows > MAX_ROWS && guard < MAX_TRIM_DAYS_PER_CYCLE) {
-                    if (dao.deleteOldestDay() <= 0) break
-                    rows = dao.countAll()
+                    if (persistence.deleteOldestDay() <= 0) break
+                    rows = persistence.countAll()
                     guard++
                 }
-                lastRetentionDay = day // 清理成功后才置位, 失败下次重试
+                lastRetentionDay = dayKey(today) // 清理成功后才置位, 失败下次重试
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -209,14 +213,14 @@ class AppUsageStore
         /** 窗口内的按应用聚合 (days = 1/7/30), 已按总流量降序。 */
         suspend fun summaries(days: Int): List<AppUsageSummary> {
             val from = dayKey(LocalDate.now().minusDays((days - 1).toLong()))
-            val rows = dao.since(from)
+            val rows = persistence.since(from)
             return rows
                 .groupBy { it.uid }
                 .map { (uid, list) -> aggregate(uid, list) }
                 .sortedByDescending { it.totalBytes }
         }
 
-        suspend fun loadLimits(): List<AppLimitEntity> = dao.limits()
+        suspend fun loadLimits(): List<AppLimitOverride> = persistence.limits()
 
         /** 读 DB 覆盖并下发到 [ResourceLimits] (连接时 + 改完调用)。 */
         suspend fun refreshLimits() =
@@ -225,7 +229,7 @@ class AppUsageStore
             }
 
         private suspend fun refreshLimitsLocked() {
-            val rows = dao.limits()
+            val rows = persistence.limits()
             limits.setAppCaps(
                 rows.filter { it.maxConns > 0 }.associate { it.uid to it.maxConns },
             )
@@ -235,7 +239,7 @@ class AppUsageStore
                     .toMap(),
             )
             limits.setManualAppUids(
-                rows.filter { it.source == AppLimitEntity.SOURCE_MANUAL }.map { it.uid }.toSet(),
+                rows.filter { it.source == AppLimitOverride.SOURCE_MANUAL }.map { it.uid }.toSet(),
             )
         }
 
@@ -251,16 +255,16 @@ class AppUsageStore
             uid: Int,
             category: AppCategory?,
             maxConns: Int,
-            source: String = AppLimitEntity.SOURCE_MANUAL,
+            source: String = AppLimitOverride.SOURCE_MANUAL,
             clearCap: Boolean = false,
             clearCategory: Boolean = false,
         ) = writeLock.withLock {
             if (uid < 0) return@withLock
-            val existing = dao.limits().firstOrNull { it.uid == uid }
+            val existing = persistence.limits().firstOrNull { it.uid == uid }
             // 自动优化不得把手动行降级成 AUTO (重点: 只设了上限、分类跟随的手动行)
             val effectiveSource =
-                if (existing?.source == AppLimitEntity.SOURCE_MANUAL && source == AppLimitEntity.SOURCE_AUTO) {
-                    AppLimitEntity.SOURCE_MANUAL
+                if (existing?.source == AppLimitOverride.SOURCE_MANUAL && source == AppLimitOverride.SOURCE_AUTO) {
+                    AppLimitOverride.SOURCE_MANUAL
                 } else {
                     source
                 }
@@ -269,8 +273,8 @@ class AppUsageStore
                     clearCategory -> null
                     // 自动优化不得覆盖手动行的显式分类 (与 source 同理: 自动只补空缺, 不改用户
                     // 明确选过的值)。旧实现由 AUTO 直接改 category, 用户锁定的分类每轮都被改写。
-                    existing?.source == AppLimitEntity.SOURCE_MANUAL &&
-                        source == AppLimitEntity.SOURCE_AUTO &&
+                    existing?.source == AppLimitOverride.SOURCE_MANUAL &&
+                        source == AppLimitOverride.SOURCE_AUTO &&
                         existing.category != null -> existing.category
                     category != null -> category.name
                     else -> existing?.category
@@ -282,11 +286,11 @@ class AppUsageStore
                     else -> (existing?.maxConns ?: -1).coerceAtLeast(-1)
                 }
             if (mergedCategory == null && mergedMax <= 0) {
-                dao.deleteLimits(listOf(uid))
+                persistence.deleteLimits(listOf(uid))
             } else {
-                dao.upsertLimits(
+                persistence.upsertLimits(
                     listOf(
-                        AppLimitEntity(
+                        AppLimitOverride(
                             uid = uid,
                             category = mergedCategory,
                             maxConns = mergedMax,
@@ -302,7 +306,7 @@ class AppUsageStore
         /** 只清上限、保留分类覆盖 (UI 的「清除上限」/ 自动撤销)。 */
         suspend fun clearAppCap(
             uid: Int,
-            source: String = AppLimitEntity.SOURCE_MANUAL,
+            source: String = AppLimitOverride.SOURCE_MANUAL,
         ) {
             setAppLimit(uid = uid, category = null, maxConns = -1, source = source, clearCap = true)
         }
@@ -318,7 +322,7 @@ class AppUsageStore
         suspend fun clearLimits(uids: List<Int>) =
             writeLock.withLock {
                 if (uids.isEmpty()) return@withLock
-                dao.deleteLimits(uids)
+                persistence.deleteLimits(uids)
                 refreshLimitsLocked()
             }
 
@@ -336,6 +340,8 @@ class AppUsageStore
                         target.down += acc.down
                         target.conns += acc.conns
                         target.activeMs += acc.activeMs
+                        // 回填同样遵守"null 不覆盖": 失败重试不能把已解析的包名抹掉
+                        if (acc.pkg != null) target.pkg = acc.pkg
                     }
                     target
                 }
@@ -345,7 +351,7 @@ class AppUsageStore
 
         private fun aggregate(
             uid: Int,
-            rows: List<AppUsageEntity>,
+            rows: List<AppUsageDailyRow>,
         ): AppUsageSummary =
             AppUsageSummary(
                 uid = uid,
@@ -371,6 +377,12 @@ class AppUsageStore
             private val DAY_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd")
 
             fun todayKey(): Int = dayKey(LocalDate.now())
+
+            /**
+             * 保留截止日 (删 `day < cutoff`): [today] 往前 [RETENTION_DAYS]-1 天, 即保留含今天在内的
+             * 90 天。纯函数, **不读时钟** —— 门控日与截止日必须由调用方同一次读数派生。
+             */
+            internal fun retentionCutoff(today: LocalDate): Int = dayKey(today.minusDays(RETENTION_DAYS.toLong() - 1))
 
             private fun dayKey(date: LocalDate): Int = date.format(DAY_FORMAT).toInt()
         }

@@ -43,7 +43,7 @@
   <p class="eyebrow">DIAGRAM INDEX · SSHINJECTOR</p>
   <h1>功能逻辑图集</h1>
   <p class="sub">基于代码事实梳理的架构、状态机、流程与时序图。每个图均对照源码调用链（file:line）生成，图集随代码演进需同步更新。</p>
-  <div class="stale"><b>⚠ 图集已过期：</b>本图集最后同步于 <b>2026-10-08</b>，部分细节（file:line、容量常量、新功能）已滞后；现状以仓库根 <b>AGENTS.md</b> 为准。</div>
+  <div class="stale"><b>⚠ 图集部分过期：</b>架构/状态机/时序图内的 <b>file:line</b> 最后同步于 <b>2026-10-08</b>；<b>2026-12-22</b> 的代码质量重构已把大部分巨型文件拆成 ≤600 行的同包协作者，本页的「核心事实 / 代码漂移点」与架构图说明已按拆分现状更新，但各流程/时序图内的旧行号仍可能滞后。现状以仓库根 <b>AGENTS.md</b> 与 <b>docs/specs/2026-12-22-handoff.md</b> 为准。</div>
 
   <div class="summary">
     <div class="card">
@@ -68,6 +68,8 @@
         <li>全局设置运行时生效（mtu/keepAlive/IPv6，全局优先 + per-server 回退）</li>
         <li>lastServerId 持久化 → 开机自启（goAsync 保护）</li>
         <li>非 DNS UDP（QUIC/游戏）明确丢弃并按目的端口计数；DNS 回程仍由 TUN 侧组包</li>
+        <li>单文件 600 行预算 + 分层 import 门禁（strict 模式，当前 0 命中，见 scripts/）</li>
+        <li>巨型类已按职责拆分：Socks5* / Dns* / Vpn* / Jsch* 同包协作者</li>
       </ul>
     </div>
     <div class="card">
@@ -79,6 +81,8 @@
         <li>DNS 上游取址排除 VPN 网络（allNetworks 过滤 TRANSPORT_VPN，并滤掉 TUN_IP）</li>
         <li>域名统计仅内存聚合、不落盘（DomainStatsStore，上限 20000）</li>
         <li>非 A/AAAA DNS 走保护 socket 系统直查</li>
+        <li>仍超 600 行：TcpStateMachine / VpnController / JschSshClient（白名单带到期日）</li>
+        <li>domain→data 分层债务仍在收敛（B2）：接口端口尚未全部抽出</li>
       </ul>
     </div>
   </div>
@@ -175,7 +179,7 @@
 
   <p class="sub" style="margin-top:24px">注：域名统计 / 健康探测 / 诊断快照尚未绘图，见仓库根 AGENTS.md。</p>
 
-  <p class="foot">SSHInjector · docs/diagrams/ · 2026-08-06 功能逻辑梳理工作流（dev-workflow explore → design）；2026-08-18 审计修复同步（背压锁、DNS 会话清理、重连退避）· 最后同步 2026-10-08，现状见 AGENTS.md</p>
+  <p class="foot">SSHInjector · docs/diagrams/ · 2026-08-06 功能逻辑梳理工作流（dev-workflow explore → design）；2026-08-18 审计修复同步（背压锁、DNS 会话清理、重连退避）· 2026-10-08 结构同步 · 2026-12-22 更新拆分清单与结构门禁说明（各图 file:line 仍待逐图刷新），现状见 AGENTS.md</p>
 </div>
 </body>
 </html>

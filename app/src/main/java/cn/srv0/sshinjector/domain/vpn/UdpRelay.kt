@@ -2,8 +2,8 @@ package cn.srv0.sshinjector.domain.vpn
 
 import android.util.Log
 import androidx.annotation.VisibleForTesting
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder

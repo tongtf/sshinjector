@@ -53,10 +53,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.vpn.exit.ExitId
 import cn.srv0.sshinjector.ui.component.BackNavIcon
 import cn.srv0.sshinjector.ui.theme.extendedColors
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
+import cn.srv0.sshinjector.ui.viewmodel.labelRes
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -239,7 +240,7 @@ fun LogScreen(
                             filter = level
                             if (level == LogLevel.DEBUG) showDebug = true
                         },
-                        label = { Text(stringResource(level.labelRes), fontSize = 12.sp) },
+                        label = { Text(stringResource(level.labelRes()), fontSize = 12.sp) },
                     )
                 }
             }

@@ -3,36 +3,22 @@ package cn.srv0.sshinjector.ui.screen.settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -46,24 +32,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.ui.component.DnsModeDialog
+import cn.srv0.sshinjector.ui.component.ExactValueDialog
+import cn.srv0.sshinjector.ui.component.SettingsTextButton
 import cn.srv0.sshinjector.ui.locale.LocaleManager
 import cn.srv0.sshinjector.ui.viewmodel.HintSettingsViewModel
-import cn.srv0.sshinjector.ui.viewmodel.dnsModeLabel
-import java.net.URI
-import java.net.URISyntaxException
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Suppress("CyclomaticComplexMethod") // 设置项多; 分支来自开关/对话框, 拆页反而更难维护
 @Composable
 fun SettingsScreen(
     modifier: Modifier = Modifier,
@@ -121,7 +102,6 @@ fun SettingsScreen(
     // 生效, 半截 URL 会让 ConnectivityProber 误判 invalid endpoint → 2 连败降级显示"连接异常"。
     // 失焦时提交: 合法 (或清空 = 恢复默认) 就落库, 非法则丢弃草稿并回到已保存值。
     var probeDraft by rememberSaveable { mutableStateOf(probeUrl ?: "") }
-    var probeFocused by remember { mutableStateOf(false) }
     var probeError by rememberSaveable { mutableStateOf(false) }
     // lastSyncedProbeUrl = 上次已同步过的持久值: 旋转/进程重建后首次组合不覆盖已恢复的草稿,
     // 只有持久值真的变化、且草稿没被用户改过时才回写 (与 DomainListSettingsScreen 同款守卫)。
@@ -138,8 +118,6 @@ fun SettingsScreen(
         }
     }
     val context = LocalContext.current
-    // 静态文案在组合期解析 (LocalContext.getString 会被 Android Lint 判定非配置感知)
-    val githubUrl = stringResource(R.string.settings_github_url)
     val verifyIdentityTitle = stringResource(R.string.settings_verify_identity)
     val fragmentActivity = context as? androidx.fragment.app.FragmentActivity
     val biometricAuth =
@@ -175,409 +153,71 @@ fun SettingsScreen(
                     .padding(innerPadding)
                     .verticalScroll(rememberScrollState()),
         ) {
-            SettingsSection(stringResource(R.string.settings_management)) {
-                SettingsRow(
-                    title = stringResource(R.string.settings_server_management),
-                    subtitle = stringResource(R.string.settings_server_management_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToServerManagement,
-                )
-                SettingsRow(
-                    title = stringResource(R.string.settings_key_management),
-                    subtitle = stringResource(R.string.settings_key_management_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToKeyManagement,
-                )
-                SettingsRow(
-                    title = stringResource(R.string.settings_whitelist),
-                    subtitle = stringResource(R.string.settings_whitelist_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToWhitelist,
-                )
-                SettingsRow(
-                    title = stringResource(R.string.settings_resource_profile),
-                    subtitle = stringResource(R.string.settings_resource_profile_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToResourceProfile,
-                )
+            SettingsManagementSection(
+                language = language,
+                showHints = showHints,
+                onSetShowHints = { hintSettings.setEnabled(it) },
+                onNavigateToServerManagement = onNavigateToServerManagement,
+                onNavigateToKeyManagement = onNavigateToKeyManagement,
+                onNavigateToWhitelist = onNavigateToWhitelist,
+                onNavigateToResourceProfile = onNavigateToResourceProfile,
+                onNavigateToLogs = onNavigateToLogs,
+                onShowLanguageDialog = { showLangDialog = true },
+            )
 
-                SettingsRow(
-                    title = stringResource(R.string.settings_logs),
-                    subtitle = stringResource(R.string.settings_logs_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.List,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToLogs,
-                )
-                SettingsRow(
-                    title = stringResource(R.string.settings_language),
-                    subtitle = LocaleManager.getDisplayLabel(language, context),
-                    trailing = {
-                        Text(
-                            text = LocaleManager.getDisplayLabel(language, context),
-                            fontSize = 14.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = { showLangDialog = true },
-                )
+            SettingsNetworkSection(
+                mtu = mtu,
+                mtuSliderPosition = mtuSliderPosition,
+                onMtuSliderPositionChange = { mtuSliderPosition = it },
+                onSetMtu = { viewModel.setMtu(it) },
+                onShowMtuInput = { showMtuInput = true },
+                onClearMtu = { viewModel.clearMtu() },
+                keepAlive = keepAlive,
+                keepAliveSliderPosition = keepAliveSliderPosition,
+                onKeepAliveSliderPositionChange = { keepAliveSliderPosition = it },
+                onSetKeepAlive = { viewModel.setKeepAlive(it) },
+                onShowKeepAliveInput = { showKeepAliveInput = true },
+                onClearKeepAlive = { viewModel.clearKeepAlive() },
+                probeDraft = probeDraft,
+                probeUrl = probeUrl,
+                probeError = probeError,
+                showHints = showHints,
+                onProbeDraftChange = { probeDraft = it },
+                onProbeErrorChange = { probeError = it },
+                onSetProbeUrl = { viewModel.setProbeUrl(it) },
+                enableIPv6 = enableIPv6,
+                onSetEnableIPv6 = { viewModel.setEnableIPv6(it) },
+                dnsMode = dnsMode,
+                statsCount = statsCount,
+                statsPending = statsPending,
+                onShowDnsDialog = { showDnsDialog = true },
+                onNavigateToDomainStats = onNavigateToDomainStats,
+                onNavigateToDomainListSettings = onNavigateToDomainListSettings,
+                onNavigateToMultiExit = onNavigateToMultiExit,
+            )
 
-                SettingsRow(
-                    title = stringResource(R.string.settings_show_hints),
-                    subtitle = stringResource(R.string.settings_show_hints_desc),
-                    trailing = {
-                        Switch(
-                            checked = showHints,
-                            onCheckedChange = { hintSettings.setEnabled(it) },
-                        )
-                    },
-                )
-            }
+            SettingsAdBlockSection(
+                adBlockEnabled = adBlockEnabled,
+                onSetAdBlockEnabled = { viewModel.setAdBlockEnabled(it) },
+                onNavigateToAdBlock = onNavigateToAdBlock,
+            )
 
-            SettingsSection(stringResource(R.string.settings_network)) {
-                Text(
-                    stringResource(R.string.settings_mtu, mtuSliderPosition.toInt()),
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(start = 16.dp, top = 8.dp),
-                )
-                Slider(
-                    value = mtuSliderPosition,
-                    onValueChange = { mtuSliderPosition = it.coerceIn(576f, 1500f) },
-                    onValueChangeFinished = {
-                        viewModel.setMtu(mtuSliderPosition.toInt().coerceIn(576, 1500))
-                    },
-                    valueRange = 576f..1500f,
-                    steps = 0,
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                )
-                TextButton(onClick = { showMtuInput = true }) {
-                    Text(stringResource(R.string.settings_exact_value))
-                }
-                if (mtu != null) {
-                    TextButton(onClick = { viewModel.clearMtu() }) {
-                        Text(stringResource(R.string.settings_follow_server))
-                    }
-                }
+            SettingsSecuritySection(
+                biometricUnlock = biometricUnlock,
+                onSetBiometricUnlock = { viewModel.setBiometricUnlock(it) },
+                onShowBiometricDisableDialog = { showBiometricDialog = true },
+            )
 
-                Text(
-                    stringResource(R.string.settings_keepalive, keepAliveSliderPosition.toInt()),
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(start = 16.dp, top = 8.dp),
-                )
-                Slider(
-                    value = keepAliveSliderPosition,
-                    onValueChange = { keepAliveSliderPosition = it.coerceIn(0f, 3600f) },
-                    onValueChangeFinished = {
-                        viewModel.setKeepAlive(keepAliveSliderPosition.toInt().coerceIn(0, 3600))
-                    },
-                    valueRange = 0f..3600f,
-                    steps = 0,
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                )
-                TextButton(onClick = { showKeepAliveInput = true }) {
-                    Text(stringResource(R.string.settings_exact_value))
-                }
-                if (keepAlive != null) {
-                    TextButton(onClick = { viewModel.clearKeepAlive() }) {
-                        Text(stringResource(R.string.settings_follow_server))
-                    }
-                }
-
-                OutlinedTextField(
-                    value = probeDraft,
-                    onValueChange = {
-                        probeDraft = it
-                        probeError = false
-                    },
-                    label = { Text(stringResource(R.string.settings_probe_url)) },
-                    placeholder = { Text(stringResource(R.string.settings_probe_url_hint)) },
-                    singleLine = true,
-                    isError = probeError,
-                    supportingText = {
-                        Text(
-                            if (probeError) {
-                                stringResource(R.string.settings_probe_url_invalid)
-                            } else if (showHints) {
-                                stringResource(R.string.settings_probe_url_help)
-                            } else {
-                                ""
-                            },
-                        )
-                    },
-                    trailingIcon = {
-                        if (probeDraft.trim() != (probeUrl ?: "")) {
-                            IconButton(
-                                onClick = {
-                                    val cleaned = probeDraft.trim()
-                                    if (cleaned.isEmpty() || isValidProbeUrl(cleaned)) {
-                                        viewModel.setProbeUrl(cleaned)
-                                        probeError = false
-                                    } else {
-                                        probeError = true
-                                    }
-                                },
-                            ) {
-                                Icon(Icons.Filled.Save, contentDescription = stringResource(R.string.save))
-                            }
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                            .onFocusChanged { focusState ->
-                                val wasFocused = probeFocused
-                                probeFocused = focusState.hasFocus
-                                if (wasFocused && !focusState.hasFocus) {
-                                    val cleaned = probeDraft.trim()
-                                    val stored = probeUrl ?: ""
-                                    when {
-                                        cleaned == stored -> {
-                                            // 只有首尾空白差异: 规整回已保存值, 不触发写入
-                                            probeDraft = stored
-                                            probeError = false
-                                        }
-                                        cleaned.isEmpty() || isValidProbeUrl(cleaned) -> {
-                                            probeDraft = cleaned
-                                            probeError = false
-                                            viewModel.setProbeUrl(cleaned)
-                                        }
-                                        else -> {
-                                            // 非法草稿不落库: 丢弃并回到已保存值, 亮出既有错误提示
-                                            probeDraft = stored
-                                            probeError = true
-                                        }
-                                    }
-                                }
-                            },
-                )
-
-                SettingsRow(
-                    title = stringResource(R.string.settings_ipv6),
-                    subtitle = stringResource(R.string.settings_ipv6_desc),
-                    trailing = {
-                        Switch(
-                            checked = enableIPv6 ?: true,
-                            onCheckedChange = { viewModel.setEnableIPv6(it) },
-                        )
-                    },
-                )
-
-                SettingsRow(
-                    title = stringResource(R.string.settings_connection_mode),
-                    subtitle = dnsModeLabel(dnsMode, context),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = { showDnsDialog = true },
-                )
-
-                SettingsRow(
-                    title = stringResource(R.string.settings_domain_stats),
-                    subtitle =
-                        if (statsCount > 0) {
-                            stringResource(R.string.settings_domain_stats_count, statsCount)
-                        } else {
-                            stringResource(R.string.settings_domain_stats_desc)
-                        },
-                    trailing = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (statsPending > 0) {
-                                Text(
-                                    text =
-                                        stringResource(
-                                            R.string.domain_stats_pending_badge,
-                                            statsPending,
-                                        ),
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            Icon(
-                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    },
-                    onClick = onNavigateToDomainStats,
-                )
-
-                SettingsRow(
-                    title = stringResource(R.string.settings_domain_list),
-                    subtitle = stringResource(R.string.settings_domain_list_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToDomainListSettings,
-                )
-
-                SettingsRow(
-                    title = stringResource(R.string.settings_multi_exit),
-                    subtitle = stringResource(R.string.settings_multi_exit_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToMultiExit,
-                )
-            }
-
-            SettingsSection(stringResource(R.string.settings_ad_block)) {
-                SettingsRow(
-                    title = stringResource(R.string.settings_ad_block),
-                    subtitle = stringResource(R.string.settings_ad_block_desc),
-                    trailing = {
-                        Switch(
-                            checked = adBlockEnabled,
-                            onCheckedChange = { viewModel.setAdBlockEnabled(it) },
-                        )
-                    },
-                )
-
-                SettingsRow(
-                    title = stringResource(R.string.settings_ad_block_custom_title),
-                    subtitle = stringResource(R.string.settings_ad_block_custom_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToAdBlock,
-                )
-            }
-
-            SettingsSection(stringResource(R.string.settings_security)) {
-                SettingsRow(
-                    title = stringResource(R.string.settings_biometric_unlock),
-                    subtitle = stringResource(R.string.settings_biometric_unlock_desc),
-                    trailing = {
-                        Switch(
-                            checked = biometricUnlock,
-                            onCheckedChange = { enabled ->
-                                if (!enabled && biometricUnlock) {
-                                    showBiometricDialog = true
-                                } else {
-                                    viewModel.setBiometricUnlock(enabled)
-                                }
-                            },
-                        )
-                    },
-                )
-            }
-
-            SettingsSection(stringResource(R.string.settings_about)) {
-                SettingsRow(
-                    title = stringResource(R.string.settings_version),
-                    subtitle = versionName,
-                    trailing = {},
-                )
-                SettingsRow(
-                    title = stringResource(R.string.settings_license),
-                    subtitle = stringResource(R.string.settings_license_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = { showLicenseDialog = true },
-                )
-                SettingsRow(
-                    title = stringResource(R.string.settings_help),
-                    subtitle = stringResource(R.string.settings_help_desc),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = onNavigateToHelp,
-                )
-                SettingsRow(
-                    title = stringResource(R.string.settings_github),
-                    subtitle = stringResource(R.string.settings_github_url),
-                    trailing = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    },
-                    onClick = {
-                        val intent =
-                            android.content.Intent(
-                                android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse(githubUrl),
-                            )
-                        try {
-                            context.startActivity(intent)
-                        } catch (e: Exception) {
-                            cn.srv0.sshinjector.domain.usecase.VpnController.appLogThrottled(
-                                "打开源码链接失败 — ${e.message}",
-                                level = cn.srv0.sshinjector.ui.viewmodel.LogLevel.WARNING,
-                                throttleKey = "打开源码链接失败",
-                            )
-                        }
-                    },
-                )
-            }
+            SettingsAboutSection(
+                versionName = versionName,
+                onNavigateToHelp = onNavigateToHelp,
+                onShowLicenseDialog = { showLicenseDialog = true },
+            )
         }
     }
 
     if (showLicenseDialog) {
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { showLicenseDialog = false },
             title = { Text(stringResource(R.string.settings_license_dialog_title)) },
             text = {
@@ -591,7 +231,7 @@ fun SettingsScreen(
                 )
             },
             confirmButton = {
-                androidx.compose.material3.TextButton(onClick = { showLicenseDialog = false }) {
+                SettingsTextButton(onClick = { showLicenseDialog = false }) {
                     Text(stringResource(android.R.string.ok))
                 }
             },
@@ -634,7 +274,7 @@ fun SettingsScreen(
                 LocaleManager.LANGUAGE_ENGLISH,
                 LocaleManager.LANGUAGE_RUSSIAN,
             )
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { showLangDialog = false },
             title = { Text(stringResource(R.string.language_dialog_title)) },
             text = {
@@ -670,7 +310,7 @@ fun SettingsScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showLangDialog = false }) {
+                SettingsTextButton(onClick = { showLangDialog = false }) {
                     Text(stringResource(R.string.cancel))
                 }
             },
@@ -689,12 +329,12 @@ fun SettingsScreen(
     }
 
     if (showBiometricDialog) {
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { showBiometricDialog = false },
             title = { Text(stringResource(R.string.settings_biometric_disable_title)) },
             text = { Text(stringResource(R.string.settings_biometric_disable_msg)) },
             confirmButton = {
-                TextButton(
+                SettingsTextButton(
                     onClick = {
                         showBiometricDialog = false
                         val activity = fragmentActivity
@@ -710,140 +350,10 @@ fun SettingsScreen(
                 ) { Text(stringResource(R.string.settings_biometric_verify)) }
             },
             dismissButton = {
-                TextButton(onClick = { showBiometricDialog = false }) {
+                SettingsTextButton(onClick = { showBiometricDialog = false }) {
                     Text(stringResource(R.string.cancel))
                 }
             },
         )
     }
 }
-
-@Composable
-fun SettingsSection(
-    title: String,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    Column(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .padding(vertical = 4.dp),
-    ) {
-        Text(
-            text = title,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-        )
-        Card(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        ) {
-            Column(Modifier.padding(vertical = 4.dp)) {
-                content()
-            }
-        }
-    }
-}
-
-@Composable
-fun SettingsRow(
-    title: String,
-    subtitle: String,
-    trailing: @Composable () -> Unit,
-    onClick: (() -> Unit)? = null,
-) {
-    Row(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, fontSize = 16.sp)
-            Text(
-                text = subtitle,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        trailing()
-    }
-}
-
-@Composable
-private fun TextButton(
-    onClick: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    androidx.compose.material3.TextButton(onClick = onClick) { content() }
-}
-
-/** 探测地址校验: http/https + 可解析 host (保存时一次性校验, 不在按键路径上)。 */
-@Composable
-private fun ExactValueDialog(
-    title: String,
-    hints: Boolean,
-    initial: Int,
-    range: IntRange,
-    onConfirm: (Int) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var draft by remember { mutableStateOf(initial.toString()) }
-    val parsed = draft.toIntOrNull()
-    val valid = parsed != null && parsed in range
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it.filter(Char::isDigit) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    isError = draft.isNotEmpty() && !valid,
-                    supportingText = {
-                        Text(
-                            if (hints) {
-                                if (valid) {
-                                    stringResource(R.string.settings_value_range, range.first, range.last)
-                                } else {
-                                    stringResource(R.string.settings_value_range_invalid, range.first, range.last)
-                                }
-                            } else {
-                                ""
-                            },
-                        )
-                    },
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { parsed?.let(onConfirm) },
-                enabled = valid,
-            ) { Text(stringResource(R.string.save)) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
-        },
-    )
-}
-
-private fun isValidProbeUrl(raw: String): Boolean =
-    try {
-        val uri = URI(raw)
-        (uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrBlank()
-    } catch (_: URISyntaxException) {
-        false
-    }

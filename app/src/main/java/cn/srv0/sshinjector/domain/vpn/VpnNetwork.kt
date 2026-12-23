@@ -47,9 +47,28 @@ object VpnNetwork {
         return false
     }
 
-    /** 假 IP 主机名前缀 (与 [isFakeIp] 判据一致)。 */
-    private val FAKE_HOST_PREFIXES = listOf("198.18.", "198.19.", "fd00:")
+    /**
+     * IPv4 假 IP 主机名前缀 (198.18.0.0/15 的文字形快判)。
+     *
+     * 刻意保持裸 `startsWith`: 这是 SOCKS 主机名的零分配预筛, 不解析地址,
+     * 所以前缀本身 (`198.18.`) 以及以它开头的非地址串也会命中。
+     */
+    private val FAKE_HOST_V4_PREFIXES = listOf("198.18.", "198.19.")
 
     /** 假 IP 判据 (字符串形, 供 SOCKS 主机名快判) — 唯一实现。 */
-    fun isFakeHost(host: String): Boolean = FAKE_HOST_PREFIXES.any(host::startsWith)
+    fun isFakeHost(host: String): Boolean = FAKE_HOST_V4_PREFIXES.any(host::startsWith) || hasFakeV6Prefix(host)
+
+    /**
+     * fd00::/8 的文字形判据: 首 hextet 为 `fdXX` (大小写不敏感, XX 为十六进制) 且后跟 `:`。
+     *
+     * 纯字符比较, 不解析地址、不分配字符串; `fd00` 没有冒号不是地址, 不算命中。
+     */
+    private fun hasFakeV6Prefix(host: String): Boolean {
+        if (host.length < 5 || host[4] != ':') return false
+        if (host[0] != 'f' && host[0] != 'F') return false
+        if (host[1] != 'd' && host[1] != 'D') return false
+        return isHexDigit(host[2]) && isHexDigit(host[3])
+    }
+
+    private fun isHexDigit(c: Char): Boolean = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
 }

@@ -6,6 +6,7 @@ import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.usecase.ServerDeleter
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
+import cn.srv0.sshinjector.ui.component.UiMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.emptyFlow
@@ -92,7 +93,7 @@ class ServerEditViewModelTest {
             whenever(serverRepository.saveServerEdit(any(), any(), any()))
                 .thenThrow(IllegalStateException("服务器已被删除"))
 
-            val messages = mutableListOf<String>()
+            val messages = mutableListOf<UiMessage>()
             val collector =
                 launch(UnconfinedTestDispatcher(testScheduler)) {
                     viewModel.error.collect { messages += it }
@@ -102,7 +103,7 @@ class ServerEditViewModelTest {
             testScheduler.advanceUntilIdle()
             collector.cancel()
 
-            assertEquals(listOf("服务器已被删除"), messages)
+            assertEquals(listOf(UiMessage.Text("服务器已被删除")), messages)
             assertFalse(done)
         }
 

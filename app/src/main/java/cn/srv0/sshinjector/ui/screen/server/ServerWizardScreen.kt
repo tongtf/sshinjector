@@ -34,7 +34,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,7 +51,10 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.domain.model.ServerProvisioning
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.component.OutlinedTextFieldRow
+import cn.srv0.sshinjector.ui.component.UiMessageSnackbar
 import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
+import cn.srv0.sshinjector.ui.component.resolve
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -87,11 +89,7 @@ fun ServerWizardScreen(
     }
     BackHandler { requestExit() }
 
-    LaunchedEffect(Unit) {
-        viewModel.error.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
-        }
-    }
+    UiMessageSnackbar(snackbarHostState, viewModel.error)
 
     Scaffold(
         modifier = modifier,
@@ -501,7 +499,7 @@ private fun ResultStep(
                 }
                 is WizardResult.Failed -> {
                     Text(
-                        stringResource(R.string.wizard_failed, result.message),
+                        stringResource(R.string.wizard_failed, result.message.resolve()),
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -514,7 +512,7 @@ private fun ResultStep(
                 }
                 is WizardResult.Tampered -> {
                     Text(
-                        result.message,
+                        result.message.resolve(),
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.error,
                     )

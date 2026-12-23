@@ -521,7 +521,6 @@ onClickConnect = {
 - `AGENTS.md`：删除「已知缺陷」区中已修条目；对**新增不变量**补 Key Gotchas（F-08 的分配锁与耗尽自愈、F-09 的排空纪律、F-04 的 RSA blob 格式）。
 - `docs/specs/2026-10-18-defect-audit.md`：在对应条目标注「已修（commit）」。
 - `docs/diagrams/*`：若 F-06/F-07/F-09 改动会话状态机/锁流程，更新对应序列图/状态图。
-- `handoff.md`：批次收尾记录。
 
 ## 建议实现顺序
 P0（F-01→F-02→F-03→F-04→F-05）→ P1（F-06→F-07→F-09→F-10→F-08→F-11→F-12）→ P2。

@@ -1,6 +1,6 @@
 package cn.srv0.sshinjector.data.remote.ssh
 
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

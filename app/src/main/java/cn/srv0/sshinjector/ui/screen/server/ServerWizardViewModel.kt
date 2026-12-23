@@ -13,6 +13,7 @@ import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.ServerProvisionerContract
 import cn.srv0.sshinjector.domain.model.ServerProvisioning
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
+import cn.srv0.sshinjector.ui.component.UiMessage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -49,11 +50,11 @@ sealed class WizardResult {
     ) : WizardResult()
 
     data class Failed(
-        val message: String,
+        val message: UiMessage,
     ) : WizardResult()
 
     data class Tampered(
-        val message: String,
+        val message: UiMessage,
     ) : WizardResult()
 }
 
@@ -94,7 +95,7 @@ class ServerWizardViewModel
         private val _saved = MutableStateFlow(false)
         val saved = _saved.asStateFlow()
 
-        private val _error = MutableSharedFlow<String>(extraBufferCapacity = 1)
+        private val _error = MutableSharedFlow<UiMessage>(extraBufferCapacity = 1)
         val error = _error.asSharedFlow()
 
         /**
@@ -256,7 +257,10 @@ class ServerWizardViewModel
                     throw e
                 } catch (e: Exception) {
                     _currentStep.value = WizardStep.RESULT
-                    _result.value = WizardResult.Failed("密钥生成失败: ${e.message}")
+                    _result.value =
+                        WizardResult.Failed(
+                            UiMessage.Res(R.string.wizard_error_key_generate, listOf(e.message.orEmpty())),
+                        )
                     discardProvisionAlias()
                     return@launch
                 }
@@ -267,7 +271,10 @@ class ServerWizardViewModel
                         keyManager.getPublicKey(alias)
                     } catch (e: Exception) {
                         _currentStep.value = WizardStep.RESULT
-                        _result.value = WizardResult.Failed("读取公钥失败: ${e.message}")
+                        _result.value =
+                            WizardResult.Failed(
+                                UiMessage.Res(R.string.wizard_error_public_key, listOf(e.message.orEmpty())),
+                            )
                         discardProvisionAlias()
                         return@launch
                     }
@@ -300,11 +307,11 @@ class ServerWizardViewModel
                                     _loginPassword.value = ""
                                 }
                                 is ServerProvisioning.Outcome.TamperDetected -> {
-                                    _result.value = WizardResult.Tampered("脚本完整性校验失败，可能被篡改")
+                                    _result.value = WizardResult.Tampered(UiMessage.Res(R.string.wizard_error_tampered))
                                     discardProvisionAlias()
                                 }
                                 is ServerProvisioning.Outcome.Failed -> {
-                                    _result.value = WizardResult.Failed(outcome.message)
+                                    _result.value = WizardResult.Failed(UiMessage.Text(outcome.message))
                                     discardProvisionAlias()
                                 }
                             }
@@ -347,7 +354,9 @@ class ServerWizardViewModel
                 } catch (e: Exception) {
                     // 加密失败不降级为明文——保存中止并提示重试，绝不落明文
                     saveState = SaveState.FAILED
-                    _error.tryEmit("加密失败，请重试: ${e.message}")
+                    _error.tryEmit(
+                        UiMessage.Res(R.string.wizard_error_save, listOf(e.message.orEmpty())),
+                    )
                     // 向导已关闭: 不会再有重试, 这个别名永远不会被引用 → 回收
                     if (cleared) discardProvisionAlias()
                     return@launch

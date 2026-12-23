@@ -5,11 +5,13 @@ import android.content.Intent
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.VpnState
 import cn.srv0.sshinjector.domain.usecase.ServerDeleter
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
+import cn.srv0.sshinjector.ui.component.UiMessage
 import cn.srv0.sshinjector.vpn.SshVpnService
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -58,7 +60,7 @@ class ServerListViewModel
         private val _connectedServerId = MutableStateFlow<Long?>(null)
         val connectedServerId = _connectedServerId.asStateFlow()
 
-        private val _error = MutableSharedFlow<String>(extraBufferCapacity = 1)
+        private val _error = MutableSharedFlow<UiMessage>(extraBufferCapacity = 1)
         val error = _error.asSharedFlow()
 
         /**
@@ -78,7 +80,9 @@ class ServerListViewModel
                             // 列表从此永久冻结在上一次快照。这里记录 + 提示并保留 last known list。
                             if (e is CancellationException) throw e
                             Log.e("ServerListViewModel", "Failed to load servers: ${e.message}", e)
-                            _error.tryEmit("加载服务器列表失败: ${e.message}")
+                            _error.tryEmit(
+                                UiMessage.Res(R.string.server_list_error_load, listOf(e.message.orEmpty())),
+                            )
                             _loading.value = false
                         }.collect {
                             _servers.value = it
@@ -89,7 +93,9 @@ class ServerListViewModel
                 } catch (e: Exception) {
                     // 兜底: collect 回调本身抛出的异常不会被上面的 catch 运算符接住
                     Log.e("ServerListViewModel", "Failed to load servers: ${e.message}", e)
-                    _error.tryEmit("加载服务器列表失败: ${e.message}")
+                    _error.tryEmit(
+                        UiMessage.Res(R.string.server_list_error_load, listOf(e.message.orEmpty())),
+                    )
                 } finally {
                     // 正常结束 / 失败 / 取消都不会让 UI 永远停在转圈状态
                     _loading.value = false
@@ -113,7 +119,7 @@ class ServerListViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("删除失败: ${e.message}")
+                    _error.tryEmit(UiMessage.Res(R.string.server_list_error_delete, listOf(e.message.orEmpty())))
                 }
             }
         }
@@ -125,7 +131,7 @@ class ServerListViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("设为默认失败: ${e.message}")
+                    _error.tryEmit(UiMessage.Res(R.string.server_list_error_set_default, listOf(e.message.orEmpty())))
                 }
             }
         }
@@ -147,7 +153,9 @@ class ServerListViewModel
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    _error.tryEmit("切换默认服务器失败: ${e.message}")
+                    _error.tryEmit(
+                        UiMessage.Res(R.string.server_list_error_toggle_default, listOf(e.message.orEmpty())),
+                    )
                 }
             }
         }
@@ -156,7 +164,7 @@ class ServerListViewModel
             try {
                 val server = _servers.value.find { it.id == id }
                 if (server == null) {
-                    _error.tryEmit("服务器不存在")
+                    _error.tryEmit(UiMessage.Res(R.string.server_list_error_missing))
                     return
                 }
 
@@ -175,7 +183,7 @@ class ServerListViewModel
             } catch (e: Exception) {
                 Log.e("ServerListViewModel", "Failed to start VPN service: ${e.message}", e)
                 clearConnecting()
-                _error.tryEmit("启动 VPN 服务失败: ${e.message}")
+                _error.tryEmit(UiMessage.Res(R.string.server_list_error_start_vpn, listOf(e.message.orEmpty())))
             }
         }
 
@@ -235,7 +243,7 @@ class ServerListViewModel
                 context.startService(intent)
             } catch (e: Exception) {
                 Log.e("ServerListViewModel", "Failed to disconnect VPN service: ${e.message}", e)
-                _error.tryEmit("断开 VPN 服务失败: ${e.message}")
+                _error.tryEmit(UiMessage.Res(R.string.server_list_error_disconnect_vpn, listOf(e.message.orEmpty())))
             }
         }
 

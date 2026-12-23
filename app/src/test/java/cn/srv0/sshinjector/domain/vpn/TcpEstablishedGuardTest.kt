@@ -40,7 +40,7 @@ class TcpEstablishedGuardTest {
         id: Long,
         dstIp: InetAddress,
         srcPort: Int,
-    ) = TcpStateMachine.TcpConnection(
+    ) = TcpConnection(
         id = id,
         srcIp = clientIp,
         dstIp = dstIp,
@@ -52,11 +52,11 @@ class TcpEstablishedGuardTest {
     fun `closed connection must not be established, and the fresh channel is closed too`() {
         val sm = newStateMachine()
         val c = conn(1L, fakeIp, 41000)
-        c.state = TcpStateMachine.TcpConnection.TcpState.Closed
+        c.state = TcpConnection.TcpState.Closed
         val channel = SocketChannel.open()
 
         assertFalse("已关闭的连接不得置 Established", sm.markEstablished(c, channel))
-        assertEquals(TcpStateMachine.TcpConnection.TcpState.Closed, c.state)
+        assertEquals(TcpConnection.TcpState.Closed, c.state)
         assertFalse("刚建好的通道没人会再管它, 必须就地关闭", channel.isOpen)
         assertEquals("不得 acquire 假 IP", 0, sm.fakeIpActiveConnCount(fakeIp.hostAddress!!))
         assertFalse(c.fakeIpAcquired)
@@ -69,7 +69,7 @@ class TcpEstablishedGuardTest {
         val channel = SocketChannel.open()
 
         assertTrue(sm.markEstablished(c, channel))
-        assertEquals(TcpStateMachine.TcpConnection.TcpState.Established, c.state)
+        assertEquals(TcpConnection.TcpState.Established, c.state)
         assertSame(channel, c.socksChannel)
         assertTrue(channel.isOpen)
         assertTrue("Established 必须与 acquire 同处置位", c.fakeIpAcquired)
@@ -99,11 +99,11 @@ class TcpEstablishedGuardTest {
         val c = conn(4L, fakeIp, 41003)
 
         sm.closeTcpConnection(c.key, c, graceful = false)
-        assertEquals("关闭路径必须把连接置 Closed", TcpStateMachine.TcpConnection.TcpState.Closed, c.state)
+        assertEquals("关闭路径必须把连接置 Closed", TcpConnection.TcpState.Closed, c.state)
 
         val channel = SocketChannel.open()
         assertFalse("真实关闭路径跑完后不得再置 Established", sm.markEstablished(c, channel))
-        assertEquals(TcpStateMachine.TcpConnection.TcpState.Closed, c.state)
+        assertEquals(TcpConnection.TcpState.Closed, c.state)
         assertFalse("刚建好的通道没人会再管它, 必须就地关闭", channel.isOpen)
         assertEquals("不得 acquire 假 IP", 0, sm.fakeIpActiveConnCount(fakeIp.hostAddress!!))
         assertFalse(c.fakeIpAcquired)

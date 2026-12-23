@@ -43,6 +43,7 @@ import cn.srv0.sshinjector.R
 import cn.srv0.sshinjector.data.remote.ssh.SshKeyManager
 import cn.srv0.sshinjector.data.remote.ssh.newGeneratedKeyAlias
 import cn.srv0.sshinjector.ui.component.BackNavIcon
+import cn.srv0.sshinjector.ui.component.UiMessageSnackbar
 import cn.srv0.sshinjector.ui.component.rememberFieldHintsEnabled
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -61,9 +62,7 @@ fun KeyAddScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     // T-24: 失败必须可见 (原实现无条件返回, 导入非法 PEM 时用户看不到任何反馈)
-    LaunchedEffect(Unit) {
-        viewModel.error.collect { snackbarHostState.showSnackbar(it) }
-    }
+    UiMessageSnackbar(snackbarHostState, viewModel.error)
     // 只有真正写成功才返回, 失败留在本页可重试
     LaunchedEffect(Unit) {
         viewModel.success.collect { onNavigateBack() }

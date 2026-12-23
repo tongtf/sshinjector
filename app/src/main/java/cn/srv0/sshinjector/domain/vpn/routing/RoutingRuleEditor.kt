@@ -1,6 +1,5 @@
 package cn.srv0.sshinjector.domain.vpn.routing
 
-import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -14,6 +13,9 @@ import javax.inject.Singleton
  * 两处 UI (统计/日志) 与规则页可能同时写 —— 读-改-写不加锁会互相覆盖 (最后写的赢,
  * 前一条规则静默消失)。这里用 [Mutex] 把"读 → 行级改 → 写回 → 刷新快照"串成一步。
  *
+ * 文本键的读写走 [RoutingTextStore] 窄端口 (B2 分层收敛): DataStore 实现在 data 层,
+ * 本类不依赖具体偏好存储。
+ *
  * [ApplyResult.previousText] 就是**撤销凭据**: 原样回写即可 (行级改写的逆运算不可靠,
  * 快照回写才既简单又精确, 且对"本来就存在的规则"也正确)。
  */
@@ -21,7 +23,7 @@ import javax.inject.Singleton
 class RoutingRuleEditor
     @Inject
     constructor(
-        private val settingsDataStore: SettingsDataStore,
+        private val routingTextStore: RoutingTextStore,
         private val routingTableStore: RoutingTableStore,
     ) {
         /** [previousText] = 应用前的完整文本 (撤销用); [enabled] = 多出口总开关当前状态。 */
@@ -60,8 +62,8 @@ class RoutingRuleEditor
 
         private suspend fun edit(transform: (String) -> String): ApplyResult =
             mutex.withLock {
-                val previousText = settingsDataStore.multiExitRules.first()
-                val enabled = settingsDataStore.multiExitEnabled.first()
+                val previousText = routingTextStore.multiExitRules.first()
+                val enabled = routingTextStore.multiExitEnabled.first()
                 val next = transform(previousText)
                 val changed = next != previousText
                 if (changed) write(next)
@@ -69,7 +71,7 @@ class RoutingRuleEditor
             }
 
         private suspend fun write(text: String) {
-            settingsDataStore.setMultiExitRules(text)
+            routingTextStore.setMultiExitRules(text)
             // 快照必须立刻重建: 已连接时规则要即时生效 (未连接只是刷新内存态)
             routingTableStore.refresh()
         }

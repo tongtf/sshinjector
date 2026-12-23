@@ -9,7 +9,7 @@ package cn.srv0.sshinjector.domain.model
  * **默认档 [DAY]** 就是推荐值; [CUSTOM] 从 [DAY] 起步, 用户改哪项就覆盖哪项。
  */
 enum class ResourceTier {
-    /** 低配 / 省电: 目标 PSS 250MB, 适合 4GB 内存或不愿为代理多花内存的机器。 */
+    /** 低配 / 省电: 目标 PSS 300MB, 适合 4GB 内存或不愿为代理多花内存的机器。 */
     LITE,
 
     /** 日常 (默认): 目标 PSS 400MB, 覆盖浏览/视频/Play/推送的常规并发。 */

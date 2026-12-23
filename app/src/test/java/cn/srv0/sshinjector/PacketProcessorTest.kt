@@ -4,6 +4,7 @@ import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
 import cn.srv0.sshinjector.domain.vpn.IpPacketParser
 import cn.srv0.sshinjector.domain.vpn.PacketProcessor
 import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
+import cn.srv0.sshinjector.domain.vpn.getStats
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking

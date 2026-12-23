@@ -1,10 +1,11 @@
 package cn.srv0.sshinjector.domain.usecase
 
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
 import cn.srv0.sshinjector.domain.vpn.RemoteDomainResolver
 import cn.srv0.sshinjector.domain.vpn.RemoteResolveOutcome
 import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
+import cn.srv0.sshinjector.domain.vpn.resolveLocally
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext

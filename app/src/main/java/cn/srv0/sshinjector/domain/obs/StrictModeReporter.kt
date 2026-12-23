@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicReference
  * 为什么不能"每条违规写一行应用内日志":
  * 1. `appLog` 的 replay 只有 500 条, 主线程 IO 一旦成片会把 `数据面快照` 挤掉;
  * 2. 构建机没有 adb, `penaltyLog` 只进 logcat = 无法验收 —— 必须进**导出的应用内日志**;
- * 3. `appLogSink` 在 `VpnController.init` 才注册, 冷启动早期的违规会丢 —— 所以计数器必须
- *    独立于 VpnController 存在, 等会话边界再 drain 成一行。
+ * 3. 逐条写也拼不出自洽的汇总 (计数与首个栈帧会互相矛盾, 见下方 Snapshot) —— 所以计数器
+ *    独立于日志出口存在, 等会话边界再 drain 成一行。
  *
  * 这里只做"计数 + 首个栈帧", 由 [cn.srv0.sshinjector.domain.usecase.VpnController] 在
  * connect/disconnect 边界 drain 一次。

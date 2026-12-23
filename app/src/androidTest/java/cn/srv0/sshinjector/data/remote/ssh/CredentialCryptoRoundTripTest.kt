@@ -5,8 +5,8 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import cn.srv0.sshinjector.data.local.database.AppDatabase
+import cn.srv0.sshinjector.data.repository.ServerRepositoryImpl
 import cn.srv0.sshinjector.domain.model.ServerConfig
-import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -77,7 +77,7 @@ class CredentialCryptoRoundTripTest {
                     ).allowMainThreadQueries()
                     .build()
             try {
-                val repo = ServerRepository(db.serverDao(), db.whitelistDao(), crypto)
+                val repo = ServerRepositoryImpl(db.serverDao(), db.whitelistDao(), crypto)
                 val id =
                     repo.saveServerEdit(
                         existingId = -1L,

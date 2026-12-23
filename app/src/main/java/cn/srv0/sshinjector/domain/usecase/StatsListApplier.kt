@@ -1,7 +1,6 @@
 package cn.srv0.sshinjector.domain.usecase
 
 import cn.srv0.sshinjector.data.local.DomainListManager
-import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.vpn.StatsListOps
 import cn.srv0.sshinjector.domain.vpn.Suggestion
 import cn.srv0.sshinjector.domain.vpn.SuggestionTarget
@@ -18,12 +17,15 @@ import javax.inject.Singleton
  * ② 只写"统计生成"的三个键, 绝不碰用户手写规则 (`ad_block_rules`) 与基础清单 (设计 §8.0);
  * ③ 写完后立刻让两边**即时生效**: `reloadOverlay()` (DOMAIN_SPLIT 每次查询实时读叠加层) +
  *   `reloadAdBlockRules()` (广告 matcher 连接时只编译一次, 不重编译会出现"应用了没反应")。
+ *
+ * 三键的读写走 [StatsListStore] 窄端口 (B2 分层收敛): DataStore 实现在 data 层,
+ * 本类不依赖具体偏好存储。
  */
 @Singleton
 class StatsListApplier
     @Inject
     constructor(
-        private val settings: SettingsDataStore,
+        private val statsListStore: StatsListStore,
         private val domainListManager: DomainListManager,
         private val vpnController: VpnController,
     ) {
@@ -52,14 +54,14 @@ class StatsListApplier
 
         private suspend fun readState(): StatsListOps.State =
             StatsListOps.State(
-                adBlockRulesFromStats = settings.getAdBlockRulesFromStats(),
-                domainListAdded = settings.getDomainListAddedFromStats(),
-                domainListRemoved = settings.getDomainListRemovedFromStats(),
+                adBlockRulesFromStats = statsListStore.adBlockRulesFromStats(),
+                domainListAdded = statsListStore.domainListAddedFromStats(),
+                domainListRemoved = statsListStore.domainListRemovedFromStats(),
             )
 
         private suspend fun writeState(state: StatsListOps.State) {
             // I-9: 三个键一次写完, 避免中途被杀留下"广告规则已写、域名集合没写"的半套状态
-            settings.setStatsState(
+            statsListStore.setStatsState(
                 ad = state.adBlockRulesFromStats.orEmpty(),
                 added = state.domainListAdded,
                 removed = state.domainListRemoved,

@@ -41,11 +41,24 @@ class RoutingRuleTextTest {
     }
 
     @Test
-    fun `domain upsert inserts before the first not longer suffix`() {
+    fun `domain upsert keeps equal length suffixes alphabetical`() {
         val text = "a.example.com -> hk\nexample.com -> hk\ndefault -> hk"
 
+        // 规范序 (与 SimpleRoutingPolicyCodec.toText 同口径): 同长按字母 → b 排在 a 之后。
         assertEquals(
-            "b.example.com -> jp\na.example.com -> hk\nexample.com -> hk\ndefault -> hk",
+            "a.example.com -> hk\nb.example.com -> jp\nexample.com -> hk\ndefault -> hk",
+            RoutingRuleText.upsertDomain(text, "b.example.com", "jp"),
+        )
+    }
+
+    @Test
+    fun `equal length insert joins a sorted group between its neighbours`() {
+        // 既有组已按字母排好 (a, c), 且前面有更长的后缀: b 必须落在 a 与 c 之间,
+        // 既不能越过 sub.example.com (长度优先), 也不能排到 c 之后。
+        val text = "sub.example.com -> us\na.example.com -> hk\nc.example.com -> hk\ndefault -> hk"
+
+        assertEquals(
+            "sub.example.com -> us\na.example.com -> hk\nb.example.com -> jp\nc.example.com -> hk\ndefault -> hk",
             RoutingRuleText.upsertDomain(text, "b.example.com", "jp"),
         )
     }

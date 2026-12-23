@@ -6,6 +6,7 @@ import cn.srv0.sshinjector.data.local.entity.DnsMode
 import cn.srv0.sshinjector.data.local.entity.ServerEntity
 import cn.srv0.sshinjector.data.local.entity.WhitelistAppEntity
 import cn.srv0.sshinjector.data.remote.ssh.CredentialCrypto
+import cn.srv0.sshinjector.data.repository.ServerRepositoryImpl
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.WhitelistApp
 import kotlinx.coroutines.Dispatchers
@@ -99,7 +100,7 @@ class ServerRepositoryTest {
                 id
             }
         }
-        repository = ServerRepository(serverDao, whitelistDao, credentialCrypto)
+        repository = ServerRepositoryImpl(serverDao, whitelistDao, credentialCrypto)
     }
 
     @After

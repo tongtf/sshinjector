@@ -1,10 +1,9 @@
 package cn.srv0.sshinjector.domain.vpn.routing
 
-import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
 import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -74,7 +73,7 @@ data class RoutingSnapshot(
 class RoutingTableStore
     @Inject
     constructor(
-        private val settingsDataStore: SettingsDataStore,
+        private val routingTableSource: RoutingTableSource,
         private val proxyExitRepository: ProxyExitRepository,
     ) : RoutingSnapshotSource {
         @Volatile
@@ -101,9 +100,9 @@ class RoutingTableStore
                 val previous = current
                 val snapshot =
                     try {
-                        val enabled = settingsDataStore.multiExitEnabled.first()
-                        val failover = settingsDataStore.multiExitFailoverEnabled.first()
-                        val rules = settingsDataStore.multiExitRules.first()
+                        val enabled = routingTableSource.multiExitEnabled.first()
+                        val failover = routingTableSource.multiExitFailoverEnabled.first()
+                        val rules = routingTableSource.multiExitRules.first()
                         val exits = proxyExitRepository.getEnabled()
                         RoutingSnapshot.build(enabled, failover, rules, exits)
                     } catch (e: CancellationException) {

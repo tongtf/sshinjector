@@ -54,7 +54,9 @@ internal class ChannelOpenPlanner
                     shareMs = shareMs,
                     maxMs = maxAttemptMs,
                 )
-            if (attemptMs > 0) attempted++
+            // 账本至多 = candidateCount: 秒拒判据是 `attempted == candidateCount` 的等式,
+            // 多调 (重试/二次遍历) 只重算超时, 不得把 attempted 推过候选数。
+            if (attemptMs > 0) attempted = (attempted + 1).coerceAtMost(candidateCount)
             return attemptMs
         }
 

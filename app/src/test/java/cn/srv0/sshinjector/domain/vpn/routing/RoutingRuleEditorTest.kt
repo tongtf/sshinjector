@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.vpn.routing
 
+import cn.srv0.sshinjector.data.local.SettingsRoutingTextStore
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -67,7 +68,7 @@ class RoutingRuleEditorTest {
             val rules = MutableStateFlow("example.com -> hk\n")
             val settings = settingsWith(rules, enabled = true)
             val tableStore = noopTableStore()
-            val editor = RoutingRuleEditor(settings, tableStore)
+            val editor = RoutingRuleEditor(SettingsRoutingTextStore(settings), tableStore)
 
             val result = editor.upsertDomain("a.com", "jp")
 
@@ -87,7 +88,7 @@ class RoutingRuleEditorTest {
             val rules = MutableStateFlow("a.com -> hk")
             val settings = settingsWith(rules, enabled = true)
             val tableStore = noopTableStore()
-            val editor = RoutingRuleEditor(settings, tableStore)
+            val editor = RoutingRuleEditor(SettingsRoutingTextStore(settings), tableStore)
 
             val result = editor.upsertDomain("a.com", "hk")
 
@@ -103,7 +104,7 @@ class RoutingRuleEditorTest {
             val rules = MutableStateFlow("b.com -> jp")
             val settings = settingsWith(rules, enabled = true)
             val tableStore = noopTableStore()
-            val editor = RoutingRuleEditor(settings, tableStore)
+            val editor = RoutingRuleEditor(SettingsRoutingTextStore(settings), tableStore)
 
             editor.undo("a.com -> hk\nb.com -> jp")
 
@@ -118,7 +119,7 @@ class RoutingRuleEditorTest {
             val rules = MutableStateFlow("")
             val settings = settingsWith(rules, enabled = true, slowRulesRead = true)
             val tableStore = noopTableStore()
-            val editor = RoutingRuleEditor(settings, tableStore)
+            val editor = RoutingRuleEditor(SettingsRoutingTextStore(settings), tableStore)
 
             val first = async(Dispatchers.Default) { editor.upsertDomain("a.com", "hk") }
             val second = async(Dispatchers.Default) { editor.upsertDomain("b.com", "jp") }
@@ -142,7 +143,7 @@ class RoutingRuleEditorTest {
             val rules = MutableStateFlow("old.com -> hk")
             val settings = settingsWith(rules, enabled = true)
             val tableStore = noopTableStore()
-            val editor = RoutingRuleEditor(settings, tableStore)
+            val editor = RoutingRuleEditor(SettingsRoutingTextStore(settings), tableStore)
 
             val replaced = editor.replaceText("new.com -> jp\nother.com -> hk")
 

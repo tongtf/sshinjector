@@ -1,6 +1,6 @@
 package cn.srv0.sshinjector.domain.obs
 
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -10,16 +10,16 @@ import java.util.concurrent.ConcurrentHashMap
  * (背压丢段、回程窗口耗尽、0x03、池失败、TUN 写入失败…) —— 靠肉眼在导出的 txt 里数
  * "哪一类占主导"非常不可靠, 而"哪类占主导"恰恰决定排障方向。
  *
- * 做法: 在所有日志的唯一出口 ([cn.srv0.sshinjector.domain.usecase.VpnController.appLog] /
- * `appLogThrottled`) 上, 对 WARNING / ERROR 按**静态前缀**计数, 周期性输出一行汇总:
+ * 做法: 在所有日志的唯一出口 ([AppLogHub.addLog], 由 [AppLogHub.appLog] / `appLogThrottled`
+ * 转调) 上, 对 WARNING / ERROR 按**静态前缀**计数, 周期性输出一行汇总:
  *
  * ```
  * 故障归因 · 本会话 3 类 17 次 — 上行背压丢段 ×12 · 回程窗口耗尽 ×4 · TUN 写入失败 ×1
  * ```
  *
  * 三条纪律:
- * 1. **计数点在 [cn.srv0.sshinjector.domain.usecase.VpnController.addLog] —— 全仓唯一的落盘出口**
- *    (companion 的 `appLog` 也是经 `appLogSink` 转调它), 所以不会重复计数也不会漏。
+ * 1. **计数点在 [AppLogHub.addLog] —— 全仓唯一的落盘出口**
+ *    (`appLog` / `appLogThrottled` 都转调它), 所以不会重复计数也不会漏。
  *    **口径是"打出来的失败行数"**: `appLogThrottled` 已把高频故障压到 10s 一条, 本项因此反映
  *    **相对占比** (哪一类占主导) 而非绝对次数 —— 绝对量看快照里的专用计数
  *    (背压丢段 B / 闸门阻塞 s / 零回程次数 / 孤儿包 / TUN 写丢弃)。

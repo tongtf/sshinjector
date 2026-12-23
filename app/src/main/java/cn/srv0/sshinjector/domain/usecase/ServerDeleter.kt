@@ -1,6 +1,6 @@
 package cn.srv0.sshinjector.domain.usecase
 
-import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
+import cn.srv0.sshinjector.domain.repository.LastServerStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -29,7 +29,7 @@ class ServerDeleter
     @Inject
     constructor(
         private val serverRepository: ServerRepository,
-        private val settingsDataStore: SettingsDataStore,
+        private val lastServerStore: LastServerStore,
     ) {
         /** 串行化所有删除 (进程内唯一入口, 单例持有即可)。 */
         private val deleteMutex = Mutex()
@@ -44,12 +44,12 @@ class ServerDeleter
                         serverDeletionPlan(
                             wasActive = wasActive,
                             remainingIds = remaining,
-                            lastServerId = settingsDataStore.lastServerId.first(),
+                            lastServerId = lastServerStore.lastServerId.first(),
                             deletedId = id,
                         )
                     serverRepository.deleteServer(id)
                     plan.nextActiveId?.let { serverRepository.setActiveServer(it) }
-                    if (plan.clearLastServerId) settingsDataStore.clearLastServerId()
+                    if (plan.clearLastServerId) lastServerStore.clearLastServerId()
                 }
             }
     }

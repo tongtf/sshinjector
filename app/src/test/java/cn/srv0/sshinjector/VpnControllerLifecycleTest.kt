@@ -3,7 +3,6 @@ package cn.srv0.sshinjector
 import android.content.Context
 import cn.srv0.sshinjector.data.local.AdBlockManager
 import cn.srv0.sshinjector.data.local.DomainListManager
-import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.ConnectStage
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.model.VpnState
@@ -11,6 +10,7 @@ import cn.srv0.sshinjector.domain.obs.AppMetrics
 import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
 import cn.srv0.sshinjector.domain.usecase.ServerRepository
 import cn.srv0.sshinjector.domain.usecase.VpnController
+import cn.srv0.sshinjector.domain.usecase.VpnSettingsStore
 import cn.srv0.sshinjector.domain.vpn.AdBlocker
 import cn.srv0.sshinjector.domain.vpn.AppCategoryClassifier
 import cn.srv0.sshinjector.domain.vpn.AppIdentity
@@ -24,8 +24,11 @@ import cn.srv0.sshinjector.domain.vpn.ResourceContext
 import cn.srv0.sshinjector.domain.vpn.ResourceLimits
 import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
 import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
+import cn.srv0.sshinjector.domain.vpn.getStats
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingSnapshot
 import cn.srv0.sshinjector.domain.vpn.routing.RoutingTableStore
+import cn.srv0.sshinjector.domain.vpn.seedPendingQueryForTest
+import cn.srv0.sshinjector.domain.vpn.sessionGenerationForTest
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -80,7 +83,7 @@ class VpnControllerLifecycleTest {
                 whenever(it.refreshLimits()).thenAnswer { Unit }
             }
         val settingsDataStore =
-            mock<SettingsDataStore>().also {
+            mock<VpnSettingsStore>().also {
                 // connect() 的档位装配会读这两个 Flow; autoOptimize 关掉, 避免测试里跑 Room 逻辑
                 whenever(it.resourceTierOrNull).thenReturn(flowOf("DAY"))
                 whenever(it.categoryPercents).thenReturn(flowOf(""))

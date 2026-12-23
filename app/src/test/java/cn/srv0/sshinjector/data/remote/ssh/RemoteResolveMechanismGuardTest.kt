@@ -15,8 +15,9 @@ import java.io.File
  */
 class RemoteResolveMechanismGuardTest {
     private fun sourceText(): String {
-        val file = File("src/main/java/cn/srv0/sshinjector/data/remote/ssh/JschSshClient.kt")
-        assertTrue("缺少 JschSshClient.kt: ${file.absolutePath}", file.isFile)
+        // 远端解析实现于 2026-12-22 拆到 RemoteCommandRunner.kt (JschSshClient 只留 override 门面)
+        val file = File("src/main/java/cn/srv0/sshinjector/data/remote/ssh/RemoteCommandRunner.kt")
+        assertTrue("缺少 RemoteCommandRunner.kt: ${file.absolutePath}", file.isFile)
         return file.readText()
     }
 
@@ -39,11 +40,14 @@ class RemoteResolveMechanismGuardTest {
         val region =
             regionBetween(
                 text,
-                startMarker = "override suspend fun resolveIps(",
-                endMarker = "private fun isSessionWritable(",
+                startMarker = "internal suspend fun JschSshClient.runRemoteResolve(",
+                endMarker = "private suspend fun readFramed(",
             )
 
-        assertTrue("远端解析必须覆盖接口实现", region.contains("override suspend fun resolveIps("))
+        assertTrue(
+            "远端解析必须覆盖接口实现",
+            region.contains("internal suspend fun JschSshClient.runRemoteResolve("),
+        )
         assertTrue(
             "必须用池内会话开 direct-tcpip 通道",
             region.contains("openChannel(\"direct-tcpip\")"),
@@ -61,8 +65,8 @@ class RemoteResolveMechanismGuardTest {
         val region =
             regionBetween(
                 text,
-                startMarker = "override suspend fun resolveIps(",
-                endMarker = "private fun isSessionWritable(",
+                startMarker = "internal suspend fun JschSshClient.runRemoteResolve(",
+                endMarker = "private suspend fun readFramed(",
             )
 
         assertFalse(

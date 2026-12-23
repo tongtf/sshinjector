@@ -1,5 +1,6 @@
 package cn.srv0.sshinjector.domain.vpn.routing
 
+import cn.srv0.sshinjector.data.local.SettingsRoutingTableSource
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
 import cn.srv0.sshinjector.domain.vpn.exit.ProxyExit
@@ -62,7 +63,8 @@ class RoutingTableStoreTest {
                 mock<ProxyExitRepository> {
                     onBlocking { getEnabled() } doReturn listOf(hk, jp)
                 }
-            val store = RoutingTableStore(settings(failover = false, rules = "a.com -> hk"), repo)
+            val store =
+                RoutingTableStore(SettingsRoutingTableSource(settings(failover = false, rules = "a.com -> hk")), repo)
 
             store.refresh()
 
@@ -87,7 +89,8 @@ class RoutingTableStoreTest {
                 }
             // 关闭态下规则文本仍被读取 (refresh 无条件 first()), 但**绝不能解析**:
             // 语法垃圾不得产生 issues, 关闭时用户根本看不到这些配置。
-            val store = RoutingTableStore(settings(enabled = false, rules = "garbage -> [[["), repo)
+            val store =
+                RoutingTableStore(SettingsRoutingTableSource(settings(enabled = false, rules = "garbage -> [[[")), repo)
 
             store.refresh()
 
@@ -110,7 +113,7 @@ class RoutingTableStoreTest {
                 mock<ProxyExitRepository> {
                     onBlocking { getEnabled() } doReturn listOf(exit("hk"))
                 }
-            val store = RoutingTableStore(settings(rules = "a.com -> hk"), repo)
+            val store = RoutingTableStore(SettingsRoutingTableSource(settings(rules = "a.com -> hk")), repo)
             store.refresh()
             assertTrue("前置: 先有一个启用态快照", store.current().enabled)
 
@@ -132,7 +135,7 @@ class RoutingTableStoreTest {
                         listOf(exit("hk"))
                     }
                 }
-            val store = RoutingTableStore(settings(rules = "a.com -> hk"), repo)
+            val store = RoutingTableStore(SettingsRoutingTableSource(settings(rules = "a.com -> hk")), repo)
 
             val refreshJob = launch(Dispatchers.Default) { store.refresh() }
             withTimeout(5_000) { entered.await() }
@@ -174,7 +177,7 @@ class RoutingTableStoreTest {
                         if (n == 0) listOf(hk) else listOf(jp)
                     }
                 }
-            val store = RoutingTableStore(settings, repo)
+            val store = RoutingTableStore(SettingsRoutingTableSource(settings), repo)
 
             val first = async(Dispatchers.Default) { store.refresh() }
             val second = async(Dispatchers.Default) { store.refresh() }

@@ -10,8 +10,12 @@ import cn.srv0.sshinjector.domain.vpn.exit.ExitId
  *
  * 插入位置由优先级决定 (行序即优先级):
  *  - 应用规则最先匹配 → 插到开头注释区之后 ([ExitRuleText.prependAppRule] 的同一位置语义);
- *  - 域名规则最长后缀优先 → 插到第一个"不更长"的域名规则之前; 没有域名规则则插到
- *    `default` 之前; 连 `default` 都没有则追加到末尾。
+ *  - 域名规则按规范序 (最长后缀优先, 同长按字母, 与 [SimpleRoutingPolicyCodec.toText] 一致)
+ *    → 插到第一条"应排在其后"的域名规则之前; 没有域名规则则插到 `default` 之前;
+ *    连 `default` 都没有则追加到末尾。
+ *
+ * 换行风格跟随原文: CRLF 为主的文本里, 新插入的行与结尾换行序列都用 `\r\n`, 既有行
+ * 逐字节保留; 纯 LF 文本的输出与旧实现逐字节相同。
  *
  * 入口参数非法 (出口名/包名/域名不合法) 或新增会让规则数超过 [ExitRuleParser.MAX_RULES]
  * 时**原样返回** —— 调用方据此判断没写成功 (`RoutingRuleEditor` 会报 `changed=false`)。
@@ -19,6 +23,9 @@ import cn.srv0.sshinjector.domain.vpn.exit.ExitId
  * 现有路由全部静默关掉。
  */
 object RoutingRuleText {
+    private const val LF = "\n"
+    private const val CRLF = "\r\n"
+
     /**
      * 新增/更新一条 `app:` 规则。
      *
@@ -35,19 +42,25 @@ object RoutingRuleText {
         if (!SimpleRoutingPolicyCodec.isValidPackage(pkg) || !ExitId.isValidReference(exit)) return text
         val exists = text.lineSequence().any { appPackageOf(it) == pkg }
         if (!exists && ruleCount(text) >= ExitRuleParser.MAX_RULES) return text
+        val lineEnding = lineEndingOf(text)
         val kept =
             text
-                .split("\n")
+                .split(LF)
                 .filterNot { appPackageOf(it) == pkg }
-                .joinToString("\n")
-        return matchTrailingNewline(text, ExitRuleText.prependAppRule(kept, pkg, exit))
+                .joinToString(LF)
+        // prependAppRule 只按 `\n` 连接: 原文没有结尾换行时, 末行后面要新造一个行尾,
+        // 先给末行补 `\r` 让它成为 CRLF (若插入点不在末尾, 多余的 `\r` 由 matchTrailingNewline 还原掉)。
+        val keptForInsert = if (needsCrBeforeInsert(kept, lineEnding)) kept + '\r' else kept
+        val rule = "app:$pkg -> $exit"
+        val rewritten = ExitRuleText.prependAppRule(keptForInsert, pkg, exit)
+        return matchTrailingNewline(text, fixInsertedLineEnding(rewritten, rule, lineEnding))
     }
 
     /**
      * 新增/更新一条域名规则。
      *
      * 先删掉同名后缀的行 (`example.com` / `*.example.com` / `example.com:443` 视为同一条),
-     * 再按最长后缀优先插到合适位置。
+     * 再按规范序 (最长后缀优先, 同长按字母) 插到合适位置。
      */
     fun upsertDomain(
         text: String,
@@ -57,26 +70,35 @@ object RoutingRuleText {
         val suffix = SimpleRoutingPolicyCodec.normalizeDomain(domain) ?: return text
         val exit = exitId.trim().lowercase()
         if (!ExitId.isValidReference(exit)) return text
-        val lines = text.split("\n").toMutableList()
+        val lineEnding = lineEndingOf(text)
+        val lines = text.split(LF).toMutableList()
         val exists = lines.any { domainSuffixOf(it) == suffix }
         if (!exists && ruleCount(text) >= ExitRuleParser.MAX_RULES) return text
         lines.removeAll { domainSuffixOf(it) == suffix }
-        lines.add(domainInsertIndex(lines, suffix.length), "$suffix -> $exit")
-        return matchTrailingNewline(text, lines.joinToString("\n"))
+        insertLine(lines, domainInsertIndex(lines, suffix), "$suffix -> $exit", lineEnding)
+        return matchTrailingNewline(text, lines.joinToString(LF))
     }
 
     /**
-     * 插入下标: 第一条"后缀不更长"的域名规则之前; 否则 `default` 之前;
+     * 插入下标: 第一条"规范序上应排在新后缀之后"的域名规则之前; 否则 `default` 之前;
      * 否则最后一个非空行之后。
+     *
+     * 规范序与 [SimpleRoutingPolicyCodec.toText] 相同 (后缀长度降序, 同长按字母升序)。
+     * **既有行永不重排** (行级改写只动目标行), 所以只相对"已排好序的邻居"定位:
+     * 原文本本身乱序时 (如 `d` 在 `b` 前), 插 `c` 得 `c, d, b` —— 插入点正确, 但整块仍不
+     * 全局有序。这是不重写旧行的必然代价, 不是排序缺陷。
      */
     private fun domainInsertIndex(
         lines: List<String>,
-        newLength: Int,
+        newSuffix: String,
     ): Int {
+        val newLength = newSuffix.length
         for (index in lines.indices) {
             val suffix = domainSuffixOf(lines[index])
             if (suffix != null) {
-                if (suffix.length <= newLength) return index
+                // 更长的后缀先于新规则; 等长时字母更小的先于新规则。
+                if (suffix.length < newLength) return index
+                if (suffix.length == newLength && suffix > newSuffix) return index
             } else if (isDefaultLine(lines[index])) {
                 return index
             }
@@ -129,14 +151,91 @@ object RoutingRuleText {
     }
 
     /**
-     * `lineSequence()` 会吃掉**所有**末尾换行; 文本改写必须与用户原来的结尾逐字节一致
+     * 文本的换行风格: CRLF 行数严格多于裸 LF 时用 CRLF, 否则 (含平票、空文本) 用 LF。
+     * 纯 LF 文本因此完全走旧路径; 混合文本按多数, 少数派的行原样保留自己的 `\r`。
+     */
+    private fun lineEndingOf(text: String): String {
+        var crlf = 0
+        var lf = 0
+        for (index in text.indices) {
+            if (text[index] != '\n') continue
+            if (index > 0 && text[index - 1] == '\r') crlf++ else lf++
+        }
+        return if (crlf > lf) CRLF else LF
+    }
+
+    /**
+     * 在 [index] 处插一行, 行尾跟随原文风格。
+     *
+     * [lines] 来自 `text.split("\n")`: 既有行自带自己的 `\r`, 用 `\n` 连接即可逐字节复原。
+     * 插入行没有"自己的旧行尾", 所以由这里补:
+     *  - 插入行后面还有行 → 内容补 `\r`, 与连接符拼成 `\r\n`;
+     *  - 插在无行尾的末行之后 → 前一行也新造了一个行尾, 同样补 `\r`;
+     *  - 插成无行尾的最后一行 → 都不补, 不留孤立的 `\r`。
+     */
+
+    private fun insertLine(
+        lines: MutableList<String>,
+        index: Int,
+        content: String,
+        lineEnding: String,
+    ) {
+        if (lineEnding == CRLF) {
+            if (index == lines.size && index > 0 && !lines[index - 1].endsWith('\r')) {
+                lines[index - 1] = lines[index - 1] + '\r'
+            }
+            if (index < lines.size) {
+                lines.add(index, content + '\r')
+                return
+            }
+        }
+        lines.add(index, content)
+    }
+
+    /** 末行没有行尾且原文是 CRLF 风格时, 先补一个 `\r` 再交给只认 `\n` 的 prependAppRule。 */
+    private fun needsCrBeforeInsert(
+        text: String,
+        lineEnding: String,
+    ): Boolean {
+        if (lineEnding != CRLF) return false
+        if (text.isEmpty()) return false
+        if (text.endsWith(LF)) return false
+        if (text.endsWith('\r')) return false
+        return true
+    }
+
+    /**
+     * [ExitRuleText.prependAppRule] 只写裸 `\n`, CRLF 文本里插进来的那一行会与相邻行风格不一致。
+     * 这里只修**新插入的那一行** (既有行不动): 它后面还有换行时, 把行尾补成 `\r\n`。
+     * 同包名的旧行在调用前已删掉, 所以该行内容在文本里唯一; 插成无行尾的末行时原样返回
+     * (不留孤立的 `\r`)。纯 LF 文本直接返回, 逐字节不变。
+     */
+    private fun fixInsertedLineEnding(
+        text: String,
+        insertedLine: String,
+        lineEnding: String,
+    ): String {
+        if (lineEnding != CRLF) return text
+        val lines = text.split(LF).toMutableList()
+        val index = lines.indexOfFirst { it == insertedLine }
+        if (index < 0 || index == lines.lastIndex) return text
+        lines[index] = insertedLine + '\r'
+        return lines.joinToString(LF)
+    }
+
+    /**
+     * 保留原文**原样**的结尾换行序列 (`\n` / `\r\n` / 连续多个换行都算):
+     * `lineSequence()` 会吃掉所有末尾换行, 文本改写必须与用户原来的结尾逐字节一致
      * (原来有几个换行就保留几个, 原来没有就不新增)。
+     *
+     * 只按 `\n` 计数会把 CRLF 文本的尾部退化成裸 `\n`; 连 `\r` 一起取整段序列
+     * 才能原样还原。不含 `\r` 的输入上这与旧实现完全等价。
      */
     private fun matchTrailingNewline(
         original: String,
         rewritten: String,
     ): String {
-        val newlineCount = original.takeLastWhile { it == '\n' }.length
-        return rewritten.trimEnd('\n') + "\n".repeat(newlineCount)
+        val trailing = original.takeLastWhile { it == '\n' || it == '\r' }
+        return rewritten.trimEnd { it == '\n' || it == '\r' } + trailing
     }
 }

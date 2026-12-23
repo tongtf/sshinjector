@@ -2,7 +2,6 @@ package cn.srv0.sshinjector.ui.screen.routing
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import cn.srv0.sshinjector.data.local.dao.WhitelistDao
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.model.ServerConfig
 import cn.srv0.sshinjector.domain.usecase.ProxyExitRepository
@@ -89,7 +88,6 @@ class MultiExitViewModel
         private val vpnController: VpnController,
         private val tunnelManager: TunnelManager,
         private val routingRuleEditor: RoutingRuleEditor,
-        whitelistDao: WhitelistDao,
     ) : ViewModel() {
         private val mutableState = MutableStateFlow(MultiExitUiState())
         val state: StateFlow<MultiExitUiState> = mutableState.asStateFlow()
@@ -112,7 +110,7 @@ class MultiExitViewModel
                 combine(
                     proxyExitRepository.allExitsFlow,
                     serverRepository.allServersFlow,
-                    whitelistDao.getEnabled(),
+                    serverRepository.enabledWhitelistFlow,
                     tunnelManager.exitsState,
                 ) { exits, servers, whitelist, runtime ->
                     Data(

@@ -3,8 +3,8 @@ package cn.srv0.sshinjector.domain.vpn
 import android.content.Context
 import android.net.ConnectivityManager
 import android.os.SystemClock
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull

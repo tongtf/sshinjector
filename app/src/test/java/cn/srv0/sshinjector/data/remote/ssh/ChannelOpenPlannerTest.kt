@@ -72,6 +72,23 @@ class ChannelOpenPlannerTest {
     }
 
     @Test
+    fun `exact deadline returns zero and does not count an attempt`() {
+        // deadline = 0 + 9000; 恰好 9000 → min(...) = 0 → 调用方必须停止, 且 0 不是正数不得计账
+        val p = planner(clock = scriptedClock(0L, 9_000L))
+        assertEquals(0L, p.nextAttemptMs())
+        assertEquals("0 不是正数, attempted 必须保持 0", 0, p.attempted)
+    }
+
+    @Test
+    fun `first candidate consuming its full share still leaves the next one a positive budget`() {
+        // deadline = 9000; 首个候选吃满份额 3000 后仍剩 6000 → 第二个健康会话必须还有机会
+        val p = planner(clock = scriptedClock(0L, 3_000L, 3_000L))
+        assertEquals(share, p.nextAttemptMs())
+        assertEquals(share, p.nextAttemptMs())
+        assertEquals(2, p.attempted)
+    }
+
+    @Test
     fun `failure records elapsed time and stall exactly at the threshold`() {
         val p = planner(clock = scriptedClock(0L, 0L, 0L))
         p.nextAttemptMs()
@@ -80,6 +97,16 @@ class ChannelOpenPlannerTest {
         assertTrue("恰好 1000ms 必须算迟滞", p.onFailure(1_000L))
         assertEquals(1_000L, p.lastAttemptMs)
         assertTrue(p.stalledAny)
+    }
+
+    @Test
+    fun `stalledAny latches and lastAttemptMs always tracks the latest failure`() {
+        val p = planner(clock = scriptedClock(0L, 0L, 0L))
+        p.nextAttemptMs()
+        assertTrue(p.onFailure(1_500L))
+        assertFalse("之后的秒拒本身不是迟滞", p.onFailure(50L))
+        assertTrue("stalledAny 一旦置位必须锁存", p.stalledAny)
+        assertEquals("lastAttemptMs 是最新一次耗时, 不是最大值", 50L, p.lastAttemptMs)
     }
 
     @Test
@@ -112,6 +139,42 @@ class ChannelOpenPlannerTest {
         p.onFailure(100L)
         assertTrue(p.nextAttemptMs() <= 0)
         assertFalse("没试满全部候选不得归为秒拒", p.isFastRejectOnAllCandidates())
+    }
+
+    @Test
+    fun `no candidates can never be a fast reject`() {
+        // 池被清空: 0 个候选, 一次都没试过
+        val p = planner(candidateCount = 0, clock = scriptedClock(0L))
+        assertFalse(p.isFastRejectOnAllCandidates())
+        assertEquals(0, p.attempted)
+    }
+
+    @Test
+    fun `extra calls beyond candidate count keep the ledger capped and fast reject true`() {
+        // 冻结时钟 + 预算充足: 多调仍算出正超时, 但账本不得越过候选数 (秒拒判据是等式)
+        val p = planner(candidateCount = 2, clock = { 0L })
+        repeat(2) {
+            assertEquals(share, p.nextAttemptMs())
+            assertFalse("RTT 级秒拒不置 stalled", p.onFailure(120L))
+        }
+        assertTrue(p.isFastRejectOnAllCandidates())
+        assertEquals("多调的第一次仍按预算算术返回正超时", share, p.nextAttemptMs())
+        assertEquals("多调的第二次同样", share, p.nextAttemptMs())
+        assertEquals("attempted 不得越过候选数", 2, p.attempted)
+        assertTrue("无迟滞时多调仍是秒拒", p.isFastRejectOnAllCandidates())
+    }
+
+    @Test
+    fun `extra calls after the deadline return non positive without growing the ledger`() {
+        var now = 0L
+        val p = planner(candidateCount = 2, clock = { now })
+        repeat(2) { p.nextAttemptMs() }
+        assertEquals(2, p.attempted)
+        now = total
+        assertEquals("恰好到 deadline: 0 不是正数", 0L, p.nextAttemptMs())
+        now = total + 1_000L
+        assertTrue("过了 deadline 必须 <= 0", p.nextAttemptMs() <= 0)
+        assertEquals("非正超时与封顶都不得再加账", 2, p.attempted)
     }
 
     @Test
@@ -173,5 +236,44 @@ class ChannelOpenPlannerTest {
         for ((why, kind) in cases) {
             assertEquals("$why 必须归会话死亡, 否则下载会挂着等重连", ChannelOpenFailureKind.SESSION_DEAD, kind)
         }
+    }
+
+    @Test
+    fun `null message on a healthy writable session is a target failure`() {
+        assertEquals(
+            ChannelOpenFailureKind.TARGET,
+            planner(clock = scriptedClock(0L)).classifyFailure(
+                sessionConnected = true,
+                message = null,
+                suspect = false,
+                sessionWritable = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `session is down is matched as a substring of a wrapped message`() {
+        assertEquals(
+            ChannelOpenFailureKind.SESSION_DEAD,
+            planner(clock = scriptedClock(0L)).classifyFailure(
+                sessionConnected = true,
+                message = "4: java.io.IOException: session is down",
+                suspect = false,
+                sessionWritable = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `null message does not mask a disconnected session`() {
+        assertEquals(
+            ChannelOpenFailureKind.SESSION_DEAD,
+            planner(clock = scriptedClock(0L)).classifyFailure(
+                sessionConnected = false,
+                message = null,
+                suspect = false,
+                sessionWritable = true,
+            ),
+        )
     }
 }

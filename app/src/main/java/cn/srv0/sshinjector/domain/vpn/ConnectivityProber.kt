@@ -1,8 +1,8 @@
 package cn.srv0.sshinjector.domain.vpn
 
 import cn.srv0.sshinjector.domain.model.HealthStep
+import cn.srv0.sshinjector.domain.obs.LogLevel
 import cn.srv0.sshinjector.domain.usecase.VpnController
-import cn.srv0.sshinjector.ui.viewmodel.LogLevel
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.ConnectException

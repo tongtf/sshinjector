@@ -125,7 +125,15 @@ complexity:
     ignoredLabels: []
   LargeClass:
     active: true
-    threshold: 1200
+    # B8 目标 (规划 §0.1/Q8-1): 1200 -> 600。main 源码已无 @Suppress("LargeClass")
+    # (TcpStateMachine / VpnController 均已拆分), 且 check_file_size.py --strict 保证每个
+    # main 文件 <= 600 行 (最长 TcpStateMachine.kt 600, 上限判定是 > 600) —— 类 LOC 不会超过
+    # 所在文件, 所以 600 对 main 已安全 (2026-12-22 用 detekt 1.23.7 CLI 实跑复核: main 0 命中,
+    # 最大类 TcpStateMachine 559 行)。
+    # test 源必须排除: TcpWindowGateTest 单类约 1000 行, 不排除时 600 立即命中 (同一次实跑取证)。
+    # 这也与文件行数预算一致 —— check_file_size.py 默认只扫 app/src/main/java。
+    excludes: ['**/test/**', '**/androidTest/**', '**/commonTest/**', '**/jvmTest/**', '**/androidUnitTest/**', '**/androidInstrumentedTest/**', '**/jsTest/**', '**/iosTest/**']
+    threshold: 600
   LongMethod:
     active: true
     threshold: 150
@@ -169,8 +177,13 @@ complexity:
   TooManyFunctions:
     active: true
     excludes: ['**/test/**', '**/androidTest/**', '**/commonTest/**', '**/jvmTest/**', '**/androidUnitTest/**', '**/androidInstrumentedTest/**', '**/jsTest/**', '**/iosTest/**']
+    # B8 目标 (规划 §0.1/Q8-1): thresholdInClasses 40 -> 30 -> 20。
+    # main 源码已无 @Suppress("TooManyFunctions"): DnsInterceptor 拆分后只剩 13 个函数 (含 companion)。
+    # 静态函数计数 (2026-12-22, 按 detekt 1.23.7 的 >= 语义): 最大类 = SettingsDataStore 37 个成员函数,
+    # 所以最小安全值是 38 (设 37 会命中); 30 要等 SettingsDataStore 再拆。
+    # 其余 threshold 保持 40: 规则 excluded test 后, main 内最大单声明函数数同样是 37 (SettingsDataStore)。
     thresholdInFiles: 40
-    thresholdInClasses: 40
+    thresholdInClasses: 38
     thresholdInInterfaces: 40
     thresholdInObjects: 40
     thresholdInEnums: 40
@@ -676,9 +689,10 @@ style:
     active: true
     max: 5
     excludedFunctions:
+      # 'equals': SessionCleanupRegistryTest 的 Handle 仍有 override。
+      # 'processDnsQuery': 现为 DnsQueryPipeline.kt 的 DnsInterceptor 扩展函数。
+      # extractSniFromTls / extractHostFromHttp 已随 SNI/HTTP 域名提取删除 (全仓 0 引用), 条目已移除。
       - 'equals'
-      - 'extractSniFromTls'
-      - 'extractHostFromHttp'
       - 'processDnsQuery'
     excludeLabeled: false
     excludeReturnFromLambda: true

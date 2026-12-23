@@ -1,10 +1,15 @@
 package cn.srv0.sshinjector.domain.usecase
 
+import cn.srv0.sshinjector.domain.vpn.PhysicalNetworkSelector
+import cn.srv0.sshinjector.domain.vpn.PhysicalNetworkSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
  * 上游 DNS 选择 (受保护 socket 绕过 VPN 直查) 的纯策略回归。
+ *
+ * 直接打 [PhysicalNetworkSelector] 的两级 API (网络快照列表 → 排序后的网络 → 有序 DNS),
+ * 语义与 `PhysicalNetworkSelectorTest` 一致。
  *
  * 真机黑洞 (2026-10-19): 白名单模式 (dnsMode=2) 下 `activeNetwork` 就是本 VPN, 它的 DNS 恒为
  * `10.0.0.2` (本机 TUN 地址)。受保护 socket 把查询发到物理链路上的该地址 → 无人应答 →
@@ -16,7 +21,24 @@ class SystemDnsOrderingTest {
         vpn: Boolean = false,
         validated: Boolean = true,
         hosts: List<String>,
-    ) = SystemDnsNetwork(id = id, isVpn = vpn, isValidated = validated, dnsHosts = hosts)
+    ) = PhysicalNetworkSnapshot(
+        id = id,
+        isVpn = vpn,
+        isValidated = validated,
+        dnsServers = hosts,
+    )
+
+    /** 生产调用链: 先排网络, 再展开 DNS ([PhysicalNetworkSelector.orderUpstreamDnsServers])。 */
+    private fun orderedDns(
+        activeNetwork: PhysicalNetworkSnapshot?,
+        allNetworks: List<PhysicalNetworkSnapshot>,
+    ): List<String> =
+        PhysicalNetworkSelector.orderUpstreamDnsServers(
+            PhysicalNetworkSelector.orderUpstreamNetworks(
+                activeNetwork = activeNetwork,
+                allNetworks = allNetworks,
+            ),
+        )
 
     @Test
     fun `VPN networks are never used as upstream DNS`() {
@@ -26,12 +48,12 @@ class SystemDnsOrderingTest {
         assertEquals(
             "VPN 作为 activeNetwork 时, 它的 10.0.0.2 绝不能当上游",
             listOf("192.168.1.1"),
-            orderSystemDnsServers(activeNetwork = vpn, allNetworks = listOf(vpn, wifi)),
+            orderedDns(activeNetwork = vpn, allNetworks = listOf(vpn, wifi)),
         )
         // 即便 VPN 不是 active, 也不能从 allNetworks 里漏进来
         assertEquals(
             listOf("192.168.1.1"),
-            orderSystemDnsServers(activeNetwork = wifi, allNetworks = listOf(vpn, wifi)),
+            orderedDns(activeNetwork = wifi, allNetworks = listOf(vpn, wifi)),
         )
     }
 
@@ -42,7 +64,7 @@ class SystemDnsOrderingTest {
 
         assertEquals(
             listOf("192.168.1.1", "10.1.1.1"),
-            orderSystemDnsServers(activeNetwork = wifi, allNetworks = listOf(cell, wifi)),
+            orderedDns(activeNetwork = wifi, allNetworks = listOf(cell, wifi)),
         )
     }
 
@@ -53,7 +75,7 @@ class SystemDnsOrderingTest {
 
         assertEquals(
             listOf("192.168.1.1", "172.16.0.1"),
-            orderSystemDnsServers(activeNetwork = null, allNetworks = listOf(bad, good)),
+            orderedDns(activeNetwork = null, allNetworks = listOf(bad, good)),
         )
     }
 
@@ -67,7 +89,7 @@ class SystemDnsOrderingTest {
 
         assertEquals(
             listOf("192.168.1.1"),
-            orderSystemDnsServers(activeNetwork = n, allNetworks = listOf(n)),
+            orderedDns(activeNetwork = n, allNetworks = listOf(n)),
         )
     }
 
@@ -78,7 +100,7 @@ class SystemDnsOrderingTest {
 
         assertEquals(
             listOf("192.168.1.1", "2001:db8::1"),
-            orderSystemDnsServers(activeNetwork = ipv6, allNetworks = listOf(ipv6, ipv4)),
+            orderedDns(activeNetwork = ipv6, allNetworks = listOf(ipv6, ipv4)),
         )
     }
 }

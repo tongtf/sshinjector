@@ -1,6 +1,7 @@
 package cn.srv0.sshinjector.domain.usecase
 
 import cn.srv0.sshinjector.data.local.DomainListManager
+import cn.srv0.sshinjector.data.local.SettingsStatsListStore
 import cn.srv0.sshinjector.data.local.preferences.SettingsDataStore
 import cn.srv0.sshinjector.domain.vpn.StatsListOps
 import cn.srv0.sshinjector.domain.vpn.Suggestion
@@ -63,7 +64,7 @@ class StatsListApplierTest {
             val settings = newSettings(fake)
             val domainList = mock<DomainListManager>()
             val vpn = mock<VpnController>()
-            val applier = StatsListApplier(settings, domainList, vpn)
+            val applier = StatsListApplier(SettingsStatsListStore(settings), domainList, vpn)
 
             val token =
                 applier.apply(
@@ -88,7 +89,7 @@ class StatsListApplierTest {
             val fake = FakeKeys()
             val domainList = mock<DomainListManager>()
             val vpn = mock<VpnController>()
-            val applier = StatsListApplier(newSettings(fake), domainList, vpn)
+            val applier = StatsListApplier(SettingsStatsListStore(newSettings(fake)), domainList, vpn)
 
             applier.apply(listOf(suggestion("proxy.com", SuggestionTarget.DOMAIN_LIST, SuggestionDirection.ADD)))
 
@@ -102,7 +103,7 @@ class StatsListApplierTest {
             val fake = FakeKeys()
             val domainList = mock<DomainListManager>()
             val vpn = mock<VpnController>()
-            val applier = StatsListApplier(newSettings(fake), domainList, vpn)
+            val applier = StatsListApplier(SettingsStatsListStore(newSettings(fake)), domainList, vpn)
 
             val token = applier.apply(listOf(suggestion("ad.com", SuggestionTarget.AD_BLOCK, SuggestionDirection.ADD)))
             applier.restore(token)
@@ -120,7 +121,7 @@ class StatsListApplierTest {
             fake.adRules = "||keep.com^"
             val domainList = mock<DomainListManager>()
             val vpn = mock<VpnController>()
-            val applier = StatsListApplier(newSettings(fake), domainList, vpn)
+            val applier = StatsListApplier(SettingsStatsListStore(newSettings(fake)), domainList, vpn)
 
             val token = applier.apply(emptyList())
 
@@ -161,7 +162,12 @@ class StatsListApplierTest {
                         fake.removed = removed
                     }
                 }
-            val applier = StatsListApplier(settings, mock<DomainListManager>(), mock<VpnController>())
+            val applier =
+                StatsListApplier(
+                    SettingsStatsListStore(settings),
+                    mock<DomainListManager>(),
+                    mock<VpnController>(),
+                )
 
             val first =
                 async(Dispatchers.IO) {

@@ -678,4 +678,30 @@ SOFTWARE.</string>
     <string name="tuning_signal_caps_raise">有 %1$d 个应用的单应用上限建议调高</string>
     <string name="settings_show_hints">显示输入提示</string>
     <string name="settings_show_hints_desc">熟悉配置后可关闭各输入框的说明文案</string>
+
+    <!-- Q0-3: ViewModel 一次性消息 (UiMessage) -->
+    <string name="server_list_error_load">加载服务器列表失败: %1$s</string>
+    <string name="server_list_error_delete">删除失败: %1$s</string>
+    <string name="server_list_error_set_default">设为默认失败: %1$s</string>
+    <string name="server_list_error_toggle_default">切换默认服务器失败: %1$s</string>
+    <string name="server_list_error_missing">服务器不存在</string>
+    <string name="server_list_error_start_vpn">启动 VPN 服务失败: %1$s</string>
+    <string name="server_list_error_disconnect_vpn">断开 VPN 服务失败: %1$s</string>
+    <string name="server_edit_error_load_keys">读取密钥列表失败: %1$s</string>
+    <string name="server_edit_error_load_fingerprint">读取主机指纹失败: %1$s</string>
+    <string name="server_edit_fingerprint_reset">已重置服务器指纹（含已保存的信任记录），下次连接将重新信任该服务器</string>
+    <string name="server_edit_error_reset_fingerprint">重置指纹失败: %1$s</string>
+    <string name="server_edit_error_generate_key">生成失败: %1$s</string>
+    <string name="server_edit_error_load">读取服务器配置失败</string>
+    <string name="server_edit_error_save">保存失败</string>
+    <string name="server_edit_error_delete">删除失败</string>
+    <string name="wizard_error_key_generate">密钥生成失败: %1$s</string>
+    <string name="wizard_error_public_key">读取公钥失败: %1$s</string>
+    <string name="wizard_error_tampered">脚本完整性校验失败，可能被篡改</string>
+    <string name="wizard_error_save">加密失败，请重试: %1$s</string>
+    <string name="key_error_load">读取密钥列表失败: %1$s</string>
+    <string name="key_error_generate">生成失败: %1$s</string>
+    <string name="key_error_import">导入失败: %1$s</string>
+    <string name="key_error_delete">删除失败: %1$s</string>
+    <string name="key_algorithm_ecdsa_p384">ECDSA P-384 (推荐)</string>
 </resources>

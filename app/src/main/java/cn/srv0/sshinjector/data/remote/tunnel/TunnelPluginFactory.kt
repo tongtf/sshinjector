@@ -8,6 +8,7 @@ import cn.srv0.sshinjector.domain.vpn.ConnectionBudgetHolder
 import cn.srv0.sshinjector.domain.vpn.DnsInterceptor
 import cn.srv0.sshinjector.domain.vpn.SshIoDispatcher
 import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPlugin
+import cn.srv0.sshinjector.domain.vpn.tunnel.TunnelPluginProvider
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -21,14 +22,14 @@ import javax.inject.Singleton
  *
  * `protocolId` 用于按协议分派 (P3 的外部 SOCKS5/HTTP 出口只要再绑一个工厂)。
  */
-interface TunnelPluginFactory {
+interface TunnelPluginFactory : TunnelPluginProvider {
     val protocolId: String
 
     /**
      * @param exitId 出口身份 (`"default"` / 用户命名), 见 [TunnelPlugin.exitId]
      * @param label  展示名 (只进日志前缀); 主出口传空串
      */
-    fun create(
+    override fun create(
         exitId: String,
         label: String,
     ): TunnelPlugin
